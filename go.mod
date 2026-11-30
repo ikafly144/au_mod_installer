@@ -3,7 +3,7 @@ module github.com/ikafly144/au_mod_installer
 go 1.27.4
 
 require (
-	fyne.io/fyne/v2 v2.8.2
+	fyne.io/fyne/v2 v2.8.3
 	git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3
 	github.com/AlecAivazis/survey/v2 v2.3.7
 	github.com/Microsoft/go-winio v0.6.4
@@ -11,7 +11,6 @@ require (
 	github.com/danieljoos/wincred v1.2.3
 	github.com/gin-gonic/gin v1.12.0
 	github.com/google/go-github/v92 v92.0.0
-	github.com/google/go-github/v93 v93.0.0
 	github.com/ikafly144/discord_social_sdk v0.1.3
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
 	github.com/josephspurrier/goversioninfo v1.7.0
