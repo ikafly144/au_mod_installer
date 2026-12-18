@@ -35,6 +35,7 @@ type voicePanel struct {
 	deafBtn         *widget.Button
 	expandBtn       *widget.Button
 	drawerBox       *fyne.Container
+	debugBtn        *widget.Button
 	roomConfigBtn   *widget.Button
 	unlinkedLabel   *widget.Label
 	participantsBox *fyne.Container
@@ -73,6 +74,7 @@ func (vp *voicePanel) build() {
 	dotContainer := container.NewCenter(container.NewStack(dotSizer, vp.statusDot))
 
 	vp.statusLabel = widget.NewLabel(lang.LocalizeKey("voice.status.idle", "Proximity VC: Idle"))
+	vp.statusLabel.Wrapping = fyne.TextWrapOff
 	vp.statusLabel.Truncation = fyne.TextTruncateEllipsis
 
 	vp.pttBadge = widget.NewLabel("PTT")
@@ -93,9 +95,13 @@ func (vp *voicePanel) build() {
 	})
 	vp.expandBtn.Importance = widget.LowImportance
 
-	leftBar := container.NewHBox(dotContainer, vp.statusLabel, vp.pttBadge)
-	rightBar := container.NewHBox(vp.joinLeaveBtn, vp.muteBtn, vp.deafBtn, vp.expandBtn)
-	compactBar := container.NewBorder(nil, nil, leftBar, rightBar)
+	rightBar := container.NewHBox(vp.pttBadge, vp.joinLeaveBtn, vp.muteBtn, vp.deafBtn, vp.expandBtn)
+	compactBar := container.NewBorder(nil, nil, dotContainer, rightBar, vp.statusLabel)
+
+	vp.debugBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.debug.button", "Debug"), theme.InfoIcon(), func() {
+		uicommon.ShowVoiceDebugDialog(vp.launcher.state)
+	})
+	vp.debugBtn.Importance = widget.LowImportance
 
 	vp.roomConfigBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.room_config.button", "Room Rules"), theme.SettingsIcon(), vp.showRoomConfigDialog)
 	vp.roomConfigBtn.Importance = widget.LowImportance
@@ -112,7 +118,7 @@ func (vp *voicePanel) build() {
 
 	drawerHeader := container.NewBorder(nil, nil,
 		widget.NewLabelWithStyle(lang.LocalizeKey("voice.participants.title", "Voice Participants"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		vp.roomConfigBtn,
+		container.NewHBox(vp.debugBtn, vp.roomConfigBtn),
 	)
 
 	vp.drawerBox = container.NewVBox(
@@ -253,7 +259,7 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 		vp.roomConfigBtn.SetText(lang.LocalizeKey("voice.room_config.button_view", "Room Rules"))
 	}
 
-	if len(vs.UnlinkedPlayers) > 0 && vs.InGameRoom && vs.IPCConnected {
+	if len(vs.UnlinkedPlayers) > 0 && vs.InGameRoom && vs.IPCConnected && vs.LobbyID != 0 {
 		names := make([]string, 0, len(vs.UnlinkedPlayers))
 		for _, p := range vs.UnlinkedPlayers {
 			if p.Name != "" {

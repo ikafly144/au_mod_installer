@@ -16,10 +16,10 @@ func ComputeLobbySecret(matchMakerIP string, matchMakerPort int, serverIP string
 	if code == "" {
 		return ""
 	}
-	host := strings.ToLower(strings.TrimSpace(matchMakerIP))
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(matchMakerIP)), "/")
 	port := matchMakerPort
 	if host == "" {
-		host = strings.ToLower(strings.TrimSpace(serverIP))
+		host = strings.TrimRight(strings.ToLower(strings.TrimSpace(serverIP)), "/")
 		port = serverPort
 	}
 	endpoint := host

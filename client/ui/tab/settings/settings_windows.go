@@ -464,7 +464,7 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 		),
 	))
 
-	voicePage := s.newVoiceSettingsPage()
+	voicePage, stopVoiceTest := s.newVoiceSettingsPage()
 	openSourcePage := s.newOpenSourcePage()
 
 	pageTitles := []string{
@@ -500,6 +500,9 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 	navList.OnSelected = func(id widget.ListItemID) {
 		if id < 0 || id >= len(pageContents) {
 			return
+		}
+		if pageContents[id] != voicePage && stopVoiceTest != nil {
+			stopVoiceTest()
 		}
 		pageTitle.SetText(pageTitles[id])
 		pageContainer.Objects = []fyne.CanvasObject{pageContents[id]}

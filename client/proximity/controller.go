@@ -479,6 +479,12 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	memberMetaDirtyAt := c.memberMetaDirtyAt
 	hostConfigDirtyAt := c.hostConfigDirtyAt
 	pendingHostCfg := c.pendingHostCfg
+	lastSentMemberMeta := maps.Clone(c.lastSentMemberMeta)
+	defaultCfg := c.defaultCfg
+	var cachedLobbyMeta map[string]string
+	if c.cachedSnapshot != nil && len(c.cachedSnapshot.Metadata) > 0 {
+		cachedLobbyMeta = maps.Clone(c.cachedSnapshot.Metadata)
+	}
 	c.mu.Unlock()
 
 	if !enabled || !loggedIn {
@@ -570,7 +576,16 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			c.activeLobbyID = lobbyID
 			c.currentSecret = secret
 			c.lastSentMemberMeta = maps.Clone(memberMeta)
-			c.memberMetaDirtyAt = time.Time{}
+			if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
+				latestMeta := encodeLocalMemberMeta(c.lastSnapshot)
+				if !maps.Equal(c.lastSentMemberMeta, latestMeta) {
+					c.memberMetaDirtyAt = time.Now().Add(-memberMetaDebounce)
+				} else {
+					c.memberMetaDirtyAt = time.Time{}
+				}
+			} else {
+				c.memberMetaDirtyAt = time.Time{}
+			}
 			if isHost && len(sentLobbyMeta) > 0 {
 				cfg := c.defaultCfg
 				c.lastSentHostCfg = &cfg
@@ -607,25 +622,49 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 		}
 	}
 
+	// Ensure member metadata dirty timer is armed if local identity appeared or changed after join.
+	if !maps.Equal(lastSentMemberMeta, memberMeta) && memberMetaDirtyAt.IsZero() {
+		if lastSentMemberMeta[MemberMetaClientID] == "" && memberMeta[MemberMetaClientID] != "" {
+			memberMetaDirtyAt = now.Add(-memberMetaDebounce)
+		} else {
+			memberMetaDirtyAt = now
+		}
+		c.mu.Lock()
+		if c.memberMetaDirtyAt.IsZero() {
+			c.memberMetaDirtyAt = memberMetaDirtyAt
+		}
+		c.mu.Unlock()
+	}
+
 	// Debounced metadata sync if local player identity settled or host changed room rules.
-	needMemberUpdate := !memberMetaDirtyAt.IsZero() && now.Sub(memberMetaDirtyAt) >= memberMetaDebounce && !maps.Equal(c.lastSentMemberMeta, memberMeta)
+	// CreateOrJoinLobbyWithMetadata overwrites both lobby and member metadata on every call,
+	// so always pass full memberMeta and preserve lobbyMeta.
+	needMemberUpdate := !memberMetaDirtyAt.IsZero() && now.Sub(memberMetaDirtyAt) >= memberMetaDebounce && !maps.Equal(lastSentMemberMeta, memberMeta)
 	needHostUpdate := isHost && pendingHostCfg != nil && !hostConfigDirtyAt.IsZero() && now.Sub(hostConfigDirtyAt) >= hostConfigDebounce
 
 	if needMemberUpdate || needHostUpdate {
+		updMemberMeta := maps.Clone(memberMeta)
 		var updLobbyMeta map[string]string
-		var updMemberMeta map[string]string
-		if needMemberUpdate {
-			updMemberMeta = memberMeta
-		}
-		if needHostUpdate {
-			if uid, ok := c.lobby.CurrentUserID(); ok {
-				updLobbyMeta = EncodeLobbyMetadata(*pendingHostCfg, uid)
+		var updatedHostCfg *RoomConfig
+		if isHost {
+			cfgToSend := defaultCfg
+			if pendingHostCfg != nil {
+				cfgToSend = *pendingHostCfg
 			}
+			if uid, ok := c.lobby.CurrentUserID(); ok {
+				updLobbyMeta = EncodeLobbyMetadata(cfgToSend, uid)
+				cfgCopy := cfgToSend
+				updatedHostCfg = &cfgCopy
+			}
+		} else if len(cachedLobbyMeta) > 0 {
+			updLobbyMeta = cachedLobbyMeta
 		}
 		c.mu.Lock()
 		c.memberMetaDirtyAt = time.Time{}
-		c.hostConfigDirtyAt = time.Time{}
-		c.pendingHostCfg = nil
+		if needHostUpdate {
+			c.hostConfigDirtyAt = time.Time{}
+			c.pendingHostCfg = nil
+		}
 		c.mu.Unlock()
 
 		c.lobby.UpdateProximityLobbyMetadata(activeLobbyID, secret, updLobbyMeta, updMemberMeta, func(err error) {
@@ -639,8 +678,8 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 				if updMemberMeta != nil {
 					c.lastSentMemberMeta = maps.Clone(updMemberMeta)
 				}
-				if pendingHostCfg != nil {
-					cfgCopy := *pendingHostCfg
+				if needHostUpdate && updatedHostCfg != nil {
+					cfgCopy := *updatedHostCfg
 					c.lastSentHostCfg = &cfgCopy
 				}
 			}
@@ -680,25 +719,32 @@ func (c *Controller) desiredRoomSessionLocked() (secret string, lobbyMeta, membe
 	return "", nil, nil, false, false
 }
 
-func encodeLocalMemberMeta(snap *GameSnapshot) map[string]string {
+func localHintFromSnapshot(snap *GameSnapshot) (clientID, playerID int, name string) {
 	if snap == nil {
-		return nil
+		return 0, -1, ""
 	}
-	name := ""
-	cid := snap.LocalClientID
-	pid := snap.LocalPlayerID
+	clientID = snap.LocalClientID
+	playerID = snap.LocalPlayerID
 	for _, p := range snap.Players {
-		if p.IsLocal || (cid > 0 && p.ClientID == cid) {
+		if p.IsLocal || (clientID > 0 && p.ClientID == clientID) {
 			if p.ClientID > 0 {
-				cid = p.ClientID
+				clientID = p.ClientID
 			}
 			if p.PlayerID >= 0 {
-				pid = p.PlayerID
+				playerID = p.PlayerID
 			}
 			name = p.Name
 			break
 		}
 	}
+	return clientID, playerID, name
+}
+
+func encodeLocalMemberMeta(snap *GameSnapshot) map[string]string {
+	if snap == nil {
+		return nil
+	}
+	cid, pid, name := localHintFromSnapshot(snap)
 	return EncodeMemberMetadata(cid, pid, name)
 }
 
@@ -782,6 +828,13 @@ func (c *Controller) evaluateStep(now time.Time) {
 	}
 
 	localUID, _ := c.lobby.CurrentUserID()
+	if localUID != 0 && evalSnap != nil {
+		cid, pid, name := localHintFromSnapshot(evalSnap)
+		c.mapper.SetLocalHint(localUID, cid, pid, name)
+	} else {
+		c.mapper.SetLocalHint(0, 0, -1, "")
+	}
+
 	targets := Evaluate(evalSnap, localUID, lobbySnap.VoiceParticipants, c.mapper, activeCfg, prefs, prev)
 	c.voice.ApplyTargets(targets)
 
@@ -863,8 +916,26 @@ func (c *Controller) SnapshotViewState() ViewState {
 		vs.SelfMuted = c.voice.GetSelfMute()
 		vs.SelfDeafened = c.voice.GetSelfDeaf()
 		speaking = c.voice.GetSpeakingUsers()
+		if vs.LastError == "" {
+			if dp, ok := c.voice.(VoiceDiagnosticsProvider); ok {
+				if diag := dp.DiagnosticInfo(); diag.LastError != "" {
+					vs.LastError = diag.LastError
+				}
+			}
+		}
 	} else {
 		vs.CallStatus = CallStatusDisconnected
+	}
+
+	var localUID uint64
+	if c.lobby != nil && c.lobby.IsLoggedIn() {
+		localUID, _ = c.lobby.CurrentUserID()
+	}
+	if localUID != 0 && snap != nil {
+		cid, pid, name := localHintFromSnapshot(snap)
+		c.mapper.SetLocalHint(localUID, cid, pid, name)
+	} else {
+		c.mapper.SetLocalHint(0, 0, -1, "")
 	}
 
 	var linked map[uint64]*PlayerState
@@ -872,16 +943,14 @@ func (c *Controller) SnapshotViewState() ViewState {
 	if snap != nil && c.mapper != nil {
 		linked, unlinked = c.mapper.Resolve(snap.Players)
 	}
-	vs.UnlinkedPlayers = unlinked
+	if lobbyID != 0 {
+		vs.UnlinkedPlayers = unlinked
+	}
 
 	if lobbySnap != nil {
 		voiceSet := make(map[uint64]bool, len(lobbySnap.VoiceParticipants))
 		for _, pid := range lobbySnap.VoiceParticipants {
 			voiceSet[pid] = true
-		}
-		var localUID uint64
-		if c.lobby != nil {
-			localUID, _ = c.lobby.CurrentUserID()
 		}
 
 		for _, mem := range lobbySnap.Members {
@@ -953,4 +1022,180 @@ func (c *Controller) notifyUI(force bool) {
 	for _, cb := range cbs {
 		cb(vs)
 	}
+}
+
+// SnapshotDiagnostics returns a comprehensive read-only diagnostic view for the debug UI.
+func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
+	now := time.Now()
+	c.mu.Lock()
+	enabled := c.enabled
+	autoJoin := c.autoJoin
+	spatialMode := c.spatialMode
+	ipcConnected := c.ipcConnected
+	snap := c.lastSnapshot
+	snapAt := c.lastSnapshotAt
+	legacy := c.legacyRoom
+	lobbyID := c.activeLobbyID
+	currentSecret := c.currentSecret
+	isHost := c.isLocalHost
+	hostVerified := c.hostVerified
+	rateLimitUntil := c.rateLimitUntil
+	lastErr := c.lastError
+	noAudioInput := c.noAudioInputWarning
+	pttActive := c.pttActive
+	lobbySnap := c.cachedSnapshot
+	targets := maps.Clone(c.prevTargets)
+	c.mu.Unlock()
+
+	ds := DiagnosticSnapshot{
+		GeneratedAt:    now,
+		Enabled:        enabled,
+		AutoJoin:       autoJoin,
+		ActiveLobbyID:  lobbyID,
+		HostVerified:   hostVerified,
+		IsHost:         isHost,
+		RateLimited:    !rateLimitUntil.IsZero() && now.Before(rateLimitUntil),
+		RateLimitUntil: rateLimitUntil,
+		LastError:      lastErr,
+		NoAudioInput:   noAudioInput,
+		IPCConnected:   ipcConnected,
+		IPCStale:       ipcConnected && snap != nil && now.Sub(snapAt) > ipcStaleThreshold,
+		Phase:          PhaseMenu,
+		MapID:          -1,
+		LocalPlayerID:  -1,
+		Voice: VoiceDiagnostics{
+			SpatialMode: spatialMode,
+			PTTActive:   pttActive,
+		},
+	}
+
+	if currentSecret != "" {
+		if len(currentSecret) > 12 {
+			ds.LobbySecretPrefix = currentSecret[:12] + "..."
+		} else {
+			ds.LobbySecretPrefix = currentSecret
+		}
+	}
+	if !snapAt.IsZero() {
+		ds.LastSnapshotAgeMs = now.Sub(snapAt).Milliseconds()
+	}
+
+	if c.lobby != nil {
+		ds.DiscordLoggedIn = c.lobby.IsLoggedIn()
+		ds.DiscordClientReady = c.lobby.IsClientReady()
+		if ds.DiscordLoggedIn {
+			ds.LocalDiscordUID, _ = c.lobby.CurrentUserID()
+		}
+	}
+
+	if snap != nil {
+		ds.LobbyCode = snap.LobbyCode
+		ds.Phase = snap.Phase
+		ds.MapID = snap.MapID
+		ds.HostClientID = snap.HostClientID
+		ds.LocalClientID = snap.LocalClientID
+		ds.LocalPlayerID = snap.LocalPlayerID
+		ds.PlayerCount = len(snap.Players)
+		if snap.MatchMakerIP != "" {
+			if snap.MatchMakerPort > 0 {
+				ds.MatchMakerEndpoint = fmt.Sprintf("%s:%d", snap.MatchMakerIP, snap.MatchMakerPort)
+			} else {
+				ds.MatchMakerEndpoint = snap.MatchMakerIP
+			}
+		}
+		if snap.ServerIP != "" {
+			if snap.ServerPort > 0 {
+				ds.ServerEndpoint = fmt.Sprintf("%s:%d", snap.ServerIP, snap.ServerPort)
+			} else {
+				ds.ServerEndpoint = snap.ServerIP
+			}
+		}
+		if snap.Connected && strings.TrimSpace(snap.LobbyCode) != "" {
+			ds.InGameRoom = true
+		}
+	} else if legacy != nil && legacy.Connected && strings.TrimSpace(legacy.LobbyCode) != "" {
+		ds.InGameRoom = true
+		ds.LobbyCode = legacy.LobbyCode
+		if strings.EqualFold(legacy.GameState, "Started") {
+			ds.Phase = PhaseTasks
+		} else {
+			ds.Phase = PhaseLobby
+		}
+		if legacy.MatchMakerIP != "" {
+			ds.MatchMakerEndpoint = fmt.Sprintf("%s:%d", legacy.MatchMakerIP, legacy.MatchMakerPort)
+		}
+		if legacy.ServerIP != "" {
+			ds.ServerEndpoint = fmt.Sprintf("%s:%d", legacy.ServerIP, legacy.ServerPort)
+		}
+	}
+
+	var speaking map[uint64]bool
+	if c.voice != nil {
+		speaking = c.voice.GetSpeakingUsers()
+		if dp, ok := c.voice.(VoiceDiagnosticsProvider); ok {
+			ds.Voice = dp.DiagnosticInfo()
+		} else {
+			ds.Voice.StatusName = string(c.voice.GetCallStatus())
+			ds.Voice.SelfMute = c.voice.GetSelfMute()
+			ds.Voice.SelfDeaf = c.voice.GetSelfDeaf()
+		}
+		if ds.LastError == "" && ds.Voice.LastError != "" {
+			ds.LastError = ds.Voice.LastError
+		}
+	}
+
+	if ds.DiscordLoggedIn && ds.LocalDiscordUID != 0 && snap != nil {
+		cid, pid, name := localHintFromSnapshot(snap)
+		c.mapper.SetLocalHint(ds.LocalDiscordUID, cid, pid, name)
+	}
+
+	var linked map[uint64]*PlayerState
+	if snap != nil && c.mapper != nil {
+		linked, ds.UnlinkedPlayers = c.mapper.Resolve(snap.Players)
+	}
+
+	if lobbySnap != nil {
+		ds.LobbyMetadata = maps.Clone(lobbySnap.Metadata)
+		callSet := make(map[uint64]bool, len(ds.Voice.CallParticipants))
+		for _, uid := range ds.Voice.CallParticipants {
+			callSet[uid] = true
+		}
+		callInfoSet := make(map[uint64]bool, len(lobbySnap.CallInfoParticipants))
+		for _, uid := range lobbySnap.CallInfoParticipants {
+			callInfoSet[uid] = true
+		}
+
+		for _, mem := range lobbySnap.Members {
+			vState := lobbySnap.VoiceStates[mem.UserID]
+			mv := DiagnosticMemberView{
+				UserID:        mem.UserID,
+				DisplayName:   mem.DisplayName,
+				Connected:     mem.Connected,
+				RawMetadata:   maps.Clone(mem.Metadata),
+				InCall:        callSet[mem.UserID],
+				InCallInfo:    callInfoSet[mem.UserID],
+				IsSpeaking:    speaking[mem.UserID],
+				IsRemoteMuted: vState.SelfMute,
+				IsRemoteDeaf:  vState.SelfDeaf,
+			}
+			if lp := linked[mem.UserID]; lp != nil {
+				cp := *lp
+				mv.LinkedPlayer = &cp
+			}
+			if t, ok := targets[mem.UserID]; ok {
+				tc := t
+				mv.Target = &tc
+			}
+			if ap, ok := ds.Voice.AppliedTargets[mem.UserID]; ok {
+				ac := ap
+				mv.Applied = &ac
+			}
+			ds.Members = append(ds.Members, mv)
+		}
+		sort.Slice(ds.Members, func(i, j int) bool {
+			return ds.Members[i].UserID < ds.Members[j].UserID
+		})
+	}
+
+	return ds
 }

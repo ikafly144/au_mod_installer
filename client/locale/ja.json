@@ -467,5 +467,19 @@
     "voice.rule.ghosts_hear_living": "幽霊は生存者の声を聞ける",
     "voice.rule.ghosts_proximity": "幽霊も生存者との距離減衰を適用する",
     "voice.rule.ghost_vol": "幽霊が生存者を聞く音量倍率",
-    "voice.rule.mute_intro": "役職公開イントロ中はミュート"
+    "voice.rule.mute_intro": "役職公開イントロ中はミュート",
+    "settings.voice.test.title": "デバイステスト",
+    "settings.voice.test.mic_start": "マイクテスト開始",
+    "settings.voice.test.mic_stop": "マイクテスト停止",
+    "settings.voice.test.loopback": "自分の声を再生して確認 (ループバック)",
+    "settings.voice.test.output_play": "テスト音を再生",
+    "settings.voice.test.output_playing": "再生中...",
+    "settings.voice.test.hint": "マイク入力レベルの確認とスピーカーからのテスト音再生ができます。",
+    "settings.voice.test.error": "デバイステストエラー: {{.Error}}",
+    "settings.voice.debug_button": "ボイスセッション デバッグ情報",
+    "voice.debug.button": "デバッグ",
+    "voice.debug.title": "ボイスセッション デバッグ情報",
+    "voice.debug.copy": "診断情報をコピー",
+    "voice.debug.copied": "コピーしました",
+    "voice.debug.refresh": "更新"
 }

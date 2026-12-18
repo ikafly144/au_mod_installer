@@ -1,12 +1,15 @@
 package discord
 
 import (
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
 	discord "github.com/ikafly144/discord_social_sdk"
 )
+
+const maxVoiceLogEntries = 60
 
 const ApplicationID uint64 = 1472154358291501171
 
@@ -20,6 +23,7 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 		deviceChangeCallbacks:        make(map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)),
 		noAudioInputCallbacks:        make(map[int]func(bool)),
 		voiceSettingsCallbacks:       make(map[int]func(ClientVoiceSettings)),
+		clientReadyCallbacks:         make(map[int]func()),
 	}
 	ds.voice = newVoiceManager(client)
 	ds.resetReady()
@@ -109,21 +113,6 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 			cb(inputDetected)
 		}
 	})
-	client.SetVoiceSettingsUpdatedCallback(func(settings *discord.VoiceSettings) {
-		if settings == nil {
-			return
-		}
-		snap := convertVoiceSettings(settings)
-		ds.audioMu.RLock()
-		cbs := make([]func(ClientVoiceSettings), 0, len(ds.voiceSettingsCallbacks))
-		for _, cb := range ds.voiceSettingsCallbacks {
-			cbs = append(cbs, cb)
-		}
-		ds.audioMu.RUnlock()
-		for _, cb := range cbs {
-			cb(snap)
-		}
-	})
 
 	return ds
 }
@@ -144,11 +133,16 @@ type DiscordService struct {
 	queueMu sync.Mutex
 	queue   []string
 
-	signInMu     sync.Mutex
-	signingIn    bool
-	loggedIn     bool
-	clientReady  bool
-	cachedUserID uint64
+	signInMu            sync.Mutex
+	signingIn           bool
+	loggedIn            bool
+	clientReady         bool
+	cachedUserID        uint64
+	clientStatus        discord.ClientStatus
+	clientError         discord.ClientError
+	clientErrorCode     int32
+	clientReadyCallbacks map[int]func()
+	nextClientReadyCbID  int
 
 	relationShipChangedCallbacks map[int]func([]discord.UserHandle)
 	nextRelationshipCallbackID   int
@@ -176,6 +170,65 @@ type DiscordService struct {
 	nextNoAudioInputCbID   int
 	voiceSettingsCallbacks map[int]func(ClientVoiceSettings)
 	nextVoiceSettingsCbID  int
+
+	voiceLogsMu sync.Mutex
+	voiceLogs   []string
+}
+
+func (s *DiscordService) AppendVoiceLog(level, msg string) {
+	entry := fmt.Sprintf("[%s] %s: %s", time.Now().Format("15:04:05.000"), level, msg)
+	s.voiceLogsMu.Lock()
+	if len(s.voiceLogs) >= maxVoiceLogEntries {
+		copy(s.voiceLogs, s.voiceLogs[1:])
+		s.voiceLogs[len(s.voiceLogs)-1] = entry
+	} else {
+		s.voiceLogs = append(s.voiceLogs, entry)
+	}
+	s.voiceLogsMu.Unlock()
+}
+
+func (s *DiscordService) RecentVoiceLogs() []string {
+	s.voiceLogsMu.Lock()
+	defer s.voiceLogsMu.Unlock()
+	if len(s.voiceLogs) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.voiceLogs))
+	copy(out, s.voiceLogs)
+	return out
+}
+
+func (s *DiscordService) ClientStatusInfo() (status discord.ClientStatus, statusName string, err discord.ClientError, code int32) {
+	s.signInMu.Lock()
+	status = s.clientStatus
+	err = s.clientError
+	code = s.clientErrorCode
+	s.signInMu.Unlock()
+	if s.client != nil {
+		statusName = discord.ClientStatusToString(status)
+	}
+	return status, statusName, err, code
+}
+
+func (s *DiscordService) AddClientReadyCallback(cb func()) int {
+	if cb == nil {
+		return 0
+	}
+	s.signInMu.Lock()
+	defer s.signInMu.Unlock()
+	s.nextClientReadyCbID++
+	id := s.nextClientReadyCbID
+	s.clientReadyCallbacks[id] = cb
+	return id
+}
+
+func (s *DiscordService) RemoveClientReadyCallback(id int) {
+	if id == 0 {
+		return
+	}
+	s.signInMu.Lock()
+	defer s.signInMu.Unlock()
+	delete(s.clientReadyCallbacks, id)
 }
 
 func (s *DiscordService) Voice() *VoiceManager {

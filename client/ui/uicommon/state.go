@@ -162,6 +162,8 @@ type State struct {
 	HotkeyManager       *hotkey.Manager
 	VoiceSim            *proximity.Simulator
 	ProximitySimEnabled bool
+	voiceCleanupMu      sync.Mutex
+	voiceCleanups       []func()
 
 	ModInstalledInfo *widget.Label
 	InstallSelect    *widget.Select
@@ -204,6 +206,16 @@ func (s *State) AddOnGameExitedListener(listener func(uuid.UUID)) {
 	s.gameExitedMu.Lock()
 	s.onGameExitedListeners = append(s.onGameExitedListeners, listener)
 	s.gameExitedMu.Unlock()
+}
+
+// RegisterVoiceCleanup registers a callback invoked during ShutdownVoiceSubsystem.
+func (s *State) RegisterVoiceCleanup(fn func()) {
+	if fn == nil {
+		return
+	}
+	s.voiceCleanupMu.Lock()
+	s.voiceCleanups = append(s.voiceCleanups, fn)
+	s.voiceCleanupMu.Unlock()
 }
 
 func (s *State) ModInstallDir() string {

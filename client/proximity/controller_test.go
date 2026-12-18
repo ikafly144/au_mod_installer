@@ -267,3 +267,118 @@ func TestControllerWaitsForClientReady(t *testing.T) {
 		return ctrl.SnapshotViewState().LobbyID == 777
 	}, 2*time.Second, 30*time.Millisecond)
 }
+
+func TestControllerLocalPlayerNeverUnlinkedWhenLoggedIn(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 888}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	// Before lobby join, UnlinkedPlayers must remain empty even with players present.
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "LINK01",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Me", IsLocal: true},
+		},
+	}
+	ctrl.OnGameSnapshot(snap)
+	vsBefore := ctrl.SnapshotViewState()
+	assert.Empty(t, vsBefore.UnlinkedPlayers)
+
+	// After joining lobby, even if Discord lobby member metadata is empty, local user auto-links.
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 888
+	}, 2*time.Second, 30*time.Millisecond)
+
+	lobby.mu.Lock()
+	lobby.snap.Members = []LobbyMemberInfo{
+		{UserID: 100, DisplayName: "DifferentDiscordName", Connected: true, Metadata: nil},
+	}
+	lobby.mu.Unlock()
+
+	vsAfter := ctrl.SnapshotViewState()
+	assert.Empty(t, vsAfter.UnlinkedPlayers)
+
+	diag := ctrl.SnapshotDiagnostics()
+	assert.Equal(t, uint64(100), diag.LocalDiscordUID)
+	assert.Equal(t, uint64(888), diag.ActiveLobbyID)
+	assert.Empty(t, diag.UnlinkedPlayers)
+	assert.NotEmpty(t, diag.LobbySecretPrefix)
+}
+
+func TestControllerMetadataUpdatePreservesBothLobbyAndMemberMeta(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 999}
+	voice := &mockVoiceBackend{}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "META01",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "HostName", IsLocal: true},
+		},
+	}
+	ctrl.OnGameSnapshot(snap)
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 999
+	}, 2*time.Second, 30*time.Millisecond)
+
+	// Update host config -> memberMeta must still be sent (not nil/empty).
+	cfg := DefaultRoomConfig()
+	cfg.MaxDistance = 8.5
+	ctrl.UpdateHostRoomConfig(cfg)
+
+	require.Eventually(t, func() bool {
+		lobby.mu.Lock()
+		defer lobby.mu.Unlock()
+		return lobby.updateCount >= 1
+	}, 3*time.Second, 50*time.Millisecond)
+
+	lobby.mu.Lock()
+	assert.Equal(t, "1", lobby.lastMember[MemberMetaClientID])
+	assert.Equal(t, "HostName", lobby.lastMember[MemberMetaPlayerName])
+	assert.NotEmpty(t, lobby.lastLobby[MetaKeyRoomConfig])
+	prevUpdates := lobby.updateCount
+	lobby.mu.Unlock()
+
+	// Update member identity (player name change) -> lobbyMeta must still be preserved.
+	snap2 := *snap
+	snap2.Players = []PlayerState{
+		{ClientID: 1, PlayerID: 0, Name: "RenamedHost", IsLocal: true},
+	}
+	ctrl.OnGameSnapshot(&snap2)
+
+	require.Eventually(t, func() bool {
+		lobby.mu.Lock()
+		defer lobby.mu.Unlock()
+		return lobby.updateCount > prevUpdates
+	}, 3*time.Second, 50*time.Millisecond)
+
+	lobby.mu.Lock()
+	assert.Equal(t, "RenamedHost", lobby.lastMember[MemberMetaPlayerName])
+	assert.NotEmpty(t, lobby.lastLobby[MetaKeyRoomConfig])
+	lobby.mu.Unlock()
+}
+
+func TestComputeLobbySecretNormalizesTrailingSlash(t *testing.T) {
+	s1 := ComputeLobbySecret("https://modofus.sabafly.net", 443, "1.2.3.4", 22023, "abcd")
+	s2 := ComputeLobbySecret("https://modofus.sabafly.net/", 443, "1.2.3.4", 22023, "ABCD")
+	assert.NotEmpty(t, s1)
+	assert.Equal(t, s1, s2)
+}

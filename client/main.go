@@ -146,6 +146,23 @@ func realMain(sharedURI string, sharedArchive string) error {
 		}
 		slog.Default().With(slog.String("component", "discord_sdk")).Log(context.Background(), level, arg0)
 	}, sdk.LoggingSeverityInfo)
+	social.AddVoiceLogCallback(func(msg string, severity sdk.LoggingSeverity) {
+		level := slog.LevelInfo
+		levelStr := "INFO"
+		switch severity {
+		case sdk.LoggingSeverityVerbose:
+			level = slog.LevelDebug
+			levelStr = "DEBUG"
+		case sdk.LoggingSeverityWarning:
+			level = slog.LevelWarn
+			levelStr = "WARN"
+		case sdk.LoggingSeverityError:
+			level = slog.LevelError
+			levelStr = "ERROR"
+		}
+		activityService.AppendVoiceLog(levelStr, strings.TrimSpace(msg))
+		slog.Default().With(slog.String("component", "discord_voice_sdk")).Log(context.Background(), level, msg)
+	}, sdk.LoggingSeverityInfo)
 	social.SetApplicationId(APPLICATION_ID)
 
 	go func() {

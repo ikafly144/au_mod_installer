@@ -106,6 +106,7 @@ func (s *DiscordService) GetCurrentInputDevice(cb func(AudioDeviceInfo)) {
 		if dev == nil {
 			return
 		}
+		defer dev.Drop()
 		info := AudioDeviceInfo{
 			ID:        dev.Id(),
 			Name:      dev.Name(),
@@ -125,6 +126,7 @@ func (s *DiscordService) GetCurrentOutputDevice(cb func(AudioDeviceInfo)) {
 		if dev == nil {
 			return
 		}
+		defer dev.Drop()
 		info := AudioDeviceInfo{
 			ID:        dev.Id(),
 			Name:      dev.Name(),
@@ -134,6 +136,28 @@ func (s *DiscordService) GetCurrentOutputDevice(cb func(AudioDeviceInfo)) {
 			cb(info)
 		}
 	})
+}
+
+func (s *DiscordService) DefaultAudioDeviceID() string {
+	id := discord.ClientGetDefaultAudioDeviceId()
+	if id == "" {
+		return "default"
+	}
+	return id
+}
+
+func (s *DiscordService) GetInputVolume() float32 {
+	if s.client == nil {
+		return 0
+	}
+	return s.client.GetInputVolume()
+}
+
+func (s *DiscordService) GetOutputVolume() float32 {
+	if s.client == nil {
+		return 0
+	}
+	return s.client.GetOutputVolume()
 }
 
 func (s *DiscordService) SetInputDevice(deviceID string, cb func(error)) {

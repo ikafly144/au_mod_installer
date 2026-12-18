@@ -15,6 +15,7 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"github.com/ikafly144/au_mod_installer/client/audiotest"
 	"github.com/ikafly144/au_mod_installer/client/discord"
 	"github.com/ikafly144/au_mod_installer/client/hotkey"
 	"github.com/ikafly144/au_mod_installer/client/proximity"
@@ -26,9 +27,12 @@ type voiceDeviceEntry struct {
 	label string
 }
 
-func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
+func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	cur := uicommon.LoadVoicePreferences()
 	cur.DefaultRoomConfig = cur.DefaultRoomConfig.Sanitize()
+
+	tester := audiotest.NewTester()
+	s.state.RegisterVoiceCleanup(tester.Close)
 
 	var updating bool
 	var saveMu sync.Mutex
@@ -73,6 +77,13 @@ func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
 		theme.DownloadIcon(),
 		nil,
 	)
+	debugSessionBtn := widget.NewButtonWithIcon(
+		lang.LocalizeKey("settings.voice.debug_button", "Voice Session Debug Info"),
+		theme.InfoIcon(),
+		func() {
+			uicommon.ShowVoiceDebugDialog(s.state)
+		},
+	)
 
 	// --- Section 2: Audio Devices & Volume ---
 	defaultDevLabel := lang.LocalizeKey("settings.voice.device.system_default", "System Default")
@@ -98,6 +109,141 @@ func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
 		return fmt.Sprintf("%.0f%%", v)
 	})
 	noAudioAlertCheck := widget.NewCheck(lang.LocalizeKey("settings.voice.no_audio_alert", "Warn if no microphone input is detected"), nil)
+
+	// Device test controls
+	micStartLabel := lang.LocalizeKey("settings.voice.test.mic_start", "Start Mic Test")
+	micStopLabel := lang.LocalizeKey("settings.voice.test.mic_stop", "Stop Mic Test")
+	outputPlayLabel := lang.LocalizeKey("settings.voice.test.output_play", "Play Test Sound")
+	outputPlayingLabel := lang.LocalizeKey("settings.voice.test.output_playing", "Playing...")
+
+	micTestBtn := widget.NewButtonWithIcon(micStartLabel, theme.MediaRecordIcon(), nil)
+	micLoopbackCheck := widget.NewCheck(lang.LocalizeKey("settings.voice.test.loopback", "Play back my voice (loopback)"), nil)
+	micLoopbackCheck.SetChecked(true)
+	micLevelBar := widget.NewProgressBar()
+	micLevelBar.Min = 0
+	micLevelBar.Max = 1
+	micLevelBar.TextFormatter = func() string { return "" }
+	micDBLabel := widget.NewLabel("-∞ dB")
+	micDBLabel.TextStyle = fyne.TextStyle{Monospace: true}
+	micDBLabel.Alignment = fyne.TextAlignTrailing
+	outputTestBtn := widget.NewButtonWithIcon(outputPlayLabel, theme.VolumeUpIcon(), nil)
+	testStatusLabel := newHintLabel("")
+
+	resolveTestInputID := func() string {
+		if cur.InputDeviceID != "" {
+			return cur.InputDeviceID
+		}
+		return activeSystemInputID
+	}
+	resolveTestOutputID := func() string {
+		if cur.OutputDeviceID != "" {
+			return cur.OutputDeviceID
+		}
+		return activeSystemOutputID
+	}
+	resetMicMeterUI := func() {
+		micTestBtn.SetText(micStartLabel)
+		micTestBtn.SetIcon(theme.MediaRecordIcon())
+		micTestBtn.Importance = widget.MediumImportance
+		micLevelBar.SetValue(0)
+		micDBLabel.SetText("-∞ dB")
+	}
+	stopMicTest := func() {
+		if tester.IsMicTesting() {
+			tester.StopMicTest()
+		}
+		resetMicMeterUI()
+	}
+	startMicTest := func() {
+		testStatusLabel.SetText("")
+		err := tester.StartMicTest(
+			resolveTestInputID(),
+			resolveTestOutputID(),
+			micLoopbackCheck.Checked,
+			cur.InputVolume,
+			cur.OutputVolume,
+			func(level01 float64, dBFS float64) {
+				fyne.Do(func() {
+					if !tester.IsMicTesting() {
+						return
+					}
+					micLevelBar.SetValue(level01)
+					if dBFS <= -99.5 {
+						micDBLabel.SetText("-∞ dB")
+					} else {
+						micDBLabel.SetText(fmt.Sprintf("%.0f dB", dBFS))
+					}
+				})
+			},
+			func(err error) {
+				fyne.Do(func() {
+					resetMicMeterUI()
+					testStatusLabel.SetText(lang.LocalizeKey(
+						"settings.voice.test.error",
+						"Device test error: {{.Error}}",
+						map[string]any{"Error": err.Error()},
+					))
+				})
+			},
+		)
+		if err != nil {
+			resetMicMeterUI()
+			testStatusLabel.SetText(lang.LocalizeKey(
+				"settings.voice.test.error",
+				"Device test error: {{.Error}}",
+				map[string]any{"Error": err.Error()},
+			))
+			return
+		}
+		micTestBtn.SetText(micStopLabel)
+		micTestBtn.SetIcon(theme.MediaStopIcon())
+		micTestBtn.Importance = widget.DangerImportance
+	}
+	stopVoiceTest := func() {
+		tester.Close()
+		resetMicMeterUI()
+	}
+
+	micTestBtn.OnTapped = func() {
+		if tester.IsMicTesting() {
+			stopMicTest()
+		} else {
+			startMicTest()
+		}
+	}
+	micLoopbackCheck.OnChanged = func(_ bool) {
+		if tester.IsMicTesting() {
+			startMicTest()
+		}
+	}
+	outputTestBtn.OnTapped = func() {
+		testStatusLabel.SetText("")
+		outputTestBtn.Disable()
+		outputTestBtn.SetText(outputPlayingLabel)
+		outID := resolveTestOutputID()
+		outVol := cur.OutputVolume
+		go func() {
+			err := tester.PlayTestTone(outID, outVol)
+			if err != nil {
+				fyne.Do(func() {
+					outputTestBtn.SetText(outputPlayLabel)
+					outputTestBtn.Enable()
+					testStatusLabel.SetText(lang.LocalizeKey(
+						"settings.voice.test.error",
+						"Device test error: {{.Error}}",
+						map[string]any{"Error": err.Error()},
+					))
+				})
+				return
+			}
+			time.AfterFunc(850*time.Millisecond, func() {
+				fyne.Do(func() {
+					outputTestBtn.SetText(outputPlayLabel)
+					outputTestBtn.Enable()
+				})
+			})
+		}()
+	}
 
 	// --- Section 3: Input Mode & Processing ---
 	optModeVAD := lang.LocalizeKey("settings.voice.input_mode.vad", "Voice Activity")
@@ -504,8 +650,12 @@ func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
 		id := findDeviceID(inputEntries, sel)
 		cur.InputDeviceID = id
 		persistAndApply()
-		if id == "" && activeSystemInputID != "" && s.state.Core != nil && s.state.Core.DiscordService != nil {
-			s.state.Core.DiscordService.SetInputDevice(activeSystemInputID, nil)
+		if id == "" && s.state.Core != nil && s.state.Core.DiscordService != nil {
+			ds := s.state.Core.DiscordService
+			ds.SetInputDevice(ds.DefaultAudioDeviceID(), nil)
+		}
+		if tester.IsMicTesting() {
+			startMicTest()
 		}
 	}
 	outputSelect.OnChanged = func(sel string) {
@@ -515,8 +665,12 @@ func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
 		id := findDeviceID(outputEntries, sel)
 		cur.OutputDeviceID = id
 		persistAndApply()
-		if id == "" && activeSystemOutputID != "" && s.state.Core != nil && s.state.Core.DiscordService != nil {
-			s.state.Core.DiscordService.SetOutputDevice(activeSystemOutputID, nil)
+		if id == "" && s.state.Core != nil && s.state.Core.DiscordService != nil {
+			ds := s.state.Core.DiscordService
+			ds.SetOutputDevice(ds.DefaultAudioDeviceID(), nil)
+		}
+		if tester.IsMicTesting() {
+			startMicTest()
 		}
 	}
 	refreshDevicesBtn.OnTapped = refreshDevices
@@ -526,6 +680,7 @@ func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
 			return
 		}
 		cur.InputVolume = float32(v)
+		tester.SetVolumes(cur.InputVolume, cur.OutputVolume)
 		schedulePersistAndApply()
 	}
 	outputVolSlider.cb = func(v float64) {
@@ -533,6 +688,7 @@ func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
 			return
 		}
 		cur.OutputVolume = float32(v)
+		tester.SetVolumes(cur.InputVolume, cur.OutputVolume)
 		schedulePersistAndApply()
 	}
 	noAudioAlertCheck.OnChanged = func(b bool) {
@@ -750,7 +906,7 @@ func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
 			autoJoinCheck,
 			settingsEntry(lang.LocalizeKey("settings.voice.spatial_mode", "Spatialization Mode"), spatialSelect),
 			newHintLabel(lang.LocalizeKey("settings.voice.spatial_mode.hint", "Stereo Panning & Wall Filter uses real-time PCM processing. Switch back to Volume Only if you experience audio glitches.")),
-			container.NewHBox(importDiscordBtn, layout.NewSpacer()),
+			container.NewHBox(importDiscordBtn, debugSessionBtn, layout.NewSpacer()),
 		),
 	)
 
@@ -764,6 +920,13 @@ func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
 			settingsEntry(lang.LocalizeKey("settings.voice.input_volume", "Microphone Volume"), inputVolSlider.row),
 			settingsEntry(lang.LocalizeKey("settings.voice.output_volume", "Output Volume"), outputVolSlider.row),
 			noAudioAlertCheck,
+			widget.NewSeparator(),
+			widget.NewLabelWithStyle(lang.LocalizeKey("settings.voice.test.title", "Device Test"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			newHintLabel(lang.LocalizeKey("settings.voice.test.hint", "Verify microphone input levels and speaker test sound output.")),
+			container.NewHBox(micTestBtn, outputTestBtn, layout.NewSpacer()),
+			micLoopbackCheck,
+			container.NewBorder(nil, nil, nil, micDBLabel, micLevelBar),
+			testStatusLabel,
 		),
 	)
 
@@ -824,7 +987,7 @@ func (s *Settings) newVoiceSettingsPage() fyne.CanvasObject {
 		hotkeysCard,
 		roomRulesCard,
 	)
-	return container.NewVScroll(container.NewPadded(content))
+	return container.NewVScroll(container.NewPadded(content)), stopVoiceTest
 }
 
 type labeledSlider struct {

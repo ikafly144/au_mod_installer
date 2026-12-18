@@ -225,17 +225,21 @@ func (s *State) ApplyVoicePreferences(vp VoicePreferences) {
 				vm.SetVADThreshold(vp.VADAuto, vp.VADThreshold)
 				vm.SetPTTReleaseDelay(vp.PTTReleaseDelayMs)
 			}
-			if ds.IsReady() && ds.IsLoggedIn() {
+			if ds.IsClientReady() && ds.IsLoggedIn() {
 				ds.SetInputVolume(vp.InputVolume)
 				ds.SetOutputVolume(vp.OutputVolume)
 				ds.ApplyAudioProcessing(vp.NoiseMode, vp.EchoCancellation, vp.AGC)
 				ds.SetNoAudioInputMonitoring(vp.NoAudioAlert, -60.0)
-				if vp.InputDeviceID != "" {
-					ds.SetInputDevice(vp.InputDeviceID, nil)
+				inID := vp.InputDeviceID
+				if inID == "" {
+					inID = ds.DefaultAudioDeviceID()
 				}
-				if vp.OutputDeviceID != "" {
-					ds.SetOutputDevice(vp.OutputDeviceID, nil)
+				ds.SetInputDevice(inID, nil)
+				outID := vp.OutputDeviceID
+				if outID == "" {
+					outID = ds.DefaultAudioDeviceID()
 				}
+				ds.SetOutputDevice(outID, nil)
 			}
 		}
 	}
@@ -299,9 +303,17 @@ func (s *State) InitVoiceSubsystem(ctx context.Context) {
 
 	if s.Core != nil && s.Core.DiscordService != nil {
 		ds := s.Core.DiscordService
+		cbID := ds.AddClientReadyCallback(func() {
+			fyne.Do(func() {
+				s.ApplyVoicePreferences(LoadVoicePreferences())
+			})
+		})
+		s.RegisterVoiceCleanup(func() {
+			ds.RemoveClientReadyCallback(cbID)
+		})
 		go func() {
 			ds.WaitReady()
-			if !ds.IsLoggedIn() {
+			if !ds.IsLoggedIn() || !ds.IsClientReady() {
 				return
 			}
 			prefs := fyne.CurrentApp().Preferences()
@@ -345,6 +357,13 @@ func (s *State) InitVoiceSubsystem(ctx context.Context) {
 
 // ShutdownVoiceSubsystem stops hotkeys, simulator, and disconnects active Discord calls cleanly.
 func (s *State) ShutdownVoiceSubsystem() {
+	s.voiceCleanupMu.Lock()
+	cleanups := append([]func(){}, s.voiceCleanups...)
+	s.voiceCleanups = nil
+	s.voiceCleanupMu.Unlock()
+	for _, fn := range cleanups {
+		fn()
+	}
 	if s.HotkeyManager != nil {
 		s.HotkeyManager.Close()
 		s.HotkeyManager = nil

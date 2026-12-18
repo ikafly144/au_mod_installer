@@ -11,7 +11,7 @@ require (
 	github.com/danieljoos/wincred v1.2.3
 	github.com/gin-gonic/gin v1.12.0
 	github.com/google/go-github/v93 v93.0.0
-	github.com/ikafly144/discord_social_sdk v0.2.1-0.20261218205935-f84f24c347ce
+	github.com/ikafly144/discord_social_sdk v0.2.1-0.20261218214732-dffa117d0cd9
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
 	github.com/josephspurrier/goversioninfo v1.7.0
 	github.com/mcuadros/go-version v0.0.0-20190830083331-035f6764e8d2

@@ -171,11 +171,11 @@ func (s *DiscordService) GetProximityLobbySnapshot(lobbyID uint64) (*proximity.L
 
 	meta := handle.Metadata().ToMapAndFree()
 
-	var voiceParticipants []uint64
+	var callInfoParticipants []uint64
 	voiceStates := make(map[uint64]proximity.VoiceParticipantState)
 	if callInfo, ok := handle.GetCallInfoHandle(); ok {
-		voiceParticipants = callInfo.GetParticipants()
-		for _, pid := range voiceParticipants {
+		callInfoParticipants = callInfo.GetParticipants()
+		for _, pid := range callInfoParticipants {
 			if vs, ok := callInfo.GetVoiceStateHandle(pid); ok {
 				voiceStates[pid] = proximity.VoiceParticipantState{
 					SelfMute: vs.SelfMute(),
@@ -187,11 +187,29 @@ func (s *DiscordService) GetProximityLobbySnapshot(lobbyID uint64) (*proximity.L
 		callInfo.Drop()
 	}
 
+	seen := make(map[uint64]bool, len(callInfoParticipants))
+	voiceParticipants := make([]uint64, 0, len(callInfoParticipants))
+	for _, pid := range callInfoParticipants {
+		if !seen[pid] {
+			seen[pid] = true
+			voiceParticipants = append(voiceParticipants, pid)
+		}
+	}
+	if s.voice != nil {
+		for _, pid := range s.voice.GetCallParticipants(lobbyID) {
+			if !seen[pid] {
+				seen[pid] = true
+				voiceParticipants = append(voiceParticipants, pid)
+			}
+		}
+	}
+
 	rawMembers := handle.LobbyMembers()
 	members := make([]proximity.LobbyMemberInfo, 0, len(rawMembers))
 	for i := range rawMembers {
 		m := &rawMembers[i]
 		mID := m.Id()
+		mConnected := m.Connected()
 		mMeta := m.Metadata().ToMapAndFree()
 		var displayName, avatarURL string
 		if user, ok := m.User(); ok {
@@ -212,18 +230,20 @@ func (s *DiscordService) GetProximityLobbySnapshot(lobbyID uint64) (*proximity.L
 			UserID:      mID,
 			DisplayName: displayName,
 			AvatarURL:   avatarURL,
+			Connected:   mConnected,
 			Metadata:    mMeta,
 		})
 		m.Drop()
 	}
 
 	return &proximity.LobbyStateSnapshot{
-		LobbyID:           lobbyID,
-		Secret:            secret,
-		Metadata:          meta,
-		Members:           members,
-		VoiceParticipants: voiceParticipants,
-		VoiceStates:       voiceStates,
+		LobbyID:              lobbyID,
+		Secret:               secret,
+		Metadata:             meta,
+		Members:              members,
+		VoiceParticipants:    voiceParticipants,
+		CallInfoParticipants: callInfoParticipants,
+		VoiceStates:          voiceStates,
 	}, true
 }
 

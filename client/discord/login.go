@@ -13,6 +13,7 @@ const discordCredentialsKey = "au_mod_installer_discord"
 
 func (s *DiscordService) Connect() {
 	s.client.SetStatusChangedCallback(func(arg0 discord.ClientStatus, arg1 discord.ClientError, arg2 int32) {
+		var readyCbs []func()
 		if arg0 == discord.ClientStatusReady {
 			var uid uint64
 			if user, ok := s.client.GetCurrentUserV2(); ok {
@@ -20,17 +21,32 @@ func (s *DiscordService) Connect() {
 				user.Drop()
 			}
 			s.signInMu.Lock()
+			s.clientStatus = arg0
+			s.clientError = arg1
+			s.clientErrorCode = arg2
 			s.clientReady = true
 			if uid != 0 {
 				s.cachedUserID = uid
+			}
+			if len(s.clientReadyCallbacks) > 0 {
+				readyCbs = make([]func(), 0, len(s.clientReadyCallbacks))
+				for _, cb := range s.clientReadyCallbacks {
+					readyCbs = append(readyCbs, cb)
+				}
 			}
 			s.signInMu.Unlock()
 			slog.Info("Discord client is ready")
 			s.readyOnce.Do(func() {
 				close(s.ready)
 			})
+			for _, cb := range readyCbs {
+				go cb()
+			}
 		} else {
 			s.signInMu.Lock()
+			s.clientStatus = arg0
+			s.clientError = arg1
+			s.clientErrorCode = arg2
 			s.clientReady = false
 			if arg0 == discord.ClientStatusDisconnected {
 				s.loggedIn = false

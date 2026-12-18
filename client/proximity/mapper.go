@@ -14,19 +14,43 @@ type memberMetaRecord struct {
 
 // PlayerMapper maps Discord user IDs in the lobby to Among Us PlayerState records.
 type PlayerMapper struct {
-	mu           sync.RWMutex
-	members      map[uint64]memberMetaRecord
-	manualLinks  map[uint64]int // discordUID -> clientID
-	lastResolved map[uint64]int // discordUID -> resolved clientID
+	mu            sync.RWMutex
+	members       map[uint64]memberMetaRecord
+	manualLinks   map[uint64]int // discordUID -> clientID
+	lastResolved  map[uint64]int // discordUID -> resolved clientID
+	localUID      uint64
+	localClientID int
+	localPlayerID int
+	localName     string
 }
 
 // NewPlayerMapper creates an empty PlayerMapper.
 func NewPlayerMapper() *PlayerMapper {
 	return &PlayerMapper{
-		members:      make(map[uint64]memberMetaRecord),
-		manualLinks:  make(map[uint64]int),
-		lastResolved: make(map[uint64]int),
+		members:       make(map[uint64]memberMetaRecord),
+		manualLinks:   make(map[uint64]int),
+		lastResolved:  make(map[uint64]int),
+		localPlayerID: -1,
 	}
+}
+
+// SetLocalHint registers the logged-in local user's Discord UID and local Among Us player hints
+// so the local player is auto-linked even before Discord lobby metadata round-trips.
+// Pass discordUID == 0 to clear the hint.
+func (m *PlayerMapper) SetLocalHint(discordUID uint64, clientID, playerID int, name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if discordUID == 0 {
+		m.localUID = 0
+		m.localClientID = 0
+		m.localPlayerID = -1
+		m.localName = ""
+		return
+	}
+	m.localUID = discordUID
+	m.localClientID = clientID
+	m.localPlayerID = playerID
+	m.localName = strings.TrimSpace(name)
 }
 
 // SyncMembers updates all known lobby members and their metadata.
@@ -73,10 +97,10 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 		return linked, nil
 	}
 
-	byClientID := make(map[int]*PlayerState, len(players))
-	byPlayerID := make(map[int]*PlayerState, len(players))
+	byClientID := make(map[int]int, len(players))
+	byPlayerID := make(map[int]int, len(players))
 	nameCounts := make(map[string]int, len(players))
-	byUniqueName := make(map[string]*PlayerState, len(players))
+	byUniqueName := make(map[string]int, len(players))
 
 	playerCopies := make([]PlayerState, len(players))
 	copy(playerCopies, players)
@@ -84,29 +108,73 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 	for i := range playerCopies {
 		p := &playerCopies[i]
 		if p.ClientID > 0 {
-			byClientID[p.ClientID] = p
+			byClientID[p.ClientID] = i
 		}
 		if p.PlayerID >= 0 {
-			byPlayerID[p.PlayerID] = p
+			byPlayerID[p.PlayerID] = i
 		}
 		if norm := normalizeName(p.Name); norm != "" {
 			nameCounts[norm]++
-			byUniqueName[norm] = p
+			byUniqueName[norm] = i
 		}
 	}
 
-	claimedPlayers := make(map[int]bool, len(players))
-	resolvedClientIDs := make(map[uint64]int, len(m.members))
+	claimedIdx := make(map[int]bool, len(players))
+	resolvedClientIDs := make(map[uint64]int, len(m.members)+1)
+
+	claim := func(uid uint64, idx int) {
+		p := &playerCopies[idx]
+		linked[uid] = p
+		claimedIdx[idx] = true
+		if p.ClientID > 0 {
+			resolvedClientIDs[uid] = p.ClientID
+		}
+	}
 
 	// Pass 1: Manual overrides
 	for uid, cid := range m.manualLinks {
 		if _, exists := m.members[uid]; !exists {
 			continue
 		}
-		if p, ok := byClientID[cid]; ok && !claimedPlayers[p.ClientID] {
-			linked[uid] = p
-			claimedPlayers[p.ClientID] = true
-			resolvedClientIDs[uid] = p.ClientID
+		if idx, ok := byClientID[cid]; ok && !claimedIdx[idx] {
+			claim(uid, idx)
+		}
+	}
+
+	// Pass 1.5: Local logged-in Discord user auto-link
+	if m.localUID != 0 {
+		if _, already := linked[m.localUID]; !already {
+			matchedIdx := -1
+			for i := range playerCopies {
+				if claimedIdx[i] {
+					continue
+				}
+				if playerCopies[i].IsLocal {
+					matchedIdx = i
+					break
+				}
+			}
+			if matchedIdx < 0 && m.localClientID > 0 {
+				if idx, ok := byClientID[m.localClientID]; ok && !claimedIdx[idx] {
+					matchedIdx = idx
+				}
+			}
+			if matchedIdx < 0 && m.localPlayerID >= 0 {
+				if idx, ok := byPlayerID[m.localPlayerID]; ok && !claimedIdx[idx] {
+					matchedIdx = idx
+				}
+			}
+			if matchedIdx < 0 && m.localName != "" {
+				norm := normalizeName(m.localName)
+				if nameCounts[norm] == 1 {
+					if idx, ok := byUniqueName[norm]; ok && !claimedIdx[idx] {
+						matchedIdx = idx
+					}
+				}
+			}
+			if matchedIdx >= 0 {
+				claim(m.localUID, matchedIdx)
+			}
 		}
 	}
 
@@ -115,10 +183,8 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 		if _, already := linked[uid]; already || rec.ClientID <= 0 {
 			continue
 		}
-		if p, ok := byClientID[rec.ClientID]; ok && !claimedPlayers[p.ClientID] {
-			linked[uid] = p
-			claimedPlayers[p.ClientID] = true
-			resolvedClientIDs[uid] = p.ClientID
+		if idx, ok := byClientID[rec.ClientID]; ok && !claimedIdx[idx] {
+			claim(uid, idx)
 		}
 	}
 
@@ -127,12 +193,8 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 		if _, already := linked[uid]; already || rec.PlayerID < 0 {
 			continue
 		}
-		if p, ok := byPlayerID[rec.PlayerID]; ok && !claimedPlayers[p.ClientID] {
-			linked[uid] = p
-			if p.ClientID > 0 {
-				claimedPlayers[p.ClientID] = true
-				resolvedClientIDs[uid] = p.ClientID
-			}
+		if idx, ok := byPlayerID[rec.PlayerID]; ok && !claimedIdx[idx] {
+			claim(uid, idx)
 		}
 	}
 
@@ -145,35 +207,18 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 		if norm == "" || nameCounts[norm] != 1 {
 			continue
 		}
-		if p, ok := byUniqueName[norm]; ok {
-			if p.ClientID > 0 && claimedPlayers[p.ClientID] {
-				continue
-			}
-			linked[uid] = p
-			if p.ClientID > 0 {
-				claimedPlayers[p.ClientID] = true
-				resolvedClientIDs[uid] = p.ClientID
-			}
+		if idx, ok := byUniqueName[norm]; ok && !claimedIdx[idx] {
+			claim(uid, idx)
 		}
 	}
 
 	m.lastResolved = resolvedClientIDs
 
 	for i := range playerCopies {
-		p := playerCopies[i]
-		if p.ClientID > 0 && claimedPlayers[p.ClientID] {
+		if claimedIdx[i] {
 			continue
 		}
-		isLinked := false
-		for _, lp := range linked {
-			if lp == &playerCopies[i] {
-				isLinked = true
-				break
-			}
-		}
-		if !isLinked {
-			unlinked = append(unlinked, p)
-		}
+		unlinked = append(unlinked, playerCopies[i])
 	}
 
 	return linked, unlinked

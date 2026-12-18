@@ -1,6 +1,9 @@
 package proximity
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 var (
 	// ErrRateLimited indicates Discord Social SDK returned a rate limit error.
@@ -14,6 +17,7 @@ type LobbyMemberInfo struct {
 	UserID      uint64
 	DisplayName string
 	AvatarURL   string
+	Connected   bool
 	Metadata    map[string]string
 }
 
@@ -25,12 +29,98 @@ type VoiceParticipantState struct {
 
 // LobbyStateSnapshot is a snapshot of the active Discord Lobby and its voice call participants.
 type LobbyStateSnapshot struct {
-	LobbyID           uint64
-	Secret            string
-	Metadata          map[string]string
-	Members           []LobbyMemberInfo
-	VoiceParticipants []uint64
-	VoiceStates       map[uint64]VoiceParticipantState
+	LobbyID              uint64
+	Secret               string
+	Metadata             map[string]string
+	Members              []LobbyMemberInfo
+	VoiceParticipants    []uint64
+	CallInfoParticipants []uint64
+	VoiceStates          map[uint64]VoiceParticipantState
+}
+
+// AppliedAudioState records the last volume/mute values sent to the Discord Call SDK.
+type AppliedAudioState struct {
+	VolumePct float32
+	Muted     bool
+}
+
+// VoiceDiagnostics exposes low-level voice call state for troubleshooting.
+type VoiceDiagnostics struct {
+	RawStatus         int
+	StatusName        string
+	LastCallError     int
+	LastCallErrorStr  string
+	LastCallErrorCode int32
+	LastError         string
+	SpatialMode       SpatialMode
+	InputMode         AudioInputMode
+	VADAuto           bool
+	VADThresholdDB    float32
+	PTTReleaseDelayMs uint32
+	PTTActive         bool
+	SelfMute          bool
+	SelfDeaf          bool
+	ActiveLobbyID     uint64
+	CallParticipants  []uint64
+	SpeakingUsers     []uint64
+	AppliedTargets    map[uint64]AppliedAudioState
+}
+
+// VoiceDiagnosticsProvider is an optional interface implemented by VoiceBackend
+// implementations that expose detailed runtime diagnostics.
+type VoiceDiagnosticsProvider interface {
+	DiagnosticInfo() VoiceDiagnostics
+}
+
+// DiagnosticMemberView captures per-member linkage and audio target details.
+type DiagnosticMemberView struct {
+	UserID        uint64
+	DisplayName   string
+	Connected     bool
+	RawMetadata   map[string]string
+	InCall        bool
+	InCallInfo    bool
+	IsSpeaking    bool
+	IsRemoteMuted bool
+	IsRemoteDeaf  bool
+	LinkedPlayer  *PlayerState
+	Target        *ParticipantAudioTarget
+	Applied       *AppliedAudioState
+}
+
+// DiagnosticSnapshot is a point-in-time diagnostic view emitted by Controller.
+type DiagnosticSnapshot struct {
+	GeneratedAt        time.Time
+	Enabled            bool
+	AutoJoin           bool
+	DiscordLoggedIn    bool
+	DiscordClientReady bool
+	LocalDiscordUID    uint64
+	ActiveLobbyID      uint64
+	LobbySecretPrefix  string
+	LobbyMetadata      map[string]string
+	HostVerified       bool
+	IsHost             bool
+	RateLimited        bool
+	RateLimitUntil     time.Time
+	LastError          string
+	NoAudioInput       bool
+	IPCConnected       bool
+	IPCStale           bool
+	LastSnapshotAgeMs  int64
+	InGameRoom         bool
+	LobbyCode          string
+	MatchMakerEndpoint string
+	ServerEndpoint     string
+	Phase              GamePhase
+	MapID              int
+	HostClientID       int
+	LocalClientID      int
+	LocalPlayerID      int
+	PlayerCount        int
+	UnlinkedPlayers    []PlayerState
+	Voice              VoiceDiagnostics
+	Members            []DiagnosticMemberView
 }
 
 // LobbyBackend abstracts Discord Lobby management so proximity.Controller can be unit-tested without the SDK.
