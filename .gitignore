@@ -9,6 +9,9 @@
 build/
 bin/
 
+# Krisp Engine files
+*.kef
+
 *.msi
 cmd/bootstrapper/mod-of-us.msi
 *.wixpdb
