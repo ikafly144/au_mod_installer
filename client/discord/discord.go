@@ -144,9 +144,11 @@ type DiscordService struct {
 	queueMu sync.Mutex
 	queue   []string
 
-	signInMu  sync.Mutex
-	signingIn bool
-	loggedIn  bool
+	signInMu     sync.Mutex
+	signingIn    bool
+	loggedIn     bool
+	clientReady  bool
+	cachedUserID uint64
 
 	relationShipChangedCallbacks map[int]func([]discord.UserHandle)
 	nextRelationshipCallbackID   int

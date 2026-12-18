@@ -14,19 +14,35 @@ const discordCredentialsKey = "au_mod_installer_discord"
 func (s *DiscordService) Connect() {
 	s.client.SetStatusChangedCallback(func(arg0 discord.ClientStatus, arg1 discord.ClientError, arg2 int32) {
 		if arg0 == discord.ClientStatusReady {
+			var uid uint64
+			if user, ok := s.client.GetCurrentUserV2(); ok {
+				uid = user.Id()
+				user.Drop()
+			}
+			s.signInMu.Lock()
+			s.clientReady = true
+			if uid != 0 {
+				s.cachedUserID = uid
+			}
+			s.signInMu.Unlock()
 			slog.Info("Discord client is ready")
 			s.readyOnce.Do(func() {
 				close(s.ready)
 			})
-		}
-		if arg0 == discord.ClientStatusDisconnected {
-			slog.Info("Discord client disconnected")
+		} else {
 			s.signInMu.Lock()
-			s.loggedIn = false
+			s.clientReady = false
+			if arg0 == discord.ClientStatusDisconnected {
+				s.loggedIn = false
+				s.cachedUserID = 0
+			}
 			s.signInMu.Unlock()
-			s.readyOnce.Do(func() {
-				close(s.ready)
-			})
+			if arg0 == discord.ClientStatusDisconnected {
+				slog.Info("Discord client disconnected")
+				s.readyOnce.Do(func() {
+					close(s.ready)
+				})
+			}
 		}
 		slog.Info("Discord client status changed", "status", arg0, "error", arg1, "code", arg2)
 	})
@@ -60,6 +76,12 @@ func (s *DiscordService) IsSigningIn() bool {
 	return s.signingIn
 }
 
+func (s *DiscordService) IsClientReady() bool {
+	s.signInMu.Lock()
+	defer s.signInMu.Unlock()
+	return s.clientReady
+}
+
 func (s *DiscordService) IsReady() bool {
 	select {
 	case <-s.ready:
@@ -70,7 +92,7 @@ func (s *DiscordService) IsReady() bool {
 }
 
 func (s *DiscordService) UserInfo() (*discord.UserHandle, bool) {
-	if !s.IsLoggedIn() {
+	if !s.IsLoggedIn() || !s.IsClientReady() {
 		return nil, false
 	}
 	user, ok := s.client.GetCurrentUserV2()
@@ -223,6 +245,8 @@ func (s *DiscordService) Logout() {
 	})
 	s.signInMu.Lock()
 	s.loggedIn = false
+	s.clientReady = false
+	s.cachedUserID = 0
 	s.signInMu.Unlock()
 }
 

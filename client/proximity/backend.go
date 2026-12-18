@@ -36,6 +36,7 @@ type LobbyStateSnapshot struct {
 // LobbyBackend abstracts Discord Lobby management so proximity.Controller can be unit-tested without the SDK.
 type LobbyBackend interface {
 	IsLoggedIn() bool
+	IsClientReady() bool
 	CurrentUserID() (uint64, bool)
 	CreateOrJoinProximityLobby(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error))
 	UpdateProximityLobbyMetadata(lobbyID uint64, secret string, lobbyMeta, memberMeta map[string]string, cb func(err error))

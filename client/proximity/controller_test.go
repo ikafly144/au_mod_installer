@@ -13,6 +13,7 @@ import (
 type mockLobbyBackend struct {
 	mu           sync.Mutex
 	loggedIn     bool
+	notReady     bool
 	uid          uint64
 	joinCount    int
 	updateCount  int
@@ -29,6 +30,12 @@ func (m *mockLobbyBackend) IsLoggedIn() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.loggedIn
+}
+
+func (m *mockLobbyBackend) IsClientReady() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.loggedIn && !m.notReady
 }
 
 func (m *mockLobbyBackend) CurrentUserID() (uint64, bool) {
@@ -241,4 +248,22 @@ func TestControllerRateLimitBackoff(t *testing.T) {
 	lobby.mu.Lock()
 	assert.Equal(t, countAtBackoff, lobby.joinCount)
 	lobby.mu.Unlock()
+}
+
+func TestControllerWaitsForClientReady(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, notReady: true, uid: 100, nextLobbyID: 777}
+	voice := &mockVoiceBackend{}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "WAIT01", "1.1.1.1", 22023, "", 0, "Joined", true)
+	time.Sleep(600 * time.Millisecond)
+	lobby.mu.Lock()
+	assert.Equal(t, 0, lobby.joinCount)
+	lobby.notReady = false
+	lobby.mu.Unlock()
+
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 777
+	}, 2*time.Second, 30*time.Millisecond)
 }

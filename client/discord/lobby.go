@@ -13,17 +13,36 @@ import (
 var _ proximity.LobbyBackend = (*DiscordService)(nil)
 
 func (s *DiscordService) CurrentUserID() (uint64, bool) {
+	s.signInMu.Lock()
+	loggedIn := s.loggedIn
+	ready := s.clientReady
+	cached := s.cachedUserID
+	s.signInMu.Unlock()
+	if !loggedIn {
+		return 0, false
+	}
+	if cached != 0 {
+		return cached, true
+	}
+	if !ready {
+		return 0, false
+	}
 	user, ok := s.UserInfo()
 	if !ok || user == nil {
 		return 0, false
 	}
 	defer user.Drop()
 	id := user.Id()
+	if id != 0 {
+		s.signInMu.Lock()
+		s.cachedUserID = id
+		s.signInMu.Unlock()
+	}
 	return id, id != 0
 }
 
 func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
-	if !s.IsLoggedIn() {
+	if !s.IsLoggedIn() || !s.IsClientReady() {
 		if cb != nil {
 			cb(0, proximity.ErrNotLoggedIn)
 		}

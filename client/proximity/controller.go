@@ -468,6 +468,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	autoJoin := c.autoJoin
 	manualDisc := c.manualDisconnected
 	loggedIn := c.lobby.IsLoggedIn()
+	clientReady := c.lobby.IsClientReady()
 	secret, lobbyMeta, memberMeta, isHost, hasReadyIDs := c.desiredRoomSessionLocked()
 	activeLobbyID := c.activeLobbyID
 	currentSecret := c.currentSecret
@@ -484,6 +485,9 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 		if activeLobbyID != 0 {
 			c.leaveActiveLobbyAndCall()
 		}
+		return
+	}
+	if !clientReady {
 		return
 	}
 
@@ -653,7 +657,7 @@ func (c *Controller) desiredRoomSessionLocked() (secret string, lobbyMeta, membe
 		isHost = s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
 		memberMeta = encodeLocalMemberMeta(s)
 		hasReadyIDs = s.LocalClientID > 0 && s.LocalPlayerID >= 0
-		if isHost {
+		if isHost && c.lobby.IsClientReady() {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				lobbyMeta = EncodeLobbyMetadata(c.defaultCfg, uid)
 			}
@@ -666,7 +670,7 @@ func (c *Controller) desiredRoomSessionLocked() (secret string, lobbyMeta, membe
 		secret = ComputeLobbySecret(r.MatchMakerIP, r.MatchMakerPort, r.ServerIP, r.ServerPort, r.LobbyCode)
 		isHost = r.IsHost
 		hasReadyIDs = true
-		if isHost {
+		if isHost && c.lobby.IsClientReady() {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				lobbyMeta = EncodeLobbyMetadata(c.defaultCfg, uid)
 			}
