@@ -12,6 +12,10 @@
         {
             "name": "direct_join",
             "value": true
+        },
+        {
+            "name": "proximity_voice",
+            "value": true
         }
     ],
     "files": [

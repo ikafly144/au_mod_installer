@@ -47,6 +47,7 @@ $distPath = Join-Path $repoRoot $DistDir
 $buildPath = Join-Path $distPath $BuildDirName
 $exePath = Join-Path $buildPath $BinaryName
 $dllPath = Join-Path $repoRoot "mus-libs\discord_partner_sdk.dll"
+$krispDllPath = Join-Path $repoRoot "mus-libs\discord_krisp.dll"
 $iconPath = Join-Path $repoRoot "client\icon.ico"
 $wxsPath = Join-Path $repoRoot "installer\wix\product.wxs"
 $stagePath = Join-Path $distPath "wix"
@@ -67,6 +68,9 @@ if (-not (Test-Path $exePath)) {
 if (-not (Test-Path $dllPath)) {
     throw "Discord SDK DLL not found: $dllPath"
 }
+if (-not (Test-Path $krispDllPath)) {
+    throw "Discord Krisp DLL not found: $krispDllPath"
+}
 if (-not (Test-Path $iconPath)) {
     throw "Icon not found: $iconPath"
 }
@@ -81,6 +85,7 @@ New-Item -Path $stagePath -ItemType Directory | Out-Null
 
 Copy-Item -Path $exePath -Destination $stagePath -Force
 Copy-Item -Path $dllPath -Destination $stagePath -Force
+Copy-Item -Path $krispDllPath -Destination $stagePath -Force
 
 $updaterPath = Join-Path $buildPath "updater.exe"
 if (-not (Test-Path $updaterPath)) {

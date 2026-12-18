@@ -27,6 +27,7 @@ import (
 	sdk "github.com/ikafly144/discord_social_sdk"
 
 	"github.com/ikafly144/au_mod_installer/client/discord"
+	"github.com/ikafly144/au_mod_installer/client/proximity"
 	"github.com/ikafly144/au_mod_installer/client/rest"
 	commonrest "github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
@@ -49,6 +50,7 @@ type App struct {
 	EpicApi            *aumgr.EpicApi
 
 	DiscordService *discord.DiscordService
+	Proximity      *proximity.Controller
 
 	// Running profile state
 	runningProfileMu   sync.Mutex
@@ -56,9 +58,11 @@ type App struct {
 	launchingProfileID uuid.UUID
 	launchingProfile   bool
 	runningDirectJoin  bool
+	runningProximity   bool
 	runningGamePID     int
 	runningStartedAt   time.Time
 	lobbyPollStop      func()
+	proximityIPCStop   context.CancelFunc
 	lobbyInfo          *IPCLobbyInfo
 
 	// Callbacks for state changes
@@ -318,7 +322,24 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 		DiscordService:     activityService,
 	}
 
+	if activityService != nil {
+		a.Proximity = proximity.NewController(activityService, activityService.Voice())
+		activityService.AddNoAudioInputCallback(func(inputDetected bool) {
+			if a.Proximity != nil {
+				a.Proximity.SetNoAudioInputWarning(!inputDetected)
+			}
+		})
+	}
+
 	return a, nil
+}
+
+func (a *App) Close() {
+	a.StopLobbyPolling()
+	a.StopProximityIPC()
+	if a.Proximity != nil {
+		a.Proximity.Close()
+	}
 }
 
 func (a *App) DetectGamePath() (string, error) {

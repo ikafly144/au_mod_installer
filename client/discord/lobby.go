@@ -1,0 +1,230 @@
+package discord
+
+import (
+	"fmt"
+	"log/slog"
+	"strings"
+
+	discord "github.com/ikafly144/discord_social_sdk"
+
+	"github.com/ikafly144/au_mod_installer/client/proximity"
+)
+
+var _ proximity.LobbyBackend = (*DiscordService)(nil)
+
+func (s *DiscordService) CurrentUserID() (uint64, bool) {
+	user, ok := s.UserInfo()
+	if !ok || user == nil {
+		return 0, false
+	}
+	defer user.Drop()
+	id := user.Id()
+	return id, id != 0
+}
+
+func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
+	if !s.IsLoggedIn() {
+		if cb != nil {
+			cb(0, proximity.ErrNotLoggedIn)
+		}
+		return
+	}
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		if cb != nil {
+			cb(0, fmt.Errorf("lobby secret cannot be empty"))
+		}
+		return
+	}
+
+	lobbyProps, cleanupLobby := discord.PropertiesFromMap(lobbyMeta)
+	defer cleanupLobby()
+	memberProps, cleanupMember := discord.PropertiesFromMap(memberMeta)
+	defer cleanupMember()
+
+	s.client.CreateOrJoinLobbyWithMetadata(secret, lobbyProps, memberProps, func(result *discord.ClientResult, lobbyID uint64) {
+		if result == nil || !result.Successful() {
+			err := clientResultError("create/join lobby", result)
+			slog.Warn("Failed to create/join proximity Discord lobby", "error", err)
+			if cb != nil {
+				cb(0, err)
+			}
+			return
+		}
+		s.lobbyMu.Lock()
+		s.activeLobbyID = lobbyID
+		s.activeLobbySecret = secret
+		s.lobbyMu.Unlock()
+
+		slog.Info("Joined proximity Discord lobby", "lobbyID", lobbyID)
+		if cb != nil {
+			cb(lobbyID, nil)
+		}
+	})
+}
+
+func (s *DiscordService) UpdateProximityLobbyMetadata(lobbyID uint64, secret string, lobbyMeta, memberMeta map[string]string, cb func(err error)) {
+	if !s.IsLoggedIn() {
+		if cb != nil {
+			cb(proximity.ErrNotLoggedIn)
+		}
+		return
+	}
+	if secret == "" {
+		s.lobbyMu.RLock()
+		secret = s.activeLobbySecret
+		s.lobbyMu.RUnlock()
+	}
+	if secret == "" {
+		if cb != nil {
+			cb(ErrNotConnectedToLobby)
+		}
+		return
+	}
+
+	lobbyProps, cleanupLobby := discord.PropertiesFromMap(lobbyMeta)
+	defer cleanupLobby()
+	memberProps, cleanupMember := discord.PropertiesFromMap(memberMeta)
+	defer cleanupMember()
+
+	s.client.CreateOrJoinLobbyWithMetadata(secret, lobbyProps, memberProps, func(result *discord.ClientResult, _ uint64) {
+		if result == nil || !result.Successful() {
+			err := clientResultError("update lobby metadata", result)
+			slog.Warn("Failed to update proximity lobby metadata", "lobbyID", lobbyID, "error", err)
+			if cb != nil {
+				cb(err)
+			}
+			return
+		}
+		if cb != nil {
+			cb(nil)
+		}
+	})
+}
+
+func (s *DiscordService) LeaveProximityLobby(lobbyID uint64, cb func(err error)) {
+	s.lobbyMu.Lock()
+	if lobbyID == 0 {
+		lobbyID = s.activeLobbyID
+	}
+	if s.activeLobbyID == lobbyID {
+		s.activeLobbyID = 0
+		s.activeLobbySecret = ""
+	}
+	s.lobbyMu.Unlock()
+
+	if lobbyID == 0 {
+		if cb != nil {
+			cb(nil)
+		}
+		return
+	}
+
+	s.client.LeaveLobby(lobbyID, func(result *discord.ClientResult) {
+		if result == nil || !result.Successful() {
+			err := clientResultError("leave lobby", result)
+			slog.Warn("Failed to leave proximity Discord lobby", "lobbyID", lobbyID, "error", err)
+			if cb != nil {
+				cb(err)
+			}
+			return
+		}
+		slog.Info("Left proximity Discord lobby", "lobbyID", lobbyID)
+		if cb != nil {
+			cb(nil)
+		}
+	})
+}
+
+func (s *DiscordService) GetProximityLobbySnapshot(lobbyID uint64) (*proximity.LobbyStateSnapshot, bool) {
+	if s.client == nil || lobbyID == 0 {
+		return nil, false
+	}
+	handle, ok := s.client.GetLobbyHandle(lobbyID)
+	if !ok {
+		return nil, false
+	}
+	defer handle.Drop()
+
+	s.lobbyMu.RLock()
+	secret := s.activeLobbySecret
+	s.lobbyMu.RUnlock()
+
+	meta := handle.Metadata().ToMapAndFree()
+
+	var voiceParticipants []uint64
+	voiceStates := make(map[uint64]proximity.VoiceParticipantState)
+	if callInfo, ok := handle.GetCallInfoHandle(); ok {
+		voiceParticipants = callInfo.GetParticipants()
+		for _, pid := range voiceParticipants {
+			if vs, ok := callInfo.GetVoiceStateHandle(pid); ok {
+				voiceStates[pid] = proximity.VoiceParticipantState{
+					SelfMute: vs.SelfMute(),
+					SelfDeaf: vs.SelfDeaf(),
+				}
+				vs.Drop()
+			}
+		}
+		callInfo.Drop()
+	}
+
+	rawMembers := handle.LobbyMembers()
+	members := make([]proximity.LobbyMemberInfo, 0, len(rawMembers))
+	for i := range rawMembers {
+		m := &rawMembers[i]
+		mID := m.Id()
+		mMeta := m.Metadata().ToMapAndFree()
+		var displayName, avatarURL string
+		if user, ok := m.User(); ok {
+			if dName := strings.TrimSpace(user.DisplayName()); dName != "" {
+				displayName = dName
+			} else if gName, ok := user.GlobalName(); ok && strings.TrimSpace(gName) != "" {
+				displayName = strings.TrimSpace(gName)
+			} else {
+				displayName = user.Username()
+			}
+			avatarURL = user.AvatarUrl(discord.UserHandleAvatarTypeGif, discord.UserHandleAvatarTypePng)
+			user.Drop()
+		}
+		if displayName == "" {
+			displayName = fmt.Sprintf("User %d", mID)
+		}
+		members = append(members, proximity.LobbyMemberInfo{
+			UserID:      mID,
+			DisplayName: displayName,
+			AvatarURL:   avatarURL,
+			Metadata:    mMeta,
+		})
+		m.Drop()
+	}
+
+	return &proximity.LobbyStateSnapshot{
+		LobbyID:           lobbyID,
+		Secret:            secret,
+		Metadata:          meta,
+		Members:           members,
+		VoiceParticipants: voiceParticipants,
+		VoiceStates:       voiceStates,
+	}, true
+}
+
+func (s *DiscordService) AddLobbyChangedCallback(cb func(lobbyID uint64)) int {
+	if cb == nil {
+		return 0
+	}
+	s.lobbyMu.Lock()
+	defer s.lobbyMu.Unlock()
+	s.nextLobbyCallbackID++
+	id := s.nextLobbyCallbackID
+	s.lobbyChangedCallbacks[id] = cb
+	return id
+}
+
+func (s *DiscordService) RemoveLobbyChangedCallback(id int) {
+	if id == 0 {
+		return
+	}
+	s.lobbyMu.Lock()
+	defer s.lobbyMu.Unlock()
+	delete(s.lobbyChangedCallbacks, id)
+}

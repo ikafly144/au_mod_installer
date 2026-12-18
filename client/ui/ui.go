@@ -218,8 +218,10 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	state.InitVoiceSubsystem(ctx)
 	onClosed := func() {
 		state.SetWindowVisible(false)
+		state.ShutdownVoiceSubsystem()
 		if state.CloseIPC != nil {
 			state.CloseIPC()
 		}

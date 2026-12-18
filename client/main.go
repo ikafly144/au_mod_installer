@@ -119,10 +119,11 @@ func main() {
 
 func realMain(sharedURI string, sharedArchive string) error {
 	var (
-		localMode string
-		server    string
-		silent    bool
-		initial   bool
+		localMode    string
+		server       string
+		silent       bool
+		initial      bool
+		proximitySim bool
 	)
 
 	a := app.New()
@@ -150,7 +151,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 	go func() {
 		for {
 			sdk.RunCallbacks()
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
 	}()
 
@@ -158,6 +159,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 	flag.StringVar(&server, "server", DefaultServer, "URL of the mod server")
 	flag.BoolVar(&silent, "silent", false, "Start minimized in system tray")
 	flag.BoolVar(&initial, "initial", false, "Indicates the application was launched from updater on startup")
+	flag.BoolVar(&proximitySim, "proximity-sim", false, "Enable synthetic proximity voice simulator for testing")
 	flag.Parse()
 
 	if err := registerScheme(); err != nil {
@@ -237,6 +239,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 			uicommon.WithRestClient(client),
 			uicommon.WithActivityService(activityService),
 			uicommon.WithInitial(initial),
+			uicommon.WithProximitySim(proximitySim),
 		),
 		ui.WithStateInit(func(s *uicommon.State) {
 			go startIPCListener(s)

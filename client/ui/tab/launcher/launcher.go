@@ -65,6 +65,7 @@ type Launcher struct {
 	roomLinkTray           *fyne.Container
 	roomLinkTrayToggle     *widget.Button
 	roomLinkTrayExpanded   bool
+	voicePanel             *voicePanel
 	createProfileButton    *widget.Button
 	importProfileButton    *widget.Button
 
@@ -563,8 +564,10 @@ func (l *Launcher) restoreRunningProfiles() {
 		if !directJoinEnabled && l.state.Core.HasDirectJoinFeature(prof.Versions()) {
 			directJoinEnabled = true
 		}
-		slog.Info("Restoring running profile from lock file", "profile_id", info.ProfileID, "game_pid", info.GamePID, "direct_join", directJoinEnabled, "play_started_at", info.PlayStartedAt)
+		proximityEnabled := l.state.Core.HasProximityVoiceFeature(prof.Versions())
+		slog.Info("Restoring running profile from lock file", "profile_id", info.ProfileID, "game_pid", info.GamePID, "direct_join", directJoinEnabled, "proximity_voice", proximityEnabled, "play_started_at", info.PlayStartedAt)
 		l.state.Core.SetRunningDirectJoin(directJoinEnabled)
+		l.state.Core.SetRunningProximityVoice(proximityEnabled)
 		l.state.Core.SetRunningPlayStartedAt(info.PlayStartedAt)
 		l.state.Core.SetRunningProfile(info.ProfileID)
 		restored = true
@@ -2262,7 +2265,10 @@ func (l *Launcher) Tab() (*container.TabItem, error) {
 		)),
 	)
 
+	l.voicePanel = newVoicePanel(l)
+
 	footer := container.NewVBox(
+		l.voicePanel.widget(),
 		l.roomLinkTray,
 		l.launchButton,
 		l.state.ErrorText,
@@ -2316,6 +2322,7 @@ func (l *Launcher) runLaunch() {
 		return
 	}
 	l.state.Core.SetRunningDirectJoin(false)
+	l.state.Core.SetRunningProximityVoice(false)
 
 	launchDialog, launchProgress := l.newLaunchProgressDialog()
 	l.state.Core.SetLaunchingProfile(targetProfile.ID, true)
@@ -2381,6 +2388,7 @@ func (l *Launcher) runLaunch() {
 			progressShown = false
 		})
 		l.state.Core.SetRunningDirectJoin(l.state.Core.HasDirectJoinFeature(resolvedVersions))
+		l.state.Core.SetRunningProximityVoice(l.state.Core.HasProximityVoiceFeature(resolvedVersions))
 		l.state.Core.SetLaunchingProfile(targetProfile.ID, false)
 		l.state.Core.SetRunningProfile(targetProfile.ID)
 		fyne.DoAndWait(l.checkLaunchState)
@@ -2389,6 +2397,8 @@ func (l *Launcher) runLaunch() {
 		l.state.Launch(path, l.state.Core.HasDirectJoinFeature(resolvedVersions))
 		l.state.Core.StopLobbyPolling()
 		l.state.Core.SetRunningDirectJoin(false)
+		l.state.Core.SetRunningProximityVoice(false)
+		l.state.Core.SetRunningProximityVoice(false)
 		l.state.Core.SetRunningPlayStartedAt(time.Time{})
 		l.state.Core.ClearRunningProfile(targetProfile.ID)
 		fyne.DoAndWait(l.checkLaunchState)

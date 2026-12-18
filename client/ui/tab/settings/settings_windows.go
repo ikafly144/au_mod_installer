@@ -464,17 +464,20 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 		),
 	))
 
+	voicePage := s.newVoiceSettingsPage()
 	openSourcePage := s.newOpenSourcePage()
 
 	pageTitles := []string{
 		lang.LocalizeKey("settings.page.general", "General"),
 		lang.LocalizeKey("settings.page.account", "Account"),
+		lang.LocalizeKey("settings.page.voice", "Voice / Proximity VC"),
 		lang.LocalizeKey("settings.page.advanced", "Advanced"),
 		lang.LocalizeKey("settings.page.opensource", "Open Source Licenses"),
 	}
 	pageContents := []fyne.CanvasObject{
 		basicPage,
 		accountPage,
+		voicePage,
 		advancedPage,
 		openSourcePage,
 	}
@@ -634,6 +637,7 @@ func (s *Settings) discordLogin() {
 			}
 			if success {
 				s.refreshDiscordAccountInfo()
+				s.state.ApplyVoicePreferences(uicommon.LoadVoicePreferences())
 				s.state.ShowInfoDialog(
 					lang.LocalizeKey("settings.login_success", "Login Successful"),
 					lang.LocalizeKey("settings.login_success_message", "You have been logged in successfully."),
