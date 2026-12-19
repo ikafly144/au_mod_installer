@@ -26,6 +26,7 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/client/core"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 	"github.com/ikafly144/au_mod_installer/pkg/profile"
 
@@ -159,6 +160,9 @@ func (r *Repository) updateModList(filter string) {
 
 	searchText := strings.ToLower(filter)
 	for _, mod := range mods {
+		if mod.ID == modmgr.ModIDLobbyUtils {
+			continue
+		}
 		if searchText != "" && !strings.Contains(strings.ToLower(mod.Name), searchText) {
 			continue
 		}
@@ -214,7 +218,7 @@ func (r *Repository) updateModList(filter string) {
 
 		// Add some padding/background similar to a Card
 		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.StrokeColor = theme.Color(theme.ColorNameButton)
+		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 		bg.StrokeWidth = 1
 		bg.CornerRadius = theme.InputRadiusSize()
 
@@ -234,9 +238,7 @@ func (r *Repository) updateModList(filter string) {
 	if !noMore && len(mods) > 0 {
 		objs = append(objs, widget.NewButton(lang.LocalizeKey("repository.load_next", "Load more..."), r.LoadNext))
 	} else if len(mods) > 0 {
-		endLabel := widget.NewLabel(lang.LocalizeKey("common.scroll_end_reached", "Reached the bottom."))
-		endLabel.Alignment = fyne.TextAlignCenter
-		endLabel.Importance = widget.LowImportance
+		endLabel := uitheme.NewSecondaryLabelWithStyle(lang.LocalizeKey("common.scroll_end_reached", "Reached the bottom."), fyne.TextAlignCenter, fyne.TextStyle{})
 		objs = append(objs, container.NewCenter(endLabel))
 	}
 
@@ -607,7 +609,7 @@ func repositoryListSummary(text string, maxRunes int) string {
 }
 
 func placeholderModThumbnail(size int) image.Image {
-	return image.NewPaletted(image.Rect(0, 0, max(size, 1), max(size, 1)), color.Palette{theme.Color(theme.ColorNameDisabled)})
+	return image.NewPaletted(image.Rect(0, 0, max(size, 1), max(size, 1)), color.Palette{theme.Color(theme.ColorNameInputBorder)})
 }
 
 func centerCropSquareThumbnail(src image.Image) image.Image {

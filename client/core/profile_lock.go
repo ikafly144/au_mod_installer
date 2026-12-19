@@ -24,11 +24,13 @@ const (
 )
 
 type profileLaunchLockState struct {
-	State             string `json:"state"`
-	StarterPID        int    `json:"starter_pid,omitzero"`
-	GamePID           int    `json:"game_pid,omitzero"`
-	DirectJoinEnabled bool   `json:"direct_join_enabled,omitzero"`
-	StartedAtUnixNano int64  `json:"started_at_unix_nano,omitzero"`
+	State                 string `json:"state"`
+	StarterPID            int    `json:"starter_pid,omitzero"`
+	GamePID               int    `json:"game_pid,omitzero"`
+	DirectJoinEnabled     bool   `json:"direct_join_enabled,omitzero"`
+	ProximityVoiceEnabled bool   `json:"proximity_voice_enabled,omitzero"`
+	CapabilitiesRecorded  bool   `json:"capabilities_recorded,omitzero"`
+	StartedAtUnixNano     int64  `json:"started_at_unix_nano,omitzero"`
 }
 
 type ProfileLaunchLock struct {
@@ -66,7 +68,7 @@ func (a *App) AcquireProfileLaunchLock(profileID uuid.UUID) (*ProfileLaunchLock,
 	return nil, fmt.Errorf("%w: %s", ErrProfileLaunchBusy, profileID.String())
 }
 
-func (l *ProfileLaunchLock) SetGamePID(gamePID int, startedAt time.Time, directJoinEnabled bool) error {
+func (l *ProfileLaunchLock) SetGamePID(gamePID int, startedAt time.Time, directJoinEnabled bool, proximityVoiceEnabled bool) error {
 	if l == nil || l.path == "" || l.profileID == uuid.Nil() {
 		return nil
 	}
@@ -82,11 +84,13 @@ func (l *ProfileLaunchLock) SetGamePID(gamePID int, startedAt time.Time, directJ
 		return fmt.Errorf("profile lock already released")
 	}
 	state := profileLaunchLockState{
-		State:             profileLockStateRunning,
-		StarterPID:        os.Getpid(),
-		GamePID:           gamePID,
-		DirectJoinEnabled: directJoinEnabled,
-		StartedAtUnixNano: startedAt.UnixNano(),
+		State:                 profileLockStateRunning,
+		StarterPID:            os.Getpid(),
+		GamePID:               gamePID,
+		DirectJoinEnabled:     directJoinEnabled,
+		ProximityVoiceEnabled: proximityVoiceEnabled,
+		CapabilitiesRecorded:  true,
+		StartedAtUnixNano:     startedAt.UnixNano(),
 	}
 	if err := writeProfileLockState(l.path, state); err != nil {
 		return fmt.Errorf("failed to update profile lock with game pid: %w", err)
@@ -209,10 +213,12 @@ func reconcileProfileLock(lockPath string) (bool, error) {
 }
 
 type RunningProfileInfo struct {
-	ProfileID         uuid.UUID
-	GamePID           int
-	DirectJoinEnabled bool
-	PlayStartedAt     time.Time
+	ProfileID             uuid.UUID
+	GamePID               int
+	DirectJoinEnabled     bool
+	ProximityVoiceEnabled bool
+	CapabilitiesRecorded  bool
+	PlayStartedAt         time.Time
 }
 
 // LoadRunningProfilesFromLocks scans the profile lock directory and returns information
@@ -260,10 +266,12 @@ func (a *App) LoadRunningProfilesFromLocks() ([]RunningProfileInfo, error) {
 				playStartedAt = time.Unix(0, state.StartedAtUnixNano)
 			}
 			runningProfiles = append(runningProfiles, RunningProfileInfo{
-				ProfileID:         profileID,
-				GamePID:           state.GamePID,
-				DirectJoinEnabled: state.DirectJoinEnabled,
-				PlayStartedAt:     playStartedAt,
+				ProfileID:             profileID,
+				GamePID:               state.GamePID,
+				DirectJoinEnabled:     state.DirectJoinEnabled,
+				ProximityVoiceEnabled: state.ProximityVoiceEnabled,
+				CapabilitiesRecorded:  state.CapabilitiesRecorded,
+				PlayStartedAt:         playStartedAt,
 			})
 		}
 	}

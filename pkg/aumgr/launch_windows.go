@@ -58,8 +58,10 @@ func launchDefault(amongUsDir string, dllDir string, directJoinInfo DirectJoinIn
 		finalArgs = append(finalArgs, "--lobby-code", directJoinInfo.LobbyCode)
 		finalArgs = append(finalArgs, "--server-ip", directJoinInfo.ServerIP, "--server-port", strconv.FormatUint(uint64(directJoinInfo.ServerPort), 10))
 	}
-	if directJoinInfo.MatchMakerIp != "" && directJoinInfo.MatchMakerPort > 0 {
-		finalArgs = append(finalArgs, "--matchmaker-ip", directJoinInfo.MatchMakerIp, "--matchmaker-port", strconv.FormatUint(uint64(directJoinInfo.MatchMakerPort), 10))
+	if directJoinInfo.MatchMakerIp != "" {
+		if mmPort := ResolveMatchMakerPort(directJoinInfo.MatchMakerIp, directJoinInfo.MatchMakerPort); mmPort > 0 {
+			finalArgs = append(finalArgs, "--matchmaker-ip", directJoinInfo.MatchMakerIp, "--matchmaker-port", strconv.FormatUint(uint64(mmPort), 10))
+		}
 	}
 
 	cmd := exec.Command(exePath, finalArgs...)

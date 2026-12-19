@@ -29,12 +29,12 @@ import (
 	"fyne.io/fyne/v2/data/binding"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/lang"
-	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"golang.org/x/sys/windows"
 
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 	"github.com/ikafly144/au_mod_installer/common/versioning"
 )
 
@@ -57,9 +57,11 @@ type Settings struct {
 	epicLoginButton  *widget.Button
 	epicLogoutButton *widget.Button
 
-	discordAccountLabel *widget.Label
-	discordLoginButton  *widget.Button
-	discordLogoutButton *widget.Button
+	discordAccountLabel         *widget.Label
+	discordLoginButton          *uicommon.DiscordBlurpleButton
+	discordLogoutButton         *widget.Button
+	discordSocialSection        *fyne.Container
+	discordSocialSettingsButton *widget.Button
 
 	displayScaleValues  map[string]float32
 	scaleControlSyncing bool
@@ -220,10 +222,33 @@ func NewSettings(state *uicommon.State) *Settings {
 
 	s.epicLoginButton = widget.NewButton(lang.LocalizeKey("settings.epic_login", "Login"), s.showEpicLoginDialog)
 	s.epicLogoutButton = widget.NewButton(lang.LocalizeKey("settings.epic_logout", "Logout"), s.epicLogout)
-	s.discordLoginButton = widget.NewButton(lang.LocalizeKey("settings.discord_login", "Login"), s.discordLogin)
+	s.discordLoginButton = uicommon.NewDiscordBlurpleButton(lang.LocalizeKey("settings.discord_login", "Sign in with Discord"), func() {
+		uicommon.StartDiscordAccountLinking(s.state, s.refreshDiscordAccountInfo)
+	})
 	s.discordLoginButton.Disable()
-	s.discordLogoutButton = widget.NewButton(lang.LocalizeKey("settings.discord_logout", "Logout"), s.discordLogout)
+	s.discordLogoutButton = widget.NewButton(lang.LocalizeKey("settings.discord_logout", "Logout"), func() {
+		uicommon.ConfirmDiscordLogout(s.state, s.refreshDiscordAccountInfo)
+	})
 	s.discordLogoutButton.Hide()
+	s.discordSocialSettingsButton = widget.NewButtonWithIcon(
+		lang.LocalizeKey("settings.discord_social_experience.title", "Discord Social Experience"),
+		theme.SettingsIcon(),
+		s.openDiscordSocialSettings,
+	)
+	discordSocialDesc := uitheme.NewSecondaryLabel(lang.LocalizeKey("settings.discord_social_experience.description", "Manage global privacy and communication settings for Discord Social SDK in Discord."))
+	discordSocialDesc.Wrapping = fyne.TextWrapWord
+	s.discordSocialSection = container.NewVBox(
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle(lang.LocalizeKey("settings.discord_social_experience.title", "Discord Social Experience"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		discordSocialDesc,
+		container.NewHBox(s.discordSocialSettingsButton),
+	)
+	s.discordSocialSection.Hide()
+	if s.state != nil && s.state.Core != nil && s.state.Core.DiscordService != nil {
+		ds := s.state.Core.DiscordService
+		ds.AddClientReadyCallback(s.refreshDiscordAccountInfo)
+		ds.AddLogoutCallback(s.refreshDiscordAccountInfo)
+	}
 
 	s.ClearCacheButton = widget.NewButtonWithIcon(lang.LocalizeKey("settings.clear_cache", "Clear Mod Cache"), theme.DeleteIcon(), s.clearCache)
 
@@ -338,9 +363,10 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 
 	revision := fyne.CurrentApp().Metadata().Custom["revision"]
 	revision = revision[:min(7, len(revision))]
-	versionContent := widget.NewLabelWithStyle(lang.LocalizeKey("settings.app.version", "version: {{.Version}} ({{.Revision}})", map[string]any{"Version": s.state.Version, "Revision": revision}), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	versionContent := widget.NewLabelWithStyle(lang.LocalizeKey("settings.app.version", "Version: {{.Version}} ({{.Revision}})", map[string]any{"Version": s.state.Version, "Revision": revision}), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 	versionContent.Wrapping = fyne.TextWrapWord
-	basicPage := container.NewVScroll(container.NewVBox(
+	basicRefresh := &settingsPageRefresher{}
+	basicContent := container.NewVBox(
 		widget.NewCard(
 			lang.LocalizeKey("settings.app.title", "Mod of Us"),
 			lang.LocalizeKey("settings.app.subtitle",
@@ -376,21 +402,26 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 		widget.NewCard(
 			lang.LocalizeKey("settings.display_scale", "Display Scale"),
 			"",
-			settingsEntry(
-				lang.LocalizeKey("settings.display_scale_hint", "Adjust UI display scale"),
-				container.NewBorder(
-					nil,
-					s.DisplayScaleSlider,
-					nil,
-					container.New(layout.NewGridWrapLayout(fyne.NewSize(110, s.DisplayScaleSelect.MinSize().Height)), s.DisplayScaleSelect),
+			container.NewVBox(
+				settingsEntryWithRefresh(
+					lang.LocalizeKey("settings.display_scale_label", "Scale"),
+					container.NewBorder(
+						nil,
+						nil,
+						nil,
+						fixedWidthBox(84, s.DisplayScaleSelect),
+						s.DisplayScaleSlider,
+					),
+					basicRefresh.Request,
 				),
+				newHintLabel(lang.LocalizeKey("settings.display_scale_hint", "Adjust the UI display scale.")),
 			),
 		),
 		widget.NewCard(
 			lang.LocalizeKey("settings.auto_sharing", "Auto Sharing"),
 			"",
 			container.NewVBox(
-				s.AutoSharingCheck,
+				newWrappedCheckFor(s.AutoSharingCheck, lang.LocalizeKey("settings.auto_sharing_label", "Enable Room Auto Sharing"), basicRefresh.Request),
 				newHintLabel(lang.LocalizeKey("settings.auto_sharing_hint", "Automatically generate and update join link when joining a room.")),
 			),
 		),
@@ -398,7 +429,7 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 			lang.LocalizeKey("settings.tray_resident", "System Tray"),
 			"",
 			container.NewVBox(
-				s.TrayResidentCheck,
+				newWrappedCheckFor(s.TrayResidentCheck, lang.LocalizeKey("settings.tray_resident_label", "Stay in System Tray"), basicRefresh.Request),
 				newHintLabel(lang.LocalizeKey("settings.tray_resident_hint", "Keep running in the background and stay in the system tray when the window is closed.")),
 			),
 		),
@@ -406,9 +437,9 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 			lang.LocalizeKey("settings.autostart", "Run on Startup"),
 			"",
 			container.NewVBox(
-				s.AutoStartCheck,
+				newWrappedCheckFor(s.AutoStartCheck, lang.LocalizeKey("settings.autostart_label", "Launch on OS Startup"), basicRefresh.Request),
 				newHintLabel(lang.LocalizeKey("settings.autostart_hint", "Automatically start the application when Windows starts.")),
-				s.StartSilentCheck,
+				newWrappedCheckFor(s.StartSilentCheck, lang.LocalizeKey("settings.start_silent_label", "Start Minimized to Tray on OS Startup"), basicRefresh.Request),
 				newHintLabel(lang.LocalizeKey("settings.start_silent_hint", "Start the application minimized in the system tray when launching on OS startup.")),
 			),
 		),
@@ -417,7 +448,10 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 			"",
 			container.NewVBox(s.ClearCacheButton),
 		),
-	))
+	)
+	basicPage := container.NewVScroll(basicContent)
+	basicRefresh.scroll = basicPage
+	basicRefresh.content = basicContent
 
 	accountPage := container.NewVScroll(container.NewVBox(
 		widget.NewCard(
@@ -426,6 +460,7 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 			container.NewVBox(
 				s.discordAccountLabel,
 				container.NewHBox(s.discordLoginButton, s.discordLogoutButton),
+				s.discordSocialSection,
 			),
 		),
 		widget.NewCard(
@@ -446,35 +481,45 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 	)
 	warningText.Wrapping = fyne.TextWrapBreak
 
-	advancedPage := container.NewVScroll(container.NewVBox(
+	advRefresh := &settingsPageRefresher{}
+	advancedContent := container.NewVBox(
 		warningText,
 		widget.NewCard(
 			lang.LocalizeKey("settings.update_channel", "Update Channel"),
 			"",
-			settingsEntry(lang.LocalizeKey("settings.update_branch_input", "Update Branch"), container.NewVBox(
-				s.BranchEntry,
+			container.NewVBox(
+				settingsEntryWithRefresh(lang.LocalizeKey("settings.update_branch_input", "Update Branch"), s.BranchEntry, advRefresh.Request),
 				s.BranchHintLabel,
 				s.BranchStatusLabel,
-			)),
+			),
 		),
 		widget.NewCard(
 			lang.LocalizeKey("settings.data_management", "Data Management"),
 			"",
 			container.NewVBox(s.DeleteAmongUsDataButton),
 		),
-	))
+	)
+	advancedPage := container.NewVScroll(advancedContent)
+	advRefresh.scroll = advancedPage
+	advRefresh.content = advancedContent
 
+	voicePage, stopVoiceTest := s.newVoiceSettingsPage()
+	if stopVoiceTest != nil {
+		s.state.RegisterVoiceTestStopper(stopVoiceTest)
+	}
 	openSourcePage := s.newOpenSourcePage()
 
 	pageTitles := []string{
 		lang.LocalizeKey("settings.page.general", "General"),
 		lang.LocalizeKey("settings.page.account", "Account"),
+		lang.LocalizeKey("settings.page.voice", "Voice"),
 		lang.LocalizeKey("settings.page.advanced", "Advanced"),
 		lang.LocalizeKey("settings.page.opensource", "Open Source Licenses"),
 	}
 	pageContents := []fyne.CanvasObject{
 		basicPage,
 		accountPage,
+		voicePage,
 		advancedPage,
 		openSourcePage,
 	}
@@ -498,6 +543,9 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 		if id < 0 || id >= len(pageContents) {
 			return
 		}
+		if pageContents[id] != voicePage && stopVoiceTest != nil {
+			stopVoiceTest()
+		}
 		pageTitle.SetText(pageTitles[id])
 		pageContainer.Objects = []fyne.CanvasObject{pageContents[id]}
 		pageContainer.Refresh()
@@ -509,7 +557,7 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 		navList,
 	)
 	navPanelMinWidth := canvas.NewRectangle(color.Transparent)
-	navPanelMinWidth.SetMinSize(fyne.NewSize(220, 0))
+	navPanelMinWidth.SetMinSize(fyne.NewSize(settingsNavMinWidth, 0))
 	navPanelContainer := container.NewStack(navPanelMinWidth, navPanel)
 	contentPanel := container.NewPadded(container.NewBorder(
 		container.NewVBox(pageTitle, widget.NewSeparator()),
@@ -562,6 +610,7 @@ func (s *Settings) refreshDiscordAccountInfo() {
 			s.discordAccountLabel.SetText(lang.LocalizeKey("settings.discord_unavailable", "Discord is unavailable."))
 			s.discordLoginButton.Hide()
 			s.discordLogoutButton.Hide()
+			s.discordSocialSection.Hide()
 		})
 		return
 	}
@@ -574,11 +623,13 @@ func (s *Settings) refreshDiscordAccountInfo() {
 				s.discordLoginButton.Disable()
 				s.discordLoginButton.Show()
 				s.discordLogoutButton.Hide()
+				s.discordSocialSection.Hide()
 			} else {
-				s.discordAccountLabel.SetText(lang.LocalizeKey("settings.discord_login_in_progress_message", "Connecting..."))
+				s.discordAccountLabel.SetText(lang.LocalizeKey("settings.discord_connecting", "Connecting to Discord..."))
 				s.discordLoginButton.Disable()
 				s.discordLoginButton.Show()
 				s.discordLogoutButton.Hide()
+				s.discordSocialSection.Hide()
 			}
 		})
 		go func() {
@@ -594,6 +645,7 @@ func (s *Settings) refreshDiscordAccountInfo() {
 			s.discordLoginButton.Enable()
 			s.discordLoginButton.Show()
 			s.discordLogoutButton.Hide()
+			s.discordSocialSection.Hide()
 			return
 		}
 
@@ -612,76 +664,27 @@ func (s *Settings) refreshDiscordAccountInfo() {
 				"Name": displayName,
 				"ID":   user.Id(),
 			}))
+			user.Drop()
 		}
 		s.discordLoginButton.Hide()
 		s.discordLogoutButton.Show()
+		s.discordSocialSection.Show()
 	})
 }
 
-func (s *Settings) discordLogin() {
+func (s *Settings) openDiscordSocialSettings() {
 	if s.state.Core == nil || s.state.Core.DiscordService == nil {
 		s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_unavailable", "Discord is unavailable.")))
 		return
 	}
-
-	ds := s.state.Core.DiscordService
-	var loginDialog *dialog.CustomDialog
-	cancelled := false
-	if ds.StartSignIn(func(success bool) {
-		fyne.Do(func() {
-			if loginDialog != nil {
-				loginDialog.Hide()
-			}
-			if success {
-				s.refreshDiscordAccountInfo()
-				s.state.ShowInfoDialog(
-					lang.LocalizeKey("settings.login_success", "Login Successful"),
-					lang.LocalizeKey("settings.login_success_message", "You have been logged in successfully."),
-				)
-			} else if !cancelled {
-				s.refreshDiscordAccountInfo()
-				s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_login_failed", "Failed to log in to Discord.")))
-			}
-		})
-	}) {
-		progress := widget.NewProgressBarInfinite()
-		discordWaitingLabel := widget.NewLabel(lang.LocalizeKey("settings.discord_login_waiting", "Please complete the Discord login in your browser."))
-		discordWaitingLabel.Wrapping = fyne.TextWrapWord
-		content := container.NewVBox(
-			discordWaitingLabel,
-			progress,
-		)
-		loginDialog = dialog.NewCustom(
-			lang.LocalizeKey("settings.discord_login_in_progress_title", "Login in progress"),
-			lang.LocalizeKey("common.cancel", "Cancel"),
-			content,
-			s.state.Window,
-		)
-		loginDialog.SetOnClosed(func() {
-			if ds.IsSigningIn() {
-				cancelled = true
-				ds.AbortSignIn()
-				s.refreshDiscordAccountInfo()
-			}
-		})
-		loginDialog.Resize(fyne.NewSize(420, 160))
-		loginDialog.Show()
-	} else {
-		s.state.ShowInfoDialog(
-			lang.LocalizeKey("settings.discord_login_in_progress_title", "Login In Progress"),
-			lang.LocalizeKey("settings.discord_login_in_progress_message", "Discord login is already in progress."),
-		)
-	}
-}
-
-func (s *Settings) discordLogout() {
-	if s.state.Core == nil || s.state.Core.DiscordService == nil {
-		s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_unavailable", "Discord is unavailable.")))
-		return
-	}
-
-	s.state.Core.DiscordService.Logout()
-	go s.refreshDiscordAccountInfo()
+	s.state.Core.DiscordService.OpenConnectedGamesSettings(func(err error) {
+		if err != nil {
+			slog.Warn("Failed to open Discord Social Experience settings", "error", err)
+			fyne.Do(func() {
+				s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_social_experience.open_failed", "Failed to open Discord Social Experience settings.")))
+			})
+		}
+	})
 }
 
 func (s *Settings) deleteAmongUsData() {
@@ -896,17 +899,6 @@ func (b *truncatedButton) CreateRenderer() fyne.WidgetRenderer {
 		btn:   btn,
 		label: label,
 	}
-}
-
-func newHintLabel(text string) *widget.Label {
-	lbl := widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
-	lbl.Wrapping = fyne.TextWrapWord
-	return lbl
-}
-
-func settingsEntry(title string, content fyne.CanvasObject) fyne.CanvasObject {
-	label := widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	return container.New(layout.NewBorderLayout(nil, nil, label, nil), content, label)
 }
 
 func (s *Settings) onDisplayScaleChanged(selected string) {

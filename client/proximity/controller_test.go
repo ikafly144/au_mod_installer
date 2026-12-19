@@ -1,0 +1,1734 @@
+package proximity
+
+import (
+	"errors"
+	"maps"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type mockLobbyBackend struct {
+	mu            sync.Mutex
+	loggedIn      bool
+	notReady      bool
+	uid           uint64
+	joinCount     int
+	updateCount   int
+	leaveCount    int
+	lastLeftLobby uint64
+	lastSecret    string
+	lastLobby     map[string]string
+	lastMember    map[string]string
+	nextLobbyID   uint64
+	snap          *LobbyStateSnapshot
+	rateLimitErr  bool
+	updateErr     error
+	leaveErr      error
+	failLeaves    int
+	deletedCb     func(uint64)
+	joinStartedCh chan struct{}
+	joinReleaseCh chan struct{}
+}
+
+func (m *mockLobbyBackend) IsLoggedIn() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.loggedIn
+}
+
+func (m *mockLobbyBackend) IsClientReady() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.loggedIn && !m.notReady
+}
+
+func (m *mockLobbyBackend) CurrentUserID() (uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.uid, m.loggedIn
+}
+
+func (m *mockLobbyBackend) CreateOrJoinProximityLobby(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
+	m.mu.Lock()
+	m.joinCount++
+	m.lastSecret = secret
+	m.lastLobby = maps.Clone(lobbyMeta)
+	m.lastMember = maps.Clone(memberMeta)
+	if m.rateLimitErr {
+		m.mu.Unlock()
+		cb(0, ErrRateLimited)
+		return
+	}
+	id := m.nextLobbyID
+	if id == 0 {
+		id = 999
+	}
+	startedCh := m.joinStartedCh
+	releaseCh := m.joinReleaseCh
+	if startedCh != nil || releaseCh != nil {
+		m.mu.Unlock()
+		if startedCh != nil {
+			close(startedCh)
+		}
+		go func() {
+			if releaseCh != nil {
+				<-releaseCh
+			}
+			cb(id, nil)
+		}()
+		return
+	}
+	m.snap = &LobbyStateSnapshot{
+		LobbyID:           id,
+		Secret:            secret,
+		Metadata:          maps.Clone(lobbyMeta),
+		VoiceParticipants: []uint64{m.uid, 200},
+		Members: []LobbyMemberInfo{
+			{UserID: m.uid, DisplayName: "Host", Metadata: maps.Clone(memberMeta)},
+			{UserID: 200, DisplayName: "Remote", Metadata: map[string]string{MemberMetaClientID: "2"}},
+		},
+	}
+	m.mu.Unlock()
+	cb(id, nil)
+}
+
+func cloneLobbySnapshot(s *LobbyStateSnapshot) *LobbyStateSnapshot {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.Metadata = maps.Clone(s.Metadata)
+	cp.VoiceParticipants = append([]uint64(nil), s.VoiceParticipants...)
+	cp.CallInfoParticipants = append([]uint64(nil), s.CallInfoParticipants...)
+	cp.VoiceStates = maps.Clone(s.VoiceStates)
+	if s.Members != nil {
+		cp.Members = make([]LobbyMemberInfo, len(s.Members))
+		for i, mem := range s.Members {
+			memCopy := mem
+			memCopy.Metadata = maps.Clone(mem.Metadata)
+			cp.Members[i] = memCopy
+		}
+	}
+	return &cp
+}
+
+func (m *mockLobbyBackend) UpdateProximityLobbyMetadata(lobbyID uint64, secret string, lobbyMeta, memberMeta map[string]string, cb func(err error)) {
+	m.mu.Lock()
+	m.updateCount++
+	err := m.updateErr
+	if err == nil {
+		next := cloneLobbySnapshot(m.snap)
+		if lobbyMeta != nil {
+			m.lastLobby = maps.Clone(lobbyMeta)
+			if next != nil {
+				next.Metadata = maps.Clone(lobbyMeta)
+			}
+		}
+		if memberMeta != nil {
+			m.lastMember = maps.Clone(memberMeta)
+			if next != nil {
+				for i := range next.Members {
+					if next.Members[i].UserID == m.uid {
+						next.Members[i].Metadata = maps.Clone(memberMeta)
+						break
+					}
+				}
+			}
+		}
+		if next != nil {
+			m.snap = next
+		}
+	}
+	m.mu.Unlock()
+	if cb != nil {
+		cb(err)
+	}
+}
+
+func (m *mockLobbyBackend) LeaveProximityLobby(lobbyID uint64, cb func(err error)) {
+	m.mu.Lock()
+	m.leaveCount++
+	m.lastLeftLobby = lobbyID
+	var err error
+	if m.failLeaves > 0 {
+		m.failLeaves--
+		err = m.leaveErr
+		if err == nil {
+			err = errors.New("leave failed")
+		}
+	}
+	if err == nil {
+		m.snap = nil
+	}
+	m.mu.Unlock()
+	if cb != nil {
+		cb(err)
+	}
+}
+
+func stopControllerLoop(ctrl *Controller) {
+	ctrl.mu.Lock()
+	cancel := ctrl.cancel
+	ctrl.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	ctrl.wg.Wait()
+}
+
+func (m *mockLobbyBackend) GetProximityLobbySnapshot(lobbyID uint64) (*LobbyStateSnapshot, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.snap == nil || m.snap.LobbyID != lobbyID {
+		return nil, false
+	}
+	return cloneLobbySnapshot(m.snap), true
+}
+
+func (m *mockLobbyBackend) AddLobbyChangedCallback(cb func(lobbyID uint64)) int { return 1 }
+func (m *mockLobbyBackend) RemoveLobbyChangedCallback(id int)                   {}
+func (m *mockLobbyBackend) AddLobbyDeletedCallback(cb func(lobbyID uint64)) int {
+	m.mu.Lock()
+	m.deletedCb = cb
+	m.mu.Unlock()
+	return 1
+}
+func (m *mockLobbyBackend) RemoveLobbyDeletedCallback(id int) {
+	m.mu.Lock()
+	m.deletedCb = nil
+	m.mu.Unlock()
+}
+func (m *mockLobbyBackend) triggerLobbyDeleted(lobbyID uint64) {
+	m.mu.Lock()
+	cb := m.deletedCb
+	m.snap = nil
+	m.mu.Unlock()
+	if cb != nil {
+		cb(lobbyID)
+	}
+}
+
+type mockVoiceBackend struct {
+	mu           sync.Mutex
+	startedLobby uint64
+	startCount   int
+	endCount     int
+	startErr     error
+	status       VoiceCallStatus
+	lastTargets  map[uint64]ParticipantAudioTarget
+	speaking     map[uint64]bool
+	selfMute     bool
+	selfDeaf     bool
+}
+
+func (m *mockVoiceBackend) StartCall(lobbyID uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.startCount++
+	if m.startErr != nil {
+		return m.startErr
+	}
+	m.startedLobby = lobbyID
+	m.status = CallStatusConnected
+	return nil
+}
+
+func (m *mockVoiceBackend) EndCall(lobbyID uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.endCount++
+	m.startedLobby = 0
+	m.status = CallStatusDisconnected
+	return nil
+}
+
+func (m *mockVoiceBackend) GetCallStatus() VoiceCallStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.status
+}
+
+func (m *mockVoiceBackend) ApplyTargets(targets map[uint64]ParticipantAudioTarget) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastTargets = maps.Clone(targets)
+}
+
+func (m *mockVoiceBackend) SetSelfMute(muted bool) { m.mu.Lock(); m.selfMute = muted; m.mu.Unlock() }
+func (m *mockVoiceBackend) SetSelfDeaf(deafened bool) {
+	m.mu.Lock()
+	m.selfDeaf = deafened
+	m.mu.Unlock()
+}
+func (m *mockVoiceBackend) GetSelfMute() bool                              { m.mu.Lock(); defer m.mu.Unlock(); return m.selfMute }
+func (m *mockVoiceBackend) GetSelfDeaf() bool                              { m.mu.Lock(); defer m.mu.Unlock(); return m.selfDeaf }
+func (m *mockVoiceBackend) SetAudioMode(mode AudioInputMode)               {}
+func (m *mockVoiceBackend) SetPTTActive(active bool)                       {}
+func (m *mockVoiceBackend) SetPTTReleaseDelay(ms uint32)                   {}
+func (m *mockVoiceBackend) SetVADThreshold(auto bool, thresholdDB float32) {}
+func (m *mockVoiceBackend) GetSpeakingUsers() map[uint64]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return maps.Clone(m.speaking)
+}
+func (m *mockVoiceBackend) AddCallStateChangedCallback(cb func()) int { return 1 }
+func (m *mockVoiceBackend) RemoveCallStateChangedCallback(id int)     {}
+
+func TestControllerLifecycleAndStereoToggle(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 555}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	// Feed simulated room snapshot
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "PROX01",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseTasks,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Host", X: 0, Y: 0, IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Remote", X: 2.0, Y: 0, Occluded: true, OcclusionFactor: 1.0},
+		},
+	}
+	ctrl.OnGameSnapshot(snap)
+
+	// Wait for joinSettleDelay (350ms) + evaluation tick
+	require.Eventually(t, func() bool {
+		vs := ctrl.SnapshotViewState()
+		return vs.LobbyID == 555 && vs.CallStatus == CallStatusConnected && len(vs.Participants) == 2
+	}, 2*time.Second, 30*time.Millisecond)
+
+	vsNow := ctrl.SnapshotViewState()
+	assert.True(t, vsNow.StereoEnabled)
+	require.Len(t, vsNow.Participants, 2)
+	assert.True(t, vsNow.Participants[0].IsSelf)
+	assert.Equal(t, uint64(100), vsNow.Participants[0].UserID)
+	assert.False(t, vsNow.Participants[1].IsSelf)
+	assert.Equal(t, uint64(200), vsNow.Participants[1].UserID)
+
+	voice.mu.Lock()
+	assert.Equal(t, 1, voice.startCount)
+	target, ok := voice.lastTargets[200]
+	voice.mu.Unlock()
+	require.True(t, ok)
+	assert.False(t, target.Muted)
+	assert.InDelta(t, 2.0, target.Distance, 0.01)
+	assert.Greater(t, target.Pan, float32(0))
+	assert.InDelta(t, 1.0, target.MuffleFactor, 0.01)
+
+	// Stop background loop before direct evaluateStep assertions to avoid ordering races.
+	stopControllerLoop(ctrl)
+
+	// Disabling stereo panning zeroes Pan without restarting the call, while preserving gain & wall muffling.
+	ctrl.SetStereoEnabled(false)
+	assert.False(t, ctrl.SnapshotViewState().StereoEnabled)
+	ctrl.evaluateStep(time.Now())
+	voice.mu.Lock()
+	assert.Equal(t, 1, voice.startCount)
+	assert.Equal(t, 0, voice.endCount)
+	targetNoStereo := voice.lastTargets[200]
+	voice.mu.Unlock()
+	assert.Equal(t, float32(0), targetNoStereo.Pan)
+	assert.Greater(t, targetNoStereo.Gain, float32(0))
+	assert.InDelta(t, 1.0, targetNoStereo.MuffleFactor, 0.01)
+
+	// Re-enabling stereo panning restores Pan without restarting the call.
+	ctrl.SetStereoEnabled(true)
+	ctrl.evaluateStep(time.Now())
+	voice.mu.Lock()
+	assert.Equal(t, 1, voice.startCount)
+	assert.Greater(t, voice.lastTargets[200].Pan, float32(0))
+	voice.mu.Unlock()
+
+	// Game exit disconnects immediately
+	ctrl.OnGameExited()
+	vs := ctrl.SnapshotViewState()
+	assert.Equal(t, uint64(0), vs.LobbyID)
+	assert.Equal(t, CallStatusDisconnected, vs.CallStatus)
+	lobby.mu.Lock()
+	assert.Equal(t, 1, lobby.leaveCount)
+	lobby.mu.Unlock()
+}
+
+func TestControllerDebugModeHostGated(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 610}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	// Default is false.
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Outside a room, local default enables debug button for local diagnostics.
+	localCfg := DefaultRoomConfig()
+	localCfg.DebugMode = true
+	ctrl.SetDefaultHostConfig(localCfg)
+	assert.True(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Joining another host's room immediately hides debug mode even before VC join.
+	guestSnap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "DBG001",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  2,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Guest", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Host"},
+		},
+	}
+	ctrl.OnGameSnapshot(guestSnap)
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// After joining VC with empty host metadata, debug mode stays false.
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 610
+	}, 2*time.Second, 30*time.Millisecond)
+	stopControllerLoop(ctrl)
+
+	ctrl.evaluateStep(time.Now())
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Shared lobby metadata alone must NOT be trusted to enable DebugMode.
+	hostCfg := DefaultRoomConfig()
+	hostCfg.DebugMode = true
+	lobby.mu.Lock()
+	next := cloneLobbySnapshot(lobby.snap)
+	next.Metadata = EncodeLobbyMetadata(hostCfg, 200)
+	lobby.snap = next
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Verified host member metadata enabling DebugMode propagates to guest.
+	lobby.mu.Lock()
+	next = cloneLobbySnapshot(lobby.snap)
+	next.Metadata = nil
+	for i := range next.Members {
+		if next.Members[i].UserID == 200 {
+			meta := EncodeLobbyMetadata(hostCfg, 200)
+			meta[MemberMetaClientID] = "2"
+			next.Members[i].Metadata = meta
+		}
+	}
+	lobby.snap = next
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+	assert.True(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Verified host member metadata disabling DebugMode hides it again.
+	hostCfg.DebugMode = false
+	lobby.mu.Lock()
+	next = cloneLobbySnapshot(lobby.snap)
+	for i := range next.Members {
+		if next.Members[i].UserID == 200 {
+			meta := EncodeLobbyMetadata(hostCfg, 200)
+			meta[MemberMetaClientID] = "2"
+			next.Members[i].Metadata = meta
+		}
+	}
+	lobby.snap = next
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Local host toggling DefaultHostConfig updates activeConfig and stages metadata sync.
+	ctrl.OnGameExited()
+	hostSnap := *guestSnap
+	hostSnap.HostClientID = 1
+	ctrl.OnGameSnapshot(&hostSnap)
+	ctrl.reconcileMembership(time.Now().Add(joinSettleDelay+time.Second), true)
+	assert.Equal(t, uint64(610), ctrl.SnapshotViewState().LobbyID)
+	ctrl.evaluateStep(time.Now())
+	hostLocalCfg := DefaultRoomConfig()
+	hostLocalCfg.DebugMode = true
+	ctrl.SetDefaultHostConfig(hostLocalCfg)
+	assert.True(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+	ctrl.reconcileMembership(time.Now().Add(hostConfigDebounce+time.Second), false)
+	lobby.mu.Lock()
+	assert.GreaterOrEqual(t, lobby.updateCount, 1)
+	lobby.mu.Unlock()
+}
+
+func TestControllerVoiceErrorDisconnectReconnectRecovery(t *testing.T) {
+	t.Run("disconnect then manual leave and rejoin recovers", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 701}
+		voice := &mockVoiceDiagBackend{
+			mockVoiceBackend: mockVoiceBackend{status: CallStatusDisconnected},
+			diag:             VoiceDiagnostics{ActiveLobbyID: 701},
+		}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.OnLegacyLobbyInfo(true, "REC001", "1.1.1.1", 22023, "", 0, "Joined", true)
+		require.Eventually(t, func() bool {
+			return ctrl.SnapshotViewState().CallStatus == CallStatusConnected
+		}, 2*time.Second, 30*time.Millisecond)
+
+		// Simulate underlying voice drop / detached call.
+		voice.mu.Lock()
+		voice.status = CallStatusDisconnected
+		voice.diag.ActiveLobbyID = 0
+		voice.mu.Unlock()
+
+		ctrl.ManualLeave()
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.LobbyID == 0 && vs.CallStatus == CallStatusDisconnected
+		}, 2*time.Second, 30*time.Millisecond)
+
+		ctrl.ManualJoin()
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.LobbyID == 701 && vs.CallStatus == CallStatusConnected
+		}, 2*time.Second, 30*time.Millisecond)
+	})
+
+	t.Run("lobby deleted triggers automatic rejoin", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 702}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.OnLegacyLobbyInfo(true, "DEL001", "1.1.1.1", 22023, "", 0, "Joined", true)
+		require.Eventually(t, func() bool {
+			return ctrl.SnapshotViewState().LobbyID == 702 && ctrl.SnapshotViewState().CallStatus == CallStatusConnected
+		}, 2*time.Second, 30*time.Millisecond)
+
+		lobby.mu.Lock()
+		lobby.nextLobbyID = 703
+		lobby.mu.Unlock()
+		lobby.triggerLobbyDeleted(702)
+
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.LobbyID == 703 && vs.CallStatus == CallStatusConnected
+		}, 2*time.Second, 30*time.Millisecond)
+	})
+
+	t.Run("in-flight join cancelled by ManualLeave does not leak lobby", func(t *testing.T) {
+		startedCh := make(chan struct{})
+		releaseCh := make(chan struct{})
+		lobby := &mockLobbyBackend{
+			loggedIn:      true,
+			uid:           100,
+			nextLobbyID:   704,
+			joinStartedCh: startedCh,
+			joinReleaseCh: releaseCh,
+		}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.OnLegacyLobbyInfo(true, "CNC001", "1.1.1.1", 22023, "", 0, "Joined", true)
+		select {
+		case <-startedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for in-flight lobby join to start")
+		}
+		assert.True(t, ctrl.SnapshotViewState().Joining)
+
+		ctrl.ManualLeave()
+		close(releaseCh)
+
+		require.Eventually(t, func() bool {
+			lobby.mu.Lock()
+			defer lobby.mu.Unlock()
+			return lobby.leaveCount >= 1 && lobby.lastLeftLobby == 704
+		}, 2*time.Second, 30*time.Millisecond)
+
+		vs := ctrl.SnapshotViewState()
+		assert.Equal(t, uint64(0), vs.LobbyID)
+		assert.False(t, vs.Joining)
+		voice.mu.Lock()
+		assert.Equal(t, 0, voice.startCount)
+		voice.mu.Unlock()
+	})
+
+	t.Run("repeated StartCall failures rebuild lobby and recover", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 705}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected, startErr: errors.New("boom")}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.OnLegacyLobbyInfo(true, "ERR001", "1.1.1.1", 22023, "", 0, "Joined", true)
+		require.Eventually(t, func() bool {
+			return ctrl.SnapshotViewState().LobbyID == 705 && ctrl.SnapshotViewState().LastError != ""
+		}, 2*time.Second, 30*time.Millisecond)
+
+		// Force retries past backoff until maxConsecutiveCallFails triggers lobby rebuild.
+		base := time.Now().Add(time.Minute)
+		for i := 0; i < maxConsecutiveCallFails; i++ {
+			ctrl.reconcileMembership(base.Add(time.Duration(i)*time.Minute), true)
+			ctrl.mu.Lock()
+			lid := ctrl.activeLobbyID
+			ctrl.mu.Unlock()
+			if lid == 0 {
+				break
+			}
+		}
+
+		lobby.mu.Lock()
+		assert.GreaterOrEqual(t, lobby.leaveCount, 1)
+		lobby.nextLobbyID = 706
+		lobby.mu.Unlock()
+
+		voice.mu.Lock()
+		voice.startErr = nil
+		voice.mu.Unlock()
+
+		ctrl.ManualJoin()
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.LobbyID == 706 && vs.CallStatus == CallStatusConnected && vs.LastError == ""
+		}, 2*time.Second, 30*time.Millisecond)
+	})
+}
+
+func TestControllerRateLimitBackoff(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, rateLimitErr: true}
+	voice := &mockVoiceBackend{}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "RATE01", "1.1.1.1", 22023, "", 0, "Joined", true)
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().RateLimited
+	}, 2*time.Second, 30*time.Millisecond)
+
+	// Should not spam retries while backed off
+	lobby.mu.Lock()
+	countAtBackoff := lobby.joinCount
+	lobby.mu.Unlock()
+	time.Sleep(250 * time.Millisecond)
+	lobby.mu.Lock()
+	assert.Equal(t, countAtBackoff, lobby.joinCount)
+	lobby.mu.Unlock()
+}
+
+func TestControllerWaitsForClientReady(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, notReady: true, uid: 100, nextLobbyID: 777}
+	voice := &mockVoiceBackend{}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "WAIT01", "1.1.1.1", 22023, "", 0, "Joined", true)
+	time.Sleep(600 * time.Millisecond)
+	lobby.mu.Lock()
+	assert.Equal(t, 0, lobby.joinCount)
+	lobby.notReady = false
+	lobby.mu.Unlock()
+
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 777
+	}, 2*time.Second, 30*time.Millisecond)
+}
+
+func TestControllerLocalPlayerNeverUnlinkedWhenLoggedIn(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 888}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	// Before lobby join, UnlinkedPlayers must remain empty even with players present.
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "LINK01",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Me", IsLocal: true},
+		},
+	}
+	ctrl.OnGameSnapshot(snap)
+	vsBefore := ctrl.SnapshotViewState()
+	assert.Empty(t, vsBefore.UnlinkedPlayers)
+
+	// After joining lobby, even if Discord lobby member metadata is empty, local user auto-links.
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 888
+	}, 2*time.Second, 30*time.Millisecond)
+
+	lobby.mu.Lock()
+	lobby.snap.Members = []LobbyMemberInfo{
+		{UserID: 100, DisplayName: "DifferentDiscordName", Connected: true, Metadata: nil},
+	}
+	lobby.mu.Unlock()
+
+	vsAfter := ctrl.SnapshotViewState()
+	assert.Empty(t, vsAfter.UnlinkedPlayers)
+
+	diag := ctrl.SnapshotDiagnostics()
+	assert.Equal(t, uint64(100), diag.LocalDiscordUID)
+	assert.Equal(t, uint64(888), diag.ActiveLobbyID)
+	assert.Empty(t, diag.UnlinkedPlayers)
+	assert.NotEmpty(t, diag.LobbySecretPrefix)
+}
+
+func TestControllerMetadataUpdatePreservesBothLobbyAndMemberMeta(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 999}
+	voice := &mockVoiceBackend{}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "META01",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "HostName", IsLocal: true},
+		},
+	}
+	ctrl.OnGameSnapshot(snap)
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 999
+	}, 2*time.Second, 30*time.Millisecond)
+
+	// Update host config -> memberMeta must still be sent (not nil/empty).
+	cfg := DefaultRoomConfig()
+	cfg.MaxDistance = 8.5
+	ctrl.UpdateHostRoomConfig(cfg)
+
+	require.Eventually(t, func() bool {
+		lobby.mu.Lock()
+		defer lobby.mu.Unlock()
+		return lobby.updateCount >= 1
+	}, 3*time.Second, 50*time.Millisecond)
+
+	lobby.mu.Lock()
+	assert.Equal(t, "1", lobby.lastMember[MemberMetaClientID])
+	assert.Equal(t, "HostName", lobby.lastMember[MemberMetaPlayerName])
+	assert.NotEmpty(t, lobby.lastLobby[MetaKeyRoomConfig])
+	prevUpdates := lobby.updateCount
+	lobby.mu.Unlock()
+
+	// Update member identity (player name change) -> lobbyMeta must still be preserved.
+	snap2 := *snap
+	snap2.Players = []PlayerState{
+		{ClientID: 1, PlayerID: 0, Name: "RenamedHost", IsLocal: true},
+	}
+	ctrl.OnGameSnapshot(&snap2)
+
+	require.Eventually(t, func() bool {
+		lobby.mu.Lock()
+		defer lobby.mu.Unlock()
+		return lobby.updateCount > prevUpdates
+	}, 3*time.Second, 50*time.Millisecond)
+
+	lobby.mu.Lock()
+	assert.Equal(t, "RenamedHost", lobby.lastMember[MemberMetaPlayerName])
+	assert.NotEmpty(t, lobby.lastLobby[MetaKeyRoomConfig])
+	lobby.mu.Unlock()
+}
+
+func TestComputeLobbySecretNormalizesTrailingSlash(t *testing.T) {
+	s1 := ComputeLobbySecret("https://modofus.sabafly.net", 443, "1.2.3.4", 22023, "abcd")
+	s2 := ComputeLobbySecret("https://modofus.sabafly.net/", 443, "1.2.3.4", 22023, "ABCD")
+	assert.NotEmpty(t, s1)
+	assert.Equal(t, s1, s2)
+}
+
+type mockVoiceDiagBackend struct {
+	mockVoiceBackend
+	diag VoiceDiagnostics
+}
+
+func (m *mockVoiceDiagBackend) DiagnosticInfo() VoiceDiagnostics {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d := m.diag
+	d.CallParticipants = append([]uint64(nil), m.diag.CallParticipants...)
+	return d
+}
+
+func TestControllerShowsSelfAndFallbackParticipants(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 444}
+	voice := &mockVoiceDiagBackend{
+		mockVoiceBackend: mockVoiceBackend{status: CallStatusConnected},
+		diag:             VoiceDiagnostics{ActiveLobbyID: 444, CallParticipants: []uint64{100, 300}},
+	}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	// Even before cachedSnapshot exists, self and call participant fallback appear while connected.
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 444
+	ctrl.mu.Unlock()
+
+	vs := ctrl.SnapshotViewState()
+	require.Len(t, vs.Participants, 2)
+	assert.True(t, vs.Participants[0].IsSelf)
+	assert.Equal(t, uint64(100), vs.Participants[0].UserID)
+	assert.True(t, vs.Participants[0].IsVoiceActive)
+	assert.False(t, vs.Participants[1].IsSelf)
+	assert.Equal(t, uint64(300), vs.Participants[1].UserID)
+	assert.True(t, vs.Participants[1].IsVoiceActive)
+
+	// CallParticipants from a different lobby ID must not be merged into ViewState or Diagnostics.
+	voice.mu.Lock()
+	voice.diag.ActiveLobbyID = 999
+	voice.diag.CallParticipants = []uint64{900}
+	voice.mu.Unlock()
+
+	vsMismatch := ctrl.SnapshotViewState()
+	require.Len(t, vsMismatch.Participants, 1)
+	assert.True(t, vsMismatch.Participants[0].IsSelf)
+	assert.Equal(t, uint64(100), vsMismatch.Participants[0].UserID)
+
+	diagMismatch := ctrl.SnapshotDiagnostics()
+	assert.Empty(t, diagMismatch.Members)
+
+	// Alone in a lobby with empty cachedSnapshot Members still shows self.
+	ctrl.mu.Lock()
+	ctrl.cachedSnapshot = &LobbyStateSnapshot{LobbyID: 444}
+	ctrl.mu.Unlock()
+	voice.mu.Lock()
+	voice.diag.ActiveLobbyID = 444
+	voice.diag.CallParticipants = nil
+	voice.mu.Unlock()
+
+	vsAlone := ctrl.SnapshotViewState()
+	require.Len(t, vsAlone.Participants, 1)
+	assert.True(t, vsAlone.Participants[0].IsSelf)
+	assert.Equal(t, uint64(100), vsAlone.Participants[0].UserID)
+}
+
+func TestControllerSpeakingFilterHidesInaudibleUsers(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 601}
+	voice := &mockVoiceBackend{
+		status: CallStatusConnected,
+		speaking: map[uint64]bool{
+			100: true,
+			200: true,
+		},
+	}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 601
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           601,
+		VoiceParticipants: []uint64{100, 200},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "Self", Metadata: map[string]string{MemberMetaClientID: "1"}},
+			{UserID: 200, DisplayName: "Mate", Metadata: map[string]string{MemberMetaClientID: "2"}},
+		},
+	}
+	lobby.mu.Unlock()
+
+	find := func(vs ViewState, uid uint64) ParticipantView {
+		t.Helper()
+		for _, p := range vs.Participants {
+			if p.UserID == uid {
+				return p
+			}
+		}
+		t.Fatalf("participant %d not found", uid)
+		return ParticipantView{}
+	}
+
+	step := func(snap *GameSnapshot) ViewState {
+		ctrl.OnGameSnapshot(snap)
+		ctrl.evaluateStep(time.Now())
+		return ctrl.SnapshotViewState()
+	}
+
+	base := func(phase GamePhase, local, remote PlayerState, comms bool) *GameSnapshot {
+		return &GameSnapshot{
+			Version:        2,
+			Connected:      true,
+			LobbyCode:      "SPK001",
+			Phase:          phase,
+			CommsSabotaged: comms,
+			LocalClientID:  1,
+			LocalPlayerID:  0,
+			Players:        []PlayerState{local, remote},
+		}
+	}
+
+	// Audible proximity -> both self and remote highlight.
+	vs := step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 1, Y: 0},
+		false,
+	))
+	assert.True(t, find(vs, 100).IsSpeaking)
+	assert.True(t, find(vs, 200).IsSpeaking)
+
+	// Out of range -> remote hidden, self still lit.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 20, Y: 0},
+		false,
+	))
+	assert.True(t, find(vs, 100).IsSpeaking)
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Dead speaker while local alive -> remote hidden.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 0.5, Y: 0, IsDead: true},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Vent speaker -> remote hidden.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 0.5, Y: 0, InVent: true},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Comms sabotage -> remote hidden.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 0.5, Y: 0},
+		true,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Intro mute -> remote hidden.
+	vs = step(base(PhaseIntro,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 0.5, Y: 0},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Meeting audible -> remote lit; local mute hides remote.
+	vs = step(base(PhaseMeeting,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate"},
+		false,
+	))
+	assert.True(t, find(vs, 200).IsSpeaking)
+	ctrl.SetUserLocalMute(200, true)
+	vs = step(base(PhaseMeeting,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate"},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+	ctrl.SetUserLocalMute(200, false)
+
+	// 0% user volume -> remote hidden.
+	ctrl.SetUserVolume(200, 0)
+	vs = step(base(PhaseMeeting,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate"},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+	ctrl.SetUserVolume(200, 100)
+
+	// Ghost-to-ghost -> remote lit.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true, IsDead: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 50, Y: 50, IsDead: true},
+		false,
+	))
+	assert.True(t, find(vs, 200).IsSpeaking)
+
+	// Self mute hides self; self deafen hides both self and remote.
+	voice.SetSelfMute(true)
+	vs = ctrl.SnapshotViewState()
+	assert.False(t, find(vs, 100).IsSpeaking)
+	assert.True(t, find(vs, 200).IsSpeaking)
+	voice.SetSelfMute(false)
+	voice.SetSelfDeaf(true)
+	vs = ctrl.SnapshotViewState()
+	assert.False(t, find(vs, 100).IsSpeaking)
+	assert.False(t, find(vs, 200).IsSpeaking)
+}
+
+func TestControllerGhostVisibilityTurnDelayAndLocalGhost(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 602}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 602
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           602,
+		VoiceParticipants: []uint64{100, 200, 300},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "Self", Metadata: map[string]string{MemberMetaClientID: "1"}},
+			{UserID: 200, DisplayName: "Alpha", Metadata: map[string]string{MemberMetaClientID: "2"}},
+			{UserID: 300, DisplayName: "Beta", Metadata: map[string]string{MemberMetaClientID: "3"}},
+		},
+	}
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+
+	makeSnap := func(phase GamePhase, localDead, alphaDead, betaDead bool) *GameSnapshot {
+		return &GameSnapshot{
+			Version:       2,
+			Connected:     true,
+			LobbyCode:     "GHST01",
+			Phase:         phase,
+			LocalClientID: 1,
+			LocalPlayerID: 0,
+			Players: []PlayerState{
+				{ClientID: 1, PlayerID: 0, Name: "Self", IsLocal: true, IsDead: localDead},
+				{ClientID: 2, PlayerID: 1, Name: "Alpha", IsDead: alphaDead},
+				{ClientID: 3, PlayerID: 2, Name: "Beta", IsDead: betaDead},
+			},
+		}
+	}
+	orderOf := func(vs ViewState) []uint64 {
+		ids := make([]uint64, len(vs.Participants))
+		for i, p := range vs.Participants {
+			ids[i] = p.UserID
+		}
+		return ids
+	}
+	ghostMap := func(vs ViewState) map[uint64]bool {
+		m := make(map[uint64]bool, len(vs.Participants))
+		for _, p := range vs.Participants {
+			m[p.UserID] = p.DisplayAsGhost
+		}
+		return m
+	}
+
+	// Tasks 1: Alpha dies mid-turn while local is alive -> still shown alive.
+	ctrl.OnGameSnapshot(makeSnap(PhaseTasks, false, true, false))
+	vs := ctrl.SnapshotViewState()
+	baseOrder := orderOf(vs)
+	gm := ghostMap(vs)
+	assert.False(t, gm[100])
+	assert.False(t, gm[200])
+	assert.False(t, gm[300])
+
+	// Meeting 1: Alpha is revealed as ghost; card order stays fixed.
+	ctrl.OnGameSnapshot(makeSnap(PhaseMeeting, false, true, false))
+	vs = ctrl.SnapshotViewState()
+	assert.Equal(t, baseOrder, orderOf(vs))
+	gm = ghostMap(vs)
+	assert.True(t, gm[200])
+	assert.False(t, gm[300])
+
+	// Exile: Beta voted out -> still hidden during Exile animation.
+	ctrl.OnGameSnapshot(makeSnap(PhaseExile, false, true, true))
+	gm = ghostMap(ctrl.SnapshotViewState())
+	assert.True(t, gm[200])
+	assert.False(t, gm[300])
+
+	// Tasks 2: Beta revealed as ghost upon entering next Tasks turn.
+	ctrl.OnGameSnapshot(makeSnap(PhaseTasks, false, true, true))
+	vs = ctrl.SnapshotViewState()
+	assert.Equal(t, baseOrder, orderOf(vs))
+	gm = ghostMap(vs)
+	assert.True(t, gm[200])
+	assert.True(t, gm[300])
+
+	// Lobby resets ghost state.
+	ctrl.OnGameSnapshot(makeSnap(PhaseLobby, false, false, false))
+	gm = ghostMap(ctrl.SnapshotViewState())
+	assert.False(t, gm[100])
+	assert.False(t, gm[200])
+	assert.False(t, gm[300])
+
+	// Local player becomes ghost in Tasks -> immediately sees self and newly dead Alpha as ghosts.
+	ctrl.OnGameSnapshot(makeSnap(PhaseTasks, true, true, false))
+	gm = ghostMap(ctrl.SnapshotViewState())
+	assert.True(t, gm[100])
+	assert.True(t, gm[200])
+	assert.False(t, gm[300])
+}
+
+func TestControllerPropagatesPaletteColorsAndNames(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 603}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 603
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           603,
+		VoiceParticipants: []uint64{100, 200, 300},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "SelfDiscord", Metadata: map[string]string{MemberMetaClientID: "1"}},
+			{UserID: 200, DisplayName: "ModDiscord", Metadata: map[string]string{MemberMetaClientID: "2"}},
+			{UserID: 300, DisplayName: "UnlinkedDiscord"},
+		},
+	}
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "COLR01",
+		Phase:         PhaseLobby,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "SelfInGame", ColorID: 0, BodyColor: "#C51111", ShadowColor: "#7A0838", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "ModMate", ColorID: 25, BodyColor: "#AA33FF", ShadowColor: "#551188"},
+		},
+	})
+
+	vs := ctrl.SnapshotViewState()
+	require.Len(t, vs.Participants, 3)
+	byID := make(map[uint64]ParticipantView, len(vs.Participants))
+	for _, p := range vs.Participants {
+		byID[p.UserID] = p
+	}
+
+	assert.True(t, byID[200].IsLinked)
+	assert.Equal(t, "ModMate", byID[200].InGameName)
+	assert.Equal(t, "ModDiscord", byID[200].DisplayName)
+	assert.Equal(t, 25, byID[200].ColorID)
+	assert.Equal(t, "#AA33FF", byID[200].BodyColorHex)
+	assert.Equal(t, "#551188", byID[200].ShadowColorHex)
+
+	assert.False(t, byID[300].IsLinked)
+	assert.Equal(t, -1, byID[300].ColorID)
+	assert.Empty(t, byID[300].InGameName)
+	assert.Empty(t, byID[300].BodyColorHex)
+}
+
+func TestControllerHostConfigInMemberMetaSurvivesNonHostOverwrite(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 604}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	hostCfg := DefaultRoomConfig()
+	hostCfg.MaxDistance = 9.25
+	hostCfg.DebugMode = true
+	hostMeta := EncodeLobbyMetadata(hostCfg, 200)
+	hostMeta[MemberMetaClientID] = "2"
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 604
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           604,
+		Metadata:          map[string]string{}, // wiped or overwritten shared lobby metadata
+		VoiceParticipants: []uint64{100, 200},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "Guest", Metadata: map[string]string{MemberMetaClientID: "1"}},
+			{UserID: 200, DisplayName: "Host", Metadata: hostMeta},
+		},
+	}
+	lobby.mu.Unlock()
+
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "HMETA1",
+		HostClientID:  2,
+		LocalClientID: 1,
+		Phase:         PhaseLobby,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Guest", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Host"},
+		},
+	})
+	ctrl.evaluateStep(time.Now())
+
+	vs := ctrl.SnapshotViewState()
+	assert.True(t, vs.HostVerified)
+	assert.InDelta(t, 9.25, vs.ActiveConfig.MaxDistance, 0.001)
+	assert.True(t, vs.ActiveConfig.DebugMode)
+}
+
+func TestControllerV2DisconnectedIgnoresLegacyAndFailsClosed(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 605}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 605
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           605,
+		VoiceParticipants: []uint64{100, 200, 300},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "Self", Metadata: map[string]string{MemberMetaClientID: "1"}},
+			{UserID: 200, DisplayName: "Mate", Metadata: map[string]string{MemberMetaClientID: "2"}},
+			{UserID: 300, DisplayName: "MutedMate", Metadata: map[string]string{MemberMetaClientID: "3"}},
+		},
+	}
+	lobby.mu.Unlock()
+	ctrl.SetUserLocalMute(300, true)
+
+	// Feed v2 connected snapshot then v2 disconnected snapshot.
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "V2ONLY",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseTasks,
+		LocalClientID: 1,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Self", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Mate"},
+		},
+	})
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:   2,
+		Connected: false,
+	})
+	// Legacy room info after v2 session was seen must be ignored.
+	ctrl.OnLegacyLobbyInfo(true, "LEG123", "10.0.0.2", 22023, "", 0, "Joined", true)
+
+	ctrl.mu.Lock()
+	secret, _, _, _, _ := ctrl.desiredRoomSessionLocked(time.Now())
+	ctrl.mu.Unlock()
+	assert.Empty(t, secret, "legacy room must not override disconnected v2 session")
+
+	// IPC stall/disconnect must fail closed while preserving manual mute reason.
+	ctrl.OnIPCConnectionChanged(false)
+	ctrl.evaluateStep(time.Now())
+
+	voice.mu.Lock()
+	t200 := voice.lastTargets[200]
+	t300 := voice.lastTargets[300]
+	voice.mu.Unlock()
+	assert.True(t, t200.Muted)
+	assert.Equal(t, "ipc_stale", t200.Reason)
+	assert.True(t, t300.Muted)
+	assert.Equal(t, "manual_mute", t300.Reason)
+}
+
+func TestControllerManualLeaveOnlyBlocksSameRoom(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 606}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "ROOMAA", "10.0.0.1", 22023, "", 0, "Joined", true)
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 606
+	}, 2*time.Second, 30*time.Millisecond)
+
+	ctrl.ManualLeave()
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 0
+	}, 2*time.Second, 30*time.Millisecond)
+
+	// Same room must remain manually disconnected.
+	ctrl.OnLegacyLobbyInfo(true, "ROOMAA", "10.0.0.1", 22023, "", 0, "Joined", true)
+	time.Sleep(500 * time.Millisecond)
+	assert.Equal(t, uint64(0), ctrl.SnapshotViewState().LobbyID)
+
+	// Switching to a different room must clear manualDisconnected and auto-join.
+	lobby.mu.Lock()
+	lobby.nextLobbyID = 607
+	lobby.mu.Unlock()
+	ctrl.OnLegacyLobbyInfo(true, "ROOMBB", "10.0.0.1", 22023, "", 0, "Joined", true)
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 607
+	}, 2*time.Second, 30*time.Millisecond)
+}
+
+func TestControllerManualLeavePreservesRevealedDeadPlayers(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 608}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 608
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           608,
+		VoiceParticipants: []uint64{100, 200},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "Self", Metadata: map[string]string{MemberMetaClientID: "1"}},
+			{UserID: 200, DisplayName: "Alpha", Metadata: map[string]string{MemberMetaClientID: "2"}},
+		},
+	}
+	lobby.mu.Unlock()
+
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "KEEPGH",
+		Phase:         PhaseMeeting,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Self", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Alpha", IsDead: true},
+		},
+	})
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "KEEPGH",
+		Phase:         PhaseTasks,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Self", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Alpha", IsDead: true},
+		},
+	})
+	ctrl.ManualLeave()
+
+	ctrl.mu.Lock()
+	revealed := ctrl.revealedDeadPlayers[1]
+	ctrl.mu.Unlock()
+	assert.True(t, revealed, "ManualLeave mid-game must preserve revealedDeadPlayers")
+}
+
+func TestControllerPendingHostConfigRetriesAfterUpdateError(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 609, updateErr: errors.New("temp fail")}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "RETRY1",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true},
+		},
+	}
+	ctrl.OnGameSnapshot(snap)
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 609
+	ctrl.currentSecret = ComputeLobbySecret(snap.MatchMakerIP, snap.MatchMakerPort, snap.ServerIP, snap.ServerPort, snap.LobbyCode)
+	ctrl.lastSentMemberMeta = encodeLocalMemberMeta(snap)
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           609,
+		Members:           []LobbyMemberInfo{{UserID: 100, DisplayName: "Host", Metadata: encodeLocalMemberMeta(snap)}},
+		VoiceParticipants: []uint64{100},
+	}
+	lobby.mu.Unlock()
+
+	cfg := DefaultRoomConfig()
+	cfg.MaxDistance = 11.5
+	ctrl.UpdateHostRoomConfig(cfg)
+
+	// First attempt fails -> pendingHostCfg must remain staged.
+	ctrl.reconcileMembership(time.Now().Add(hostConfigDebounce+time.Second), false)
+	ctrl.mu.Lock()
+	require.NotNil(t, ctrl.pendingHostCfg)
+	assert.InDelta(t, 11.5, ctrl.pendingHostCfg.MaxDistance, 0.001)
+	assert.False(t, ctrl.hostUpdateInFlight)
+	ctrl.mu.Unlock()
+
+	// Subsequent attempt succeeds -> pendingHostCfg clears and memberMeta carries new config.
+	lobby.mu.Lock()
+	lobby.updateErr = nil
+	lobby.mu.Unlock()
+	ctrl.reconcileMembership(time.Now().Add(2*hostConfigDebounce+2*time.Second), false)
+	ctrl.mu.Lock()
+	assert.Nil(t, ctrl.pendingHostCfg)
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	assert.Equal(t, 2, lobby.updateCount)
+	assert.Contains(t, lobby.lastMember[MetaKeyRoomConfig], "11.5")
+	lobby.mu.Unlock()
+}
+
+func TestControllerSnapshotsDoNotMutateSharedMapper(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 611}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 611
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           611,
+		VoiceParticipants: []uint64{100, 200},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "Self", Metadata: map[string]string{}},
+			{UserID: 200, DisplayName: "Mate", Metadata: map[string]string{MemberMetaClientID: "2"}},
+		},
+	}
+	lobby.mu.Unlock()
+	ctrl.mapper.SyncMembers(lobby.snap.Members)
+
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "RONLY1",
+		Phase:         PhaseLobby,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Self", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Mate"},
+		},
+	})
+
+	_ = ctrl.SnapshotViewState()
+	_ = ctrl.SnapshotDiagnostics()
+
+	ctrl.mapper.mu.RLock()
+	localUID := ctrl.mapper.localUID
+	localCID := ctrl.mapper.localClientID
+	lastLen := len(ctrl.mapper.lastResolved)
+	ctrl.mapper.mu.RUnlock()
+	assert.Equal(t, uint64(0), localUID)
+	assert.Equal(t, 0, localCID)
+	assert.Equal(t, 0, lastLen)
+}
+
+func TestControllerLeaveRetriesOnFailure(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 612, failLeaves: 1, leaveErr: errors.New("leave transient")}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 612
+	ctrl.mu.Unlock()
+
+	ctrl.leaveActiveLobbyAndCall()
+	assert.Contains(t, ctrl.SnapshotViewState().LastError, "leave transient")
+
+	require.Eventually(t, func() bool {
+		lobby.mu.Lock()
+		done := lobby.leaveCount == 2 && lobby.lastLeftLobby == 612
+		lobby.mu.Unlock()
+		return done && ctrl.SnapshotViewState().LastError == ""
+	}, 3*time.Second, 50*time.Millisecond)
+}
+
+type callbackCaptureLobbyBackend struct {
+	mockLobbyBackend
+	pendingJoinCbs   []func(lobbyID uint64, err error)
+	pendingUpdateCbs []func(err error)
+}
+
+func (m *callbackCaptureLobbyBackend) CreateOrJoinProximityLobby(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
+	m.mu.Lock()
+	m.joinCount++
+	m.lastSecret = secret
+	m.pendingJoinCbs = append(m.pendingJoinCbs, cb)
+	m.mu.Unlock()
+}
+
+func (m *callbackCaptureLobbyBackend) UpdateProximityLobbyMetadata(lobbyID uint64, secret string, lobbyMeta, memberMeta map[string]string, cb func(err error)) {
+	m.mu.Lock()
+	m.updateCount++
+	m.pendingUpdateCbs = append(m.pendingUpdateCbs, cb)
+	m.mu.Unlock()
+}
+
+func TestControllerStaleJoinAttemptIgnored(t *testing.T) {
+	lobby := &callbackCaptureLobbyBackend{mockLobbyBackend: mockLobbyBackend{loggedIn: true, uid: 100}}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "ATT001", "1.1.1.1", 22023, "", 0, "Joined", true)
+	t0 := time.Now()
+	ctrl.reconcileMembership(t0, true)
+	// Expire first attempt and start a retry.
+	ctrl.reconcileMembership(t0.Add(joiningTimeout+time.Second), true)
+
+	lobby.mu.Lock()
+	require.Len(t, lobby.pendingJoinCbs, 2)
+	cb1 := lobby.pendingJoinCbs[0]
+	cb2 := lobby.pendingJoinCbs[1]
+	lobby.mu.Unlock()
+
+	// Stale first failure must not clear retry joiningSecret or set LastError.
+	cb1(0, errors.New("stale join failure"))
+	vs := ctrl.SnapshotViewState()
+	assert.True(t, vs.Joining)
+	assert.Empty(t, vs.LastError)
+
+	// Second attempt succeeds with lobby 902.
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{LobbyID: 902, Members: []LobbyMemberInfo{{UserID: 100}}}
+	lobby.mu.Unlock()
+	cb2(902, nil)
+	assert.Equal(t, uint64(902), ctrl.SnapshotViewState().LobbyID)
+}
+
+func TestControllerManualJoinRebuildsAfterRepeatedCallFailures(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 801}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected, startErr: errors.New("boom")}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetAutoJoin(false)
+	ctrl.OnLegacyLobbyInfo(true, "MAN001", "1.1.1.1", 22023, "", 0, "Joined", true)
+	ctrl.ManualJoin()
+	t0 := time.Now()
+	ctrl.reconcileMembership(t0, true)
+	assert.Equal(t, uint64(801), ctrl.SnapshotViewState().LobbyID)
+
+	for i := 1; i <= maxConsecutiveCallFails; i++ {
+		ctrl.reconcileMembership(t0.Add(time.Duration(i)*time.Minute), false)
+	}
+	lobby.mu.Lock()
+	assert.GreaterOrEqual(t, lobby.leaveCount, 1)
+	lobby.nextLobbyID = 802
+	lobby.mu.Unlock()
+
+	voice.mu.Lock()
+	voice.startErr = nil
+	voice.mu.Unlock()
+
+	// Without calling ManualJoin again, autoJoin=false still rebuilds the manually approved room.
+	ctrl.reconcileMembership(t0.Add(10*time.Minute), false)
+	assert.Equal(t, uint64(802), ctrl.SnapshotViewState().LobbyID)
+	// Next reconcile step starts the voice call on the rebuilt lobby.
+	ctrl.reconcileMembership(t0.Add(10*time.Minute), false)
+	assert.Equal(t, CallStatusConnected, ctrl.SnapshotViewState().CallStatus)
+}
+
+func TestControllerStaleMetadataCallbackIgnoredAfterLeave(t *testing.T) {
+	lobby := &callbackCaptureLobbyBackend{mockLobbyBackend: mockLobbyBackend{loggedIn: true, uid: 100}}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "MET001", "1.1.1.1", 22023, "", 0, "Joined", true)
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{LobbyID: 910, Members: []LobbyMemberInfo{{UserID: 100}}}
+	lobby.mu.Unlock()
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 910
+	ctrl.isLocalHost = true
+	ctrl.currentSecret = ComputeLobbySecret("", 0, "1.1.1.1", 22023, "MET001")
+	ctrl.mu.Unlock()
+
+	cfg := DefaultRoomConfig()
+	cfg.MaxDistance = 9.0
+	ctrl.SetDefaultHostConfig(cfg)
+	ctrl.reconcileMembership(time.Now().Add(hostConfigDebounce+time.Second), false)
+
+	lobby.mu.Lock()
+	cbs := append(([]func(err error))(nil), lobby.pendingUpdateCbs...)
+	lobby.mu.Unlock()
+	require.Len(t, cbs, 1)
+	updateCb := cbs[0]
+
+	ctrl.ManualLeave()
+	updateCb(errors.New("stale metadata failure"))
+	assert.Empty(t, ctrl.SnapshotViewState().LastError)
+}
+
+func TestControllerPendingForceDoesNotOverrideManualLeave(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 920}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "FRC001", "1.1.1.1", 22023, "", 0, "Joined", true)
+	ctrl.ManualLeave()
+	ctrl.reconcileMembership(time.Now(), true)
+	lobby.mu.Lock()
+	assert.Equal(t, 0, lobby.joinCount)
+	lobby.mu.Unlock()
+}
+
+type blockAwareMockLobby struct {
+	mockLobbyBackend
+	blocked []uint64
+	cb      func()
+}
+
+func (m *blockAwareMockLobby) BlockedUserIDs() []uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]uint64(nil), m.blocked...)
+}
+
+func (m *blockAwareMockLobby) AddBlockListChangedCallback(cb func()) int {
+	m.mu.Lock()
+	m.cb = cb
+	m.mu.Unlock()
+	return 1
+}
+
+func (m *blockAwareMockLobby) RemoveBlockListChangedCallback(id int) {}
+
+func TestControllerBiDirectionalBlockMuting(t *testing.T) {
+	lobby := &blockAwareMockLobby{
+		mockLobbyBackend: mockLobbyBackend{
+			loggedIn: true,
+			uid:      100,
+			snap: &LobbyStateSnapshot{
+				LobbyID:           950,
+				VoiceParticipants: []uint64{100, 200, 300},
+				Members: []LobbyMemberInfo{
+					{UserID: 100, DisplayName: "Self"},
+					{UserID: 200, DisplayName: "BlockedByMe"},
+					{UserID: 300, DisplayName: "BlockedMe", Metadata: map[string]string{MemberMetaMuteList: "100"}},
+				},
+			},
+		},
+		blocked: []uint64{200},
+	}
+	voice := &mockVoiceBackend{
+		status:   CallStatusConnected,
+		speaking: map[uint64]bool{200: true, 300: true},
+	}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 950
+	ctrl.mu.Unlock()
+	ctrl.OnGameSnapshot(&GameSnapshot{Version: 2, Connected: true, LobbyCode: "BLKMUT", Phase: PhaseLobby})
+	ctrl.evaluateStep(time.Now())
+
+	voice.mu.Lock()
+	t200 := voice.lastTargets[200]
+	t300 := voice.lastTargets[300]
+	voice.mu.Unlock()
+	assert.True(t, t200.Muted)
+	assert.Equal(t, "blocked", t200.Reason)
+	assert.True(t, t300.Muted)
+	assert.Equal(t, "blocked_remote", t300.Reason)
+
+	vs := ctrl.SnapshotViewState()
+	byID := make(map[uint64]ParticipantView, len(vs.Participants))
+	for _, p := range vs.Participants {
+		byID[p.UserID] = p
+	}
+	assert.True(t, byID[200].IsBlockedByLocal)
+	assert.False(t, byID[200].IsSpeaking)
+	assert.False(t, byID[300].IsBlockedByLocal, "remote block must not leak to UI")
+	assert.False(t, byID[300].IsSpeaking)
+}
+
+func TestControllerLauncherVersionMismatchWarning(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 613}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	setHostMeta := func(hostVer string) {
+		hostMeta := EncodeLobbyMetadata(DefaultRoomConfig(), 200)
+		hostMeta[MemberMetaClientID] = "2"
+		if hostVer != "" {
+			hostMeta[MemberMetaLauncherVersion] = hostVer
+		}
+		lobby.mu.Lock()
+		lobby.snap = &LobbyStateSnapshot{
+			LobbyID:           613,
+			VoiceParticipants: []uint64{100, 200},
+			Members: []LobbyMemberInfo{
+				{UserID: 100, DisplayName: "Guest", Metadata: map[string]string{MemberMetaClientID: "1"}},
+				{UserID: 200, DisplayName: "Host", Metadata: hostMeta},
+			},
+		}
+		lobby.mu.Unlock()
+	}
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 613
+	ctrl.mu.Unlock()
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "VER001",
+		HostClientID:  2,
+		LocalClientID: 1,
+		Phase:         PhaseLobby,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Guest", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Host"},
+		},
+	})
+
+	// Matching version -> no warning
+	ctrl.SetLauncherVersion("v1.6.0")
+	setHostMeta("v1.6.0")
+	ctrl.evaluateStep(time.Now())
+	vs := ctrl.SnapshotViewState()
+	assert.False(t, vs.LauncherVersionMismatch)
+	assert.Equal(t, "v1.6.0", vs.HostLauncherVersion)
+	assert.Equal(t, "v1.6.0", vs.LocalLauncherVersion)
+
+	// Mismatched version -> warning set
+	setHostMeta("v1.6.1")
+	ctrl.evaluateStep(time.Now())
+	vs = ctrl.SnapshotViewState()
+	assert.True(t, vs.LauncherVersionMismatch)
+	assert.Equal(t, "v1.6.1", vs.HostLauncherVersion)
+
+	// Legacy host without launcher_ver -> warning set with empty HostLauncherVersion
+	setHostMeta("")
+	ctrl.evaluateStep(time.Now())
+	vs = ctrl.SnapshotViewState()
+	assert.True(t, vs.LauncherVersionMismatch)
+	assert.Empty(t, vs.HostLauncherVersion)
+
+	// Local dev build skips mismatch warning
+	ctrl.SetLauncherVersion("(devel)")
+	setHostMeta("v1.6.1")
+	ctrl.evaluateStep(time.Now())
+	vs = ctrl.SnapshotViewState()
+	assert.False(t, vs.LauncherVersionMismatch)
+	assert.Empty(t, vs.LocalLauncherVersion)
+	assert.Equal(t, "v1.6.1", vs.HostLauncherVersion)
+}

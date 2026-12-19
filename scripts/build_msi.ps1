@@ -47,6 +47,8 @@ $distPath = Join-Path $repoRoot $DistDir
 $buildPath = Join-Path $distPath $BuildDirName
 $exePath = Join-Path $buildPath $BinaryName
 $dllPath = Join-Path $repoRoot "mus-libs\discord_partner_sdk.dll"
+$krispDllPath = Join-Path $repoRoot "mus-libs\discord_krisp.dll"
+$kefFiles = @(Get-ChildItem -Path (Join-Path $repoRoot "mus-libs") -Filter "*.kef" -File | Sort-Object Name)
 $iconPath = Join-Path $repoRoot "client\icon.ico"
 $wxsPath = Join-Path $repoRoot "installer\wix\product.wxs"
 $stagePath = Join-Path $distPath "wix"
@@ -67,6 +69,12 @@ if (-not (Test-Path $exePath)) {
 if (-not (Test-Path $dllPath)) {
     throw "Discord SDK DLL not found: $dllPath"
 }
+if (-not (Test-Path $krispDllPath)) {
+    throw "Discord Krisp DLL not found: $krispDllPath"
+}
+if ($kefFiles.Count -eq 0) {
+    throw "No Krisp .kef model files found in mus-libs"
+}
 if (-not (Test-Path $iconPath)) {
     throw "Icon not found: $iconPath"
 }
@@ -81,6 +89,52 @@ New-Item -Path $stagePath -ItemType Directory | Out-Null
 
 Copy-Item -Path $exePath -Destination $stagePath -Force
 Copy-Item -Path $dllPath -Destination $stagePath -Force
+Copy-Item -Path $krispDllPath -Destination $stagePath -Force
+
+function Get-DeterministicGuid {
+    param([Parameter(Mandatory = $true)][string]$Name)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("mod-of-us:krisp-kef:$Name"))
+    }
+    finally {
+        $sha.Dispose()
+    }
+    $guidBytes = New-Object byte[] 16
+    [Array]::Copy($bytes, 0, $guidBytes, 0, 16)
+    # RFC 4122 version 5 & variant bits (little-endian layout for System.Guid)
+    $guidBytes[7] = ($guidBytes[7] -band 0x0F) -bor 0x50
+    $guidBytes[8] = ($guidBytes[8] -band 0x3F) -bor 0x80
+    return ("{" + ([guid]::new($guidBytes)).ToString("D").ToUpperInvariant() + "}")
+}
+
+$krispComponents = New-Object System.Collections.Generic.List[string]
+foreach ($kef in $kefFiles) {
+    Copy-Item -Path $kef.FullName -Destination $stagePath -Force
+    $safeId = [regex]::Replace($kef.BaseName, '[^A-Za-z0-9_]', '_')
+    if ($safeId -match '^\d') {
+        $safeId = "_$safeId"
+    }
+    $guid = Get-DeterministicGuid -Name $kef.Name
+    $escapedName = [System.Security.SecurityElement]::Escape($kef.Name)
+    $krispComponents.Add("      <Component Id=""DiscordKrispKef_$safeId"" Guid=""$guid"">")
+    $krispComponents.Add("        <File Id=""DiscordKrispKefFile_$safeId"" Source=""`$(var.SourceDir)\$escapedName"" KeyPath=""yes"" />")
+    $krispComponents.Add("      </Component>")
+}
+
+$krispWxsPath = Join-Path $stagePath "krisp_models.wxs"
+$krispWxsLines = @(
+    '<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">',
+    '  <Fragment>',
+    '    <ComponentGroup Id="DiscordKrispModels" Directory="INSTALLFOLDER">'
+) + $krispComponents + @(
+    '    </ComponentGroup>',
+    '  </Fragment>',
+    '</Wix>'
+)
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllLines($krispWxsPath, $krispWxsLines, $utf8NoBom)
 
 $updaterPath = Join-Path $buildPath "updater.exe"
 if (-not (Test-Path $updaterPath)) {
@@ -165,7 +219,8 @@ $wixArgs = @(
     "-d", "ProductVersion=$msiVersion",
     "-d", "LicenseRtfPath=$licenseRtfPath",
     "-out", $outputPath,
-    $wxsPath
+    $wxsPath,
+    $krispWxsPath
 )
 if (Test-Path $wxlPath) {
     $wixArgs += $wxlPath

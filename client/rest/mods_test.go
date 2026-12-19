@@ -70,10 +70,11 @@ func TestClientImpl_CheckForUpdates(t *testing.T) {
 func TestClientImpl_ShareGame_UsesMultipartFormData(t *testing.T) {
 	expectedAupack := []byte("test-aupack-bytes")
 	expectedRoom := restcommon.RoomInfo{
-		LobbyCode:   "ABCD",
-		ServerIP:    "127.0.0.1",
-		ServerPort:  22023,
-		GameVersion: "2024.3.5",
+		LobbyCode:       "ABCD",
+		ServerIP:        "127.0.0.1",
+		ServerPort:      22023,
+		GameVersion:     "2024.3.5",
+		LauncherVersion: "v1.6.0",
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, http.MethodPost, r.Method)
@@ -92,6 +93,7 @@ func TestClientImpl_ShareGame_UsesMultipartFormData(t *testing.T) {
 		assert.Equal(t, expectedRoom.ServerIP, r.FormValue("server_ip"))
 		assert.Equal(t, "22023", r.FormValue("server_port"))
 		assert.Equal(t, "2024.3.5", r.FormValue("game_version"))
+		assert.Equal(t, "v1.6.0", r.FormValue("launcher_version"))
 
 		require.NoError(t, json.MarshalWrite(w, restcommon.ShareGameResponse{
 			URL:       "/join_game?session_id=s1",

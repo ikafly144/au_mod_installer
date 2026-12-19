@@ -168,12 +168,13 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 		req := rest.ShareGameRequest{
 			Aupack: aupack,
 			Room: rest.RoomInfo{
-				LobbyCode:      strings.TrimSpace(ctx.PostForm("lobby_code")),
-				ServerIP:       strings.TrimSpace(ctx.PostForm("server_ip")),
-				ServerPort:     serverPort,
-				MatchMakerIp:   strings.TrimSpace(ctx.PostForm("match_maker_ip")),
-				MatchMakerPort: matchMakerPort,
-				GameVersion:    strings.TrimSpace(ctx.PostForm("game_version")),
+				LobbyCode:       strings.TrimSpace(ctx.PostForm("lobby_code")),
+				ServerIP:        strings.TrimSpace(ctx.PostForm("server_ip")),
+				ServerPort:      serverPort,
+				MatchMakerIp:    strings.TrimSpace(ctx.PostForm("match_maker_ip")),
+				MatchMakerPort:  matchMakerPort,
+				GameVersion:     strings.TrimSpace(ctx.PostForm("game_version")),
+				LauncherVersion: strings.TrimSpace(ctx.PostForm("launcher_version")),
 			},
 		}
 		if len(req.Aupack) == 0 {

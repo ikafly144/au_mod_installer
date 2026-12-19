@@ -17,6 +17,8 @@
       <ComponentRef Id="MainExe" />
       <ComponentRef Id="UpdaterExe" />
       <ComponentRef Id="DiscordSdkDll" />
+      <ComponentRef Id="DiscordKrispDll" />
+      <ComponentGroupRef Id="DiscordKrispModels" />
       <ComponentRef Id="AppIconFile" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
@@ -47,6 +49,9 @@
         </Component>
         <Component Id="DiscordSdkDll" Guid="{1B9E7135-9326-4E38-8C96-3C4B16F6E4F9}">
           <File Id="DiscordSdkDllFile" Source="$(var.SourceDir)\\discord_partner_sdk.dll" KeyPath="yes" />
+        </Component>
+        <Component Id="DiscordKrispDll" Guid="{8D6B4F3E-2A7C-4D91-9B18-5E4C3A2F1D70}">
+          <File Id="DiscordKrispDllFile" Source="$(var.SourceDir)\\discord_krisp.dll" KeyPath="yes" />
         </Component>
         <Component Id="AppIconFile" Guid="{C7A2E991-8D9E-4F90-A821-4B9F1E2A3C4D}">
           <File Id="AppIconIco" Source="$(var.SourceDir)\\app.ico" KeyPath="yes" />

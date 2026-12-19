@@ -10,27 +10,89 @@ import (
 
 	"uuid"
 
+	"github.com/ikafly144/au_mod_installer/client/bundled/lobbyutils"
+	"github.com/ikafly144/au_mod_installer/common/rest/model"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
+	"github.com/ikafly144/au_mod_installer/pkg/profile"
 	"github.com/ikafly144/au_mod_installer/pkg/progress"
 )
 
 type LaunchJoinInfo struct {
-	LobbyCode      string
-	ServerIP       string
-	ServerPort     uint16
-	MatchMakerIp   string
-	MatchMakerPort uint16
-	GameVersion    string
+	LobbyCode       string
+	ServerIP        string
+	ServerPort      uint16
+	MatchMakerIp    string
+	MatchMakerPort  uint16
+	GameVersion     string
+	LauncherVersion string
 }
 
 // ResolveProfileDependencies resolves all required dependencies for the given profile.
 func (a *App) ResolveProfileDependencies(profileID uuid.UUID) ([]modmgr.ModVersion, error) {
-	profile, found := a.ProfileManager.Get(profileID)
+	prof, found := a.ProfileManager.Get(profileID)
 	if !found {
 		return nil, fmt.Errorf("profile not found: %s", profileID)
 	}
-	return a.ResolveDependencies(profile.Versions())
+	return a.ResolveDependenciesForProfile(prof)
+}
+
+// ResolveDependenciesForProfile resolves dependencies for prof, excluding legacy
+// server-distributed lobby-utils and adding bepinex when bundled LobbyUtils is enabled.
+func (a *App) ResolveDependenciesForProfile(prof profile.Profile) ([]modmgr.ModVersion, error) {
+	rawVersions := prof.Versions()
+	filtered := make([]modmgr.ModVersion, 0, len(rawVersions))
+	for _, v := range rawVersions {
+		if v.ModID == modmgr.ModIDLobbyUtils {
+			continue
+		}
+		filtered = append(filtered, v)
+	}
+
+	var extraRequired []model.ModVersionDependency
+	if prof.IsLobbyUtilsEnabled() {
+		extraRequired = append(extraRequired, model.ModVersionDependency{
+			ModID:          modmgr.ModIDBepInEx,
+			VersionID:      "any",
+			DependencyType: modmgr.ModDependencyTypeRequired,
+		})
+	}
+
+	resolvedMap, err := modmgr.ResolveDependenciesWithExtraRequired(filtered, extraRequired, a.Rest)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make(map[string]modmgr.ModVersion, len(resolvedMap))
+	for _, v := range resolvedMap {
+		if v.ModID == modmgr.ModIDLobbyUtils {
+			continue
+		}
+		result[v.ModID+"@"+v.VersionID] = v
+	}
+	return slices.Collect(maps.Values(result)), nil
+}
+
+// ResolveBundledLobbyUtils locates the bundled (or env-overridden) LobbyUtils.dll asset.
+func (a *App) ResolveBundledLobbyUtils() (*lobbyutils.Asset, error) {
+	return lobbyutils.Resolve()
+}
+
+func (a *App) bundledFilesForProfile(prof profile.Profile) ([]modmgr.BundledFile, error) {
+	if !prof.IsLobbyUtilsEnabled() {
+		return nil, nil
+	}
+	asset, err := a.ResolveBundledLobbyUtils()
+	if err != nil {
+		return nil, err
+	}
+	return []modmgr.BundledFile{
+		{
+			RelPath: lobbyutils.PluginRelPath,
+			Data:    asset.Data,
+			SHA256:  asset.SHA256,
+		},
+	}, nil
 }
 
 func (a *App) ResolveDependencies(initialMods []modmgr.ModVersion) ([]modmgr.ModVersion, error) {
@@ -56,14 +118,18 @@ func (a *App) PrepareLaunch(gamePath string, profileID uuid.UUID) (string, func(
 		return "", func() error { return nil }, nil
 	}
 
-	profile, found := a.ProfileManager.Get(profileID)
+	prof, found := a.ProfileManager.Get(profileID)
 	if !found {
 		return "", nil, fmt.Errorf("profile not found: %s", profileID)
 	}
 
-	resolvedVersions, err := a.ResolveDependencies(profile.Versions())
+	resolvedVersions, err := a.ResolveDependenciesForProfile(prof)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to resolve dependencies: %w", err)
+	}
+	bundledFiles, err := a.bundledFilesForProfile(prof)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to resolve bundled LobbyUtils: %w", err)
 	}
 
 	cacheDir := filepath.Join(a.ConfigDir, "mods")
@@ -99,43 +165,58 @@ func (a *App) PrepareLaunch(gamePath string, profileID uuid.UUID) (string, func(
 		}
 	}
 
-	if err := modmgr.PrepareProfileDirectory(profileDir, gamePath, cacheDir, resolvedVersions, binaryType, gameVersion, false, nil); err != nil {
+	if err := modmgr.PrepareProfileDirectory(profileDir, gamePath, cacheDir, resolvedVersions, binaryType, gameVersion, false, nil, bundledFiles); err != nil {
 		return "", nil, err
 	}
 
 	cleanup := func() error {
-		if aumgr.DetectLauncherType(gamePath) == aumgr.LauncherMicrosoft {
-			// Remove winhttp.dll and doorstop_config.ini
-			winHttpPath := filepath.Join(gamePath, "winhttp.dll")
-			if err := os.Remove(winHttpPath); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("failed to remove winhttp.dll: %w", err)
-			}
-			configPath := filepath.Join(gamePath, "doorstop_config.ini")
-			if err := os.Remove(configPath); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("failed to remove doorstop_config.ini: %w", err)
-			}
+		return cleanupMicrosoftLoaderFiles(gamePath)
+	}
+	if _, err := os.Stat(filepath.Join(profileDir, "winhttp.dll")); os.IsNotExist(err) {
+		if err := cleanupMicrosoftLoaderFiles(gamePath); err != nil {
+			return "", nil, err
 		}
+		return "", cleanup, nil
+	}
+
+	return profileDir, cleanup, nil
+}
+
+func cleanupMicrosoftLoaderFiles(gamePath string) error {
+	if aumgr.DetectLauncherType(gamePath) != aumgr.LauncherMicrosoft {
 		return nil
 	}
-	return profileDir, cleanup, nil
+	winHttpPath := filepath.Join(gamePath, "winhttp.dll")
+	if err := os.Remove(winHttpPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove winhttp.dll: %w", err)
+	}
+	configPath := filepath.Join(gamePath, "doorstop_config.ini")
+	if err := os.Remove(configPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove doorstop_config.ini: %w", err)
+	}
+	return nil
 }
 
 // SyncProfile forces a re-sync of the profile directory by clearing it and re-installing mods.
 func (a *App) SyncProfile(profileID uuid.UUID, binaryType aumgr.BinaryType, gameVersion string, progressListener progress.Progress) error {
-	profile, found := a.ProfileManager.Get(profileID)
+	prof, found := a.ProfileManager.Get(profileID)
 	if !found {
 		return fmt.Errorf("profile not found: %s", profileID)
 	}
 
-	resolvedVersions, err := a.ResolveDependencies(profile.Versions())
+	resolvedVersions, err := a.ResolveDependenciesForProfile(prof)
 	if err != nil {
 		return fmt.Errorf("failed to resolve dependencies: %w", err)
+	}
+	bundledFiles, err := a.bundledFilesForProfile(prof)
+	if err != nil {
+		return fmt.Errorf("failed to resolve bundled LobbyUtils: %w", err)
 	}
 
 	cacheDir := filepath.Join(a.ConfigDir, "mods")
 	profileDir := filepath.Join(a.ConfigDir, "profiles", profileID.String())
 
-	return modmgr.PrepareProfileDirectory(profileDir, "", cacheDir, resolvedVersions, binaryType, gameVersion, true, progressListener)
+	return modmgr.PrepareProfileDirectory(profileDir, "", cacheDir, resolvedVersions, binaryType, gameVersion, true, progressListener, bundledFiles)
 }
 
 // ExecuteLaunch launches the game and blocks until it exits.

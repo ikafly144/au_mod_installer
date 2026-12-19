@@ -11,7 +11,7 @@ version: 2
 project_name: mod-of-us
 
 snapshot:
-  version_template: '{{ .Version }}-dev{{ if ne (indexOrDefault .Env "GITHUB_RUN_NUMBER" "false") "false" }}.{{ .Env.GITHUB_RUN_NUMBER }}{{ end }}+{{ .Branch }}-{{ .ShortCommit }}'
+  version_template: '{{ .Version }}-dev{{ if ne (indexOrDefault .Env "GITHUB_RUN_NUMBER" "false") "false" }}.{{ .Env.GITHUB_RUN_NUMBER }}{{ end }}+{{ replace (replace .Branch "/" "-") "\\" "-" }}-{{ .ShortCommit }}'
 
 git:
   tag_sort: -version:creatordate
@@ -55,6 +55,7 @@ builds:
     flags:
       - -trimpath
       - -v
+      - -tags=embed_lobby_utils
     binary: Mod of Us
     mod_timestamp: "{{ .CommitTimestamp }}"
     hooks:
@@ -69,7 +70,10 @@ archives:
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - src: mus-libs/*.dll
-        dst: /
+        dst: .
+        strip_parent: true
+      - src: mus-libs/*.kef
+        dst: .
         strip_parent: true
       - LICENSE
 

@@ -32,6 +32,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/rest"
 	"github.com/ikafly144/au_mod_installer/client/ui"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 )
 
 const AppUserModelID = "com.github.ikafly.au_mod_installer"
@@ -119,13 +120,15 @@ func main() {
 
 func realMain(sharedURI string, sharedArchive string) error {
 	var (
-		localMode string
-		server    string
-		silent    bool
-		initial   bool
+		localMode    string
+		server       string
+		silent       bool
+		initial      bool
+		proximitySim bool
 	)
 
 	a := app.New()
+	a.Settings().SetTheme(uitheme.NewAppTheme(a.Settings().Theme()))
 
 	social := sdk.NewClient()
 	activityService := discord.NewDiscordService(social)
@@ -145,12 +148,29 @@ func realMain(sharedURI string, sharedArchive string) error {
 		}
 		slog.Default().With(slog.String("component", "discord_sdk")).Log(context.Background(), level, arg0)
 	}, sdk.LoggingSeverityInfo)
+	social.AddVoiceLogCallback(func(msg string, severity sdk.LoggingSeverity) {
+		level := slog.LevelInfo
+		levelStr := "INFO"
+		switch severity {
+		case sdk.LoggingSeverityVerbose:
+			level = slog.LevelDebug
+			levelStr = "DEBUG"
+		case sdk.LoggingSeverityWarning:
+			level = slog.LevelWarn
+			levelStr = "WARN"
+		case sdk.LoggingSeverityError:
+			level = slog.LevelError
+			levelStr = "ERROR"
+		}
+		activityService.AppendVoiceLog(levelStr, strings.TrimSpace(msg))
+		slog.Default().With(slog.String("component", "discord_voice_sdk")).Log(context.Background(), level, msg)
+	}, sdk.LoggingSeverityInfo)
 	social.SetApplicationId(APPLICATION_ID)
 
 	go func() {
 		for {
 			sdk.RunCallbacks()
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
 	}()
 
@@ -158,6 +178,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 	flag.StringVar(&server, "server", DefaultServer, "URL of the mod server")
 	flag.BoolVar(&silent, "silent", false, "Start minimized in system tray")
 	flag.BoolVar(&initial, "initial", false, "Indicates the application was launched from updater on startup")
+	flag.BoolVar(&proximitySim, "proximity-sim", false, "Enable synthetic proximity voice simulator for testing")
 	flag.Parse()
 
 	if err := registerScheme(); err != nil {
@@ -237,6 +258,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 			uicommon.WithRestClient(client),
 			uicommon.WithActivityService(activityService),
 			uicommon.WithInitial(initial),
+			uicommon.WithProximitySim(proximitySim),
 		),
 		ui.WithStateInit(func(s *uicommon.State) {
 			go startIPCListener(s)

@@ -139,7 +139,7 @@ func NewServerTab(state *uicommon.State) *ServerTab {
 
 		bg := canvas.NewRectangle(color.Transparent)
 		bg.CornerRadius = theme.InputRadiusSize()
-		bg.StrokeColor = theme.Color(theme.ColorNameButton)
+		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 		bg.StrokeWidth = 1
 		return container.NewStack(
 			bg,

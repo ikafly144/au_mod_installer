@@ -179,4 +179,96 @@ func TestProfile_MatchesShared(t *testing.T) {
 		assert.True(t, emptyP.MatchesShared(shared))
 		assert.True(t, emptyP.MatchesSharedModVersions(shared))
 	})
+
+	t.Run("ignores legacy lobby-utils on either side", func(t *testing.T) {
+		sharedWithLegacy := SharedProfile{
+			ID: id,
+			ModVersions: map[string]string{
+				"mod-a":                "1.0.0",
+				"mod-b":                "2.0.0",
+				modmgr.ModIDLobbyUtils: "v1.5.2",
+			},
+		}
+		assert.True(t, p.MatchesShared(sharedWithLegacy))
+
+		pWithLegacy := p.Clone()
+		pWithLegacy.AddModVersion(modmgr.ModVersion{
+			ModVersionDetails: model.ModVersionDetails{ModID: modmgr.ModIDLobbyUtils, VersionID: "v1.5.2"},
+		})
+		sharedWithoutLegacy := SharedProfile{
+			ID: id,
+			ModVersions: map[string]string{
+				"mod-a": "1.0.0",
+				"mod-b": "2.0.0",
+			},
+		}
+		assert.True(t, pWithLegacy.MatchesShared(sharedWithoutLegacy))
+	})
+
+	t.Run("compares explicit LobbyUtils toggle", func(t *testing.T) {
+		tr := true
+		fa := false
+		localOff := p.Clone()
+		localOff.SetLobbyUtilsEnabled(false)
+		sharedOn := SharedProfile{
+			ID:          id,
+			ModVersions: map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
+			LobbyUtils:  &tr,
+		}
+		sharedOff := SharedProfile{
+			ID:          id,
+			ModVersions: map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
+			LobbyUtils:  &fa,
+		}
+		sharedNil := SharedProfile{
+			ID:          id,
+			ModVersions: map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
+		}
+		assert.False(t, localOff.MatchesShared(sharedOn))
+		assert.True(t, localOff.MatchesShared(sharedOff))
+		assert.True(t, localOff.MatchesShared(sharedNil))
+	})
+}
+
+func TestProfile_LobbyUtilsToggleAndNormalize(t *testing.T) {
+	// Existing empty profile defaults to false (pure vanilla)
+	empty := &Profile{ID: uuid.New()}
+	assert.False(t, empty.IsLobbyUtilsEnabled())
+
+	// Existing modded profile defaults to true
+	modded := &Profile{
+		ID: uuid.New(),
+		ModVersions: map[string]modmgr.ModVersion{
+			"mod-a": {ModVersionDetails: model.ModVersionDetails{ModID: "mod-a", VersionID: "1.0.0"}},
+		},
+	}
+	assert.True(t, modded.IsLobbyUtilsEnabled())
+
+	// Explicit false overrides modded default
+	modded.SetLobbyUtilsEnabled(false)
+	assert.False(t, modded.IsLobbyUtilsEnabled())
+
+	// Clone deep-copies LobbyUtils pointer
+	cloned := modded.Clone()
+	cloned.SetLobbyUtilsEnabled(true)
+	assert.False(t, modded.IsLobbyUtilsEnabled())
+	assert.True(t, cloned.IsLobbyUtilsEnabled())
+
+	// Legacy lobby-utils entry enables toggle and gets removed by NormalizeBundledMods
+	legacy := &Profile{
+		ID: uuid.New(),
+		ModVersions: map[string]modmgr.ModVersion{
+			modmgr.ModIDLobbyUtils: {ModVersionDetails: model.ModVersionDetails{ModID: modmgr.ModIDLobbyUtils, VersionID: "v1.5.2"}},
+		},
+	}
+	assert.True(t, legacy.IsLobbyUtilsEnabled())
+	shared := legacy.MakeShared()
+	assert.NotContains(t, shared.ModVersions, modmgr.ModIDLobbyUtils)
+	require.NotNil(t, shared.LobbyUtils)
+	assert.True(t, *shared.LobbyUtils)
+
+	assert.True(t, legacy.NormalizeBundledMods())
+	assert.NotContains(t, legacy.ModVersions, modmgr.ModIDLobbyUtils)
+	assert.True(t, legacy.IsLobbyUtilsEnabled())
+	assert.False(t, legacy.NormalizeBundledMods())
 }

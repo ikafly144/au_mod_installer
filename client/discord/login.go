@@ -13,20 +13,70 @@ const discordCredentialsKey = "au_mod_installer_discord"
 
 func (s *DiscordService) Connect() {
 	s.client.SetStatusChangedCallback(func(arg0 discord.ClientStatus, arg1 discord.ClientError, arg2 int32) {
+		var readyCbs []func()
 		if arg0 == discord.ClientStatusReady {
+			s.signInMu.Lock()
+			gen := s.authGen
+			s.signInMu.Unlock()
+			var uid uint64
+			if user, ok := s.client.GetCurrentUserV2(); ok {
+				uid = user.Id()
+				user.Drop()
+			}
+			s.signInMu.Lock()
+			if s.authGen != gen || !s.loggedIn {
+				s.signInMu.Unlock()
+				return
+			}
+			s.clientStatus = arg0
+			s.clientError = arg1
+			s.clientErrorCode = arg2
+			s.clientReady = true
+			if uid != 0 {
+				s.cachedUserID = uid
+			}
+			if len(s.clientReadyCallbacks) > 0 {
+				readyCbs = make([]func(), 0, len(s.clientReadyCallbacks))
+				for _, cb := range s.clientReadyCallbacks {
+					readyCbs = append(readyCbs, cb)
+				}
+			}
+			s.signInMu.Unlock()
 			slog.Info("Discord client is ready")
 			s.readyOnce.Do(func() {
 				close(s.ready)
 			})
-		}
-		if arg0 == discord.ClientStatusDisconnected {
-			slog.Info("Discord client disconnected")
+			s.activityMu.Lock()
+			actToResend := s.currentActivity
+			s.activityMu.Unlock()
+			if actToResend != nil {
+				s.SetActivity(actToResend, func(res *discord.ClientResult) {
+					if res != nil && !res.Successful() {
+						slog.Warn("Failed to re-send Rich Presence on reconnect", "error", res.ErrorCode())
+					}
+				})
+			}
+			for _, cb := range readyCbs {
+				go cb()
+			}
+		} else {
 			s.signInMu.Lock()
-			s.loggedIn = false
+			s.clientStatus = arg0
+			s.clientError = arg1
+			s.clientErrorCode = arg2
+			s.clientReady = false
+			if arg0 == discord.ClientStatusDisconnected {
+				s.authGen++
+				s.loggedIn = false
+				s.cachedUserID = 0
+			}
 			s.signInMu.Unlock()
-			s.readyOnce.Do(func() {
-				close(s.ready)
-			})
+			if arg0 == discord.ClientStatusDisconnected {
+				slog.Info("Discord client disconnected")
+				s.readyOnce.Do(func() {
+					close(s.ready)
+				})
+			}
 		}
 		slog.Info("Discord client status changed", "status", arg0, "error", arg1, "code", arg2)
 	})
@@ -60,6 +110,12 @@ func (s *DiscordService) IsSigningIn() bool {
 	return s.signingIn
 }
 
+func (s *DiscordService) IsClientReady() bool {
+	s.signInMu.Lock()
+	defer s.signInMu.Unlock()
+	return s.clientReady
+}
+
 func (s *DiscordService) IsReady() bool {
 	select {
 	case <-s.ready:
@@ -70,7 +126,7 @@ func (s *DiscordService) IsReady() bool {
 }
 
 func (s *DiscordService) UserInfo() (*discord.UserHandle, bool) {
-	if !s.IsLoggedIn() {
+	if !s.IsLoggedIn() || !s.IsClientReady() {
 		return nil, false
 	}
 	user, ok := s.client.GetCurrentUserV2()
@@ -87,6 +143,7 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 		return false
 	}
 	s.resetReady()
+	s.authGen++
 	s.signingIn = true
 	s.signInMu.Unlock()
 
@@ -185,7 +242,9 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 		if !result.Successful() {
 			slog.Warn("Failed to update Discord token", "error", result.ErrorCode())
 			s.signInMu.Lock()
+			s.authGen++
 			s.loggedIn = false
+			s.cachedUserID = 0
 			s.signInMu.Unlock()
 			s.client.Connect()
 			for _, callback := range callbacks {
@@ -194,7 +253,9 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 			return
 		}
 		s.signInMu.Lock()
+		s.authGen++
 		s.loggedIn = true
+		s.cachedUserID = 0
 		s.signInMu.Unlock()
 		slog.Info("Successfully logged in to Discord")
 		s.client.Connect()
@@ -205,25 +266,72 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 }
 
 func (s *DiscordService) Logout() {
-	creds, ok := s.loadCredentials()
-	if !ok {
-		slog.Info("No existing Discord credentials found, skipping logout")
-		return
+	creds, hasCreds := s.loadCredentials()
+
+	s.signInMu.Lock()
+	s.authGen++
+	logoutGen := s.authGen
+	s.loggedIn = false
+	s.clientReady = false
+	s.cachedUserID = 0
+	var logoutCbs []func()
+	if len(s.logoutCallbacks) > 0 {
+		logoutCbs = make([]func(), 0, len(s.logoutCallbacks))
+		for _, cb := range s.logoutCallbacks {
+			logoutCbs = append(logoutCbs, cb)
+		}
+	}
+	s.signInMu.Unlock()
+
+	if s.voice != nil {
+		s.voice.EndAllCalls()
+	}
+	s.lobbyMu.RLock()
+	activeLobbyID := s.activeLobbyID
+	s.lobbyMu.RUnlock()
+	if activeLobbyID != 0 {
+		s.LeaveProximityLobby(activeLobbyID, nil)
 	}
 
-	s.client.RevokeToken(creds.ClientID, creds.AccessToken, func(result *discord.ClientResult) {
-		if !result.Successful() {
-			slog.Warn("Failed to revoke Discord token", "error", result.ErrorCode())
-		} else {
-			slog.Info("Successfully revoked Discord token")
-			if err := s.clearCredentials(); err != nil {
-				slog.Error("Failed to clear Discord credentials from storage", "error", err)
+	s.activityMu.Lock()
+	s.currentActivity = nil
+	s.idleActivity = nil
+	s.activityMu.Unlock()
+	if s.client != nil {
+		s.client.ClearRichPresence()
+	}
+
+	if err := s.clearCredentials(); err != nil {
+		slog.Error("Failed to clear Discord credentials from storage", "error", err)
+	}
+
+	if hasCreds && s.client != nil {
+		s.client.RevokeToken(creds.ClientID, creds.AccessToken, func(result *discord.ClientResult) {
+			if result == nil || !result.Successful() {
+				var code int32
+				if result != nil {
+					code = result.ErrorCode()
+				}
+				slog.Warn("Failed to revoke Discord token", "error", code)
+			} else {
+				slog.Info("Successfully revoked Discord token")
 			}
-		}
-	})
-	s.signInMu.Lock()
-	s.loggedIn = false
-	s.signInMu.Unlock()
+			s.signInMu.Lock()
+			stillLoggedOut := s.authGen == logoutGen && !s.loggedIn
+			s.signInMu.Unlock()
+			if stillLoggedOut {
+				s.client.Disconnect()
+			}
+		})
+	} else if s.client != nil {
+		s.client.Disconnect()
+	}
+
+	s.clearRelationshipsUI()
+	s.notifyBlockListChanged()
+	for _, cb := range logoutCbs {
+		go cb()
+	}
 }
 
 type discordCredentials struct {
