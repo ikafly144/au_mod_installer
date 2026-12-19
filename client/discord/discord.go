@@ -133,14 +133,14 @@ type DiscordService struct {
 	queueMu sync.Mutex
 	queue   []string
 
-	signInMu            sync.Mutex
-	signingIn           bool
-	loggedIn            bool
-	clientReady         bool
-	cachedUserID        uint64
-	clientStatus        discord.ClientStatus
-	clientError         discord.ClientError
-	clientErrorCode     int32
+	signInMu             sync.Mutex
+	signingIn            bool
+	loggedIn             bool
+	clientReady          bool
+	cachedUserID         uint64
+	clientStatus         discord.ClientStatus
+	clientError          discord.ClientError
+	clientErrorCode      int32
 	clientReadyCallbacks map[int]func()
 	nextClientReadyCbID  int
 

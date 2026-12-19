@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -58,8 +59,19 @@ func launchDefault(amongUsDir string, dllDir string, directJoinInfo DirectJoinIn
 		finalArgs = append(finalArgs, "--lobby-code", directJoinInfo.LobbyCode)
 		finalArgs = append(finalArgs, "--server-ip", directJoinInfo.ServerIP, "--server-port", strconv.FormatUint(uint64(directJoinInfo.ServerPort), 10))
 	}
-	if directJoinInfo.MatchMakerIp != "" && directJoinInfo.MatchMakerPort > 0 {
-		finalArgs = append(finalArgs, "--matchmaker-ip", directJoinInfo.MatchMakerIp, "--matchmaker-port", strconv.FormatUint(uint64(directJoinInfo.MatchMakerPort), 10))
+	if directJoinInfo.MatchMakerIp != "" {
+		mmPort := directJoinInfo.MatchMakerPort
+		if mmPort == 0 {
+			lower := strings.ToLower(strings.TrimSpace(directJoinInfo.MatchMakerIp))
+			if strings.HasPrefix(lower, "https://") {
+				mmPort = 443
+			} else if strings.HasPrefix(lower, "http://") {
+				mmPort = 80
+			}
+		}
+		if mmPort > 0 {
+			finalArgs = append(finalArgs, "--matchmaker-ip", directJoinInfo.MatchMakerIp, "--matchmaker-port", strconv.FormatUint(uint64(mmPort), 10))
+		}
 	}
 
 	cmd := exec.Command(exePath, finalArgs...)

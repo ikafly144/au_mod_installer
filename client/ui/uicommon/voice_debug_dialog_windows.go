@@ -95,7 +95,7 @@ func ShowVoiceDebugDialog(state *State) {
 		latestTextMu.Lock()
 		txt := latestText
 		latestTextMu.Unlock()
-		state.Window.Clipboard().SetContent(txt)
+		fyne.CurrentApp().Clipboard().SetContent(txt)
 		copyBtn.SetText(copiedLabel)
 		time.AfterFunc(1500*time.Millisecond, func() {
 			fyne.Do(func() {
@@ -166,7 +166,12 @@ func buildVoiceDiagnosticReport(state *State, devCache *cachedAudioDevices) stri
 		rawStatus, statusName, cErr, cCode := ds.ClientStatusInfo()
 		fmt.Fprintf(&b, "ClientStatus: %s (%d)  ClientError: %d  Code: %d\n", statusName, rawStatus, cErr, cCode)
 	}
-	fmt.Fprintf(&b, "ActiveLobbyID: %d  SecretPrefix: %s\n", diag.ActiveLobbyID, emptyDash(diag.LobbySecretPrefix))
+	var sdkLobbyIDs []uint64
+	if ds != nil {
+		sdkLobbyIDs = ds.ActiveLobbyIDs()
+	}
+	fmt.Fprintf(&b, "ActiveLobbyID: %d  SDKLobbyIDs: %v  SecretPrefix: %s\n", diag.ActiveLobbyID, sdkLobbyIDs, emptyDash(diag.LobbySecretPrefix))
+	fmt.Fprintf(&b, "SecretKey: %s\n", emptyDash(diag.LobbySecretKey))
 	fmt.Fprintf(&b, "IsHost: %t  HostVerified: %t  RateLimited: %t\n", diag.IsHost, diag.HostVerified, diag.RateLimited)
 	if diag.RateLimited {
 		fmt.Fprintf(&b, "RateLimitUntil: %s\n", diag.RateLimitUntil.Format(time.RFC3339))
@@ -176,7 +181,7 @@ func buildVoiceDiagnosticReport(state *State, devCache *cachedAudioDevices) stri
 
 	b.WriteString("\n=== [Voice Call] ===\n")
 	v := diag.Voice
-	fmt.Fprintf(&b, "CallStatus: %s (%d)  ActiveLobbyID: %d\n", emptyDash(v.StatusName), v.RawStatus, v.ActiveLobbyID)
+	fmt.Fprintf(&b, "CallStatus: %s (%d)  ActiveLobbyID: %d  ChannelID: %d\n", emptyDash(v.StatusName), v.RawStatus, v.ActiveLobbyID, v.ChannelID)
 	fmt.Fprintf(&b, "CallError: %d (%s)  Detail: %d  LastError: %s\n", v.LastCallError, emptyDash(v.LastCallErrorStr), v.LastCallErrorCode, emptyDash(v.LastError))
 	fmt.Fprintf(&b, "SpatialMode: %s  InputMode: %s\n", emptyDash(string(v.SpatialMode)), emptyDash(string(v.InputMode)))
 	fmt.Fprintf(&b, "VADAuto: %t  VADThreshold: %.1f dB  PTTDelay: %d ms  PTTActive: %t\n", v.VADAuto, v.VADThresholdDB, v.PTTReleaseDelayMs, v.PTTActive)

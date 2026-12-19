@@ -36,8 +36,8 @@ type appliedTargetState struct {
 type VoiceManager struct {
 	client *discord.Client
 
-	mu                 sync.Mutex
-	activeCall         *discord.Call
+	mu                  sync.Mutex
+	activeCall          *discord.Call
 	activeLobbyID       uint64
 	activeMode          proximity.SpatialMode
 	status              proximity.VoiceCallStatus
@@ -47,16 +47,16 @@ type VoiceManager struct {
 	lastCallErrorDetail int32
 	lastErrorText       string
 	selfMute            bool
-	selfDeaf           bool
-	inputMode          proximity.AudioInputMode
-	pttActive          bool
-	pttReleaseDelayMs  uint32
-	vadAuto            bool
-	vadThresholdDB     float32
-	speakingUsers      map[uint64]bool
-	appliedTargets     map[uint64]appliedTargetState
-	stateChangedCbs    map[int]func()
-	nextStateChangedID int
+	selfDeaf            bool
+	inputMode           proximity.AudioInputMode
+	pttActive           bool
+	pttReleaseDelayMs   uint32
+	vadAuto             bool
+	vadThresholdDB      float32
+	speakingUsers       map[uint64]bool
+	appliedTargets      map[uint64]appliedTargetState
+	stateChangedCbs     map[int]func()
+	nextStateChangedID  int
 
 	// Lock-free Phase 2 audio thread state
 	dspTargets atomic.Pointer[map[uint64]proximity.ParticipantAudioTarget]
@@ -477,9 +477,11 @@ func (v *VoiceManager) DiagnosticInfo() proximity.VoiceDiagnostics {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	rawStatus := v.rawStatus
+	var channelID uint64
 	var participants []uint64
 	if v.activeCall != nil {
 		rawStatus = v.activeCall.GetStatus()
+		channelID = v.activeCall.GetChannelId()
 		participants = v.activeCall.GetParticipants()
 	}
 	speaking := make([]uint64, 0, len(v.speakingUsers))
@@ -515,6 +517,7 @@ func (v *VoiceManager) DiagnosticInfo() proximity.VoiceDiagnostics {
 		SelfMute:          v.selfMute,
 		SelfDeaf:          v.selfDeaf,
 		ActiveLobbyID:     v.activeLobbyID,
+		ChannelID:         channelID,
 		CallParticipants:  participants,
 		SpeakingUsers:     speaking,
 		AppliedTargets:    applied,

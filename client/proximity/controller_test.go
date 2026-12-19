@@ -199,8 +199,15 @@ func TestControllerLifecycleAndSpatialModeSwitch(t *testing.T) {
 	// Wait for joinSettleDelay (350ms) + evaluation tick
 	require.Eventually(t, func() bool {
 		vs := ctrl.SnapshotViewState()
-		return vs.LobbyID == 555 && vs.CallStatus == CallStatusConnected && len(vs.Participants) == 1
+		return vs.LobbyID == 555 && vs.CallStatus == CallStatusConnected && len(vs.Participants) == 2
 	}, 2*time.Second, 30*time.Millisecond)
+
+	vsNow := ctrl.SnapshotViewState()
+	require.Len(t, vsNow.Participants, 2)
+	assert.True(t, vsNow.Participants[0].IsSelf)
+	assert.Equal(t, uint64(100), vsNow.Participants[0].UserID)
+	assert.False(t, vsNow.Participants[1].IsSelf)
+	assert.Equal(t, uint64(200), vsNow.Participants[1].UserID)
 
 	voice.mu.Lock()
 	assert.Equal(t, 1, voice.startCount)
@@ -381,4 +388,54 @@ func TestComputeLobbySecretNormalizesTrailingSlash(t *testing.T) {
 	s2 := ComputeLobbySecret("https://modofus.sabafly.net/", 443, "1.2.3.4", 22023, "ABCD")
 	assert.NotEmpty(t, s1)
 	assert.Equal(t, s1, s2)
+}
+
+type mockVoiceDiagBackend struct {
+	mockVoiceBackend
+	diag VoiceDiagnostics
+}
+
+func (m *mockVoiceDiagBackend) DiagnosticInfo() VoiceDiagnostics {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d := m.diag
+	d.CallParticipants = append([]uint64(nil), m.diag.CallParticipants...)
+	return d
+}
+
+func TestControllerShowsSelfAndFallbackParticipants(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 444}
+	voice := &mockVoiceDiagBackend{
+		mockVoiceBackend: mockVoiceBackend{status: CallStatusConnected},
+		diag:             VoiceDiagnostics{CallParticipants: []uint64{100, 300}},
+	}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	// Even before cachedSnapshot exists, self and call participant fallback appear while connected.
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 444
+	ctrl.mu.Unlock()
+
+	vs := ctrl.SnapshotViewState()
+	require.Len(t, vs.Participants, 2)
+	assert.True(t, vs.Participants[0].IsSelf)
+	assert.Equal(t, uint64(100), vs.Participants[0].UserID)
+	assert.True(t, vs.Participants[0].IsVoiceActive)
+	assert.False(t, vs.Participants[1].IsSelf)
+	assert.Equal(t, uint64(300), vs.Participants[1].UserID)
+	assert.True(t, vs.Participants[1].IsVoiceActive)
+
+	// Alone in a lobby with empty cachedSnapshot Members still shows self.
+	ctrl.mu.Lock()
+	ctrl.cachedSnapshot = &LobbyStateSnapshot{LobbyID: 444}
+	ctrl.mu.Unlock()
+	voice.mu.Lock()
+	voice.diag.CallParticipants = nil
+	voice.mu.Unlock()
+
+	vsAlone := ctrl.SnapshotViewState()
+	require.Len(t, vsAlone.Participants, 1)
+	assert.True(t, vsAlone.Participants[0].IsSelf)
+	assert.Equal(t, uint64(100), vsAlone.Participants[0].UserID)
 }

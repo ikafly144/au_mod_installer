@@ -61,6 +61,7 @@ type VoiceDiagnostics struct {
 	SelfMute          bool
 	SelfDeaf          bool
 	ActiveLobbyID     uint64
+	ChannelID         uint64
 	CallParticipants  []uint64
 	SpeakingUsers     []uint64
 	AppliedTargets    map[uint64]AppliedAudioState
@@ -97,6 +98,8 @@ type DiagnosticSnapshot struct {
 	DiscordClientReady bool
 	LocalDiscordUID    uint64
 	ActiveLobbyID      uint64
+	SDKActiveLobbyIDs  []uint64
+	LobbySecretKey     string
 	LobbySecretPrefix  string
 	LobbyMetadata      map[string]string
 	HostVerified       bool

@@ -141,6 +141,7 @@ type ParticipantView struct {
 	UserID         uint64
 	DisplayName    string
 	AvatarURL      string
+	IsSelf         bool
 	LinkedPlayer   *PlayerState
 	IsSpeaking     bool
 	IsVoiceActive  bool

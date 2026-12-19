@@ -155,6 +155,49 @@ func (s *DiscordService) LeaveProximityLobby(lobbyID uint64, cb func(err error))
 	})
 }
 
+func (s *DiscordService) ActiveLobbyIDs() []uint64 {
+	if s.client == nil {
+		return nil
+	}
+	return s.client.GetLobbyIds()
+}
+
+func lobbyMemberInfoFromHandle(m *discord.LobbyMemberHandle) proximity.LobbyMemberInfo {
+	mID := m.Id()
+	mConnected := m.Connected()
+	mMeta := m.Metadata().ToMapAndFree()
+	var displayName, avatarURL string
+	if user, ok := m.User(); ok {
+		displayName, avatarURL = userDisplayInfo(&user)
+		user.Drop()
+	}
+	if displayName == "" {
+		displayName = fmt.Sprintf("User %d", mID)
+	}
+	return proximity.LobbyMemberInfo{
+		UserID:      mID,
+		DisplayName: displayName,
+		AvatarURL:   avatarURL,
+		Connected:   mConnected,
+		Metadata:    mMeta,
+	}
+}
+
+func userDisplayInfo(user *discord.UserHandle) (displayName, avatarURL string) {
+	if user == nil {
+		return "", ""
+	}
+	if dName := strings.TrimSpace(user.DisplayName()); dName != "" {
+		displayName = dName
+	} else if gName, ok := user.GlobalName(); ok && strings.TrimSpace(gName) != "" {
+		displayName = strings.TrimSpace(gName)
+	} else {
+		displayName = user.Username()
+	}
+	avatarURL = user.AvatarUrl(discord.UserHandleAvatarTypeGif, discord.UserHandleAvatarTypePng)
+	return displayName, avatarURL
+}
+
 func (s *DiscordService) GetProximityLobbySnapshot(lobbyID uint64) (*proximity.LobbyStateSnapshot, bool) {
 	if s.client == nil || lobbyID == 0 {
 		return nil, false
@@ -206,34 +249,44 @@ func (s *DiscordService) GetProximityLobbySnapshot(lobbyID uint64) (*proximity.L
 
 	rawMembers := handle.LobbyMembers()
 	members := make([]proximity.LobbyMemberInfo, 0, len(rawMembers))
+	seenMembers := make(map[uint64]bool, len(rawMembers))
 	for i := range rawMembers {
 		m := &rawMembers[i]
-		mID := m.Id()
-		mConnected := m.Connected()
-		mMeta := m.Metadata().ToMapAndFree()
+		info := lobbyMemberInfoFromHandle(m)
+		if info.UserID != 0 {
+			seenMembers[info.UserID] = true
+		}
+		members = append(members, info)
+		m.Drop()
+	}
+
+	// Backfill any member IDs omitted by LobbyMembers().
+	for _, mid := range handle.LobbyMemberIds() {
+		if mid == 0 || seenMembers[mid] {
+			continue
+		}
+		if mh, ok := handle.GetLobbyMemberHandle(mid); ok {
+			info := lobbyMemberInfoFromHandle(&mh)
+			mh.Drop()
+			seenMembers[mid] = true
+			members = append(members, info)
+			continue
+		}
 		var displayName, avatarURL string
-		if user, ok := m.User(); ok {
-			if dName := strings.TrimSpace(user.DisplayName()); dName != "" {
-				displayName = dName
-			} else if gName, ok := user.GlobalName(); ok && strings.TrimSpace(gName) != "" {
-				displayName = strings.TrimSpace(gName)
-			} else {
-				displayName = user.Username()
-			}
-			avatarURL = user.AvatarUrl(discord.UserHandleAvatarTypeGif, discord.UserHandleAvatarTypePng)
+		if user, ok := s.client.GetUser(mid); ok {
+			displayName, avatarURL = userDisplayInfo(&user)
 			user.Drop()
 		}
 		if displayName == "" {
-			displayName = fmt.Sprintf("User %d", mID)
+			displayName = fmt.Sprintf("User %d", mid)
 		}
+		seenMembers[mid] = true
 		members = append(members, proximity.LobbyMemberInfo{
-			UserID:      mID,
+			UserID:      mid,
 			DisplayName: displayName,
 			AvatarURL:   avatarURL,
-			Connected:   mConnected,
-			Metadata:    mMeta,
+			Connected:   true,
 		})
-		m.Drop()
 	}
 
 	return &proximity.LobbyStateSnapshot{

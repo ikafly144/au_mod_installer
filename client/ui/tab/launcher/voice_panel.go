@@ -290,7 +290,7 @@ func (vp *voicePanel) renderParticipants(vs proximity.ViewState) {
 
 	items := make([]fyne.CanvasObject, 0, len(vs.Participants))
 	if len(vs.Participants) == 0 {
-		lbl := widget.NewLabel(lang.LocalizeKey("voice.participants.empty", "No other voice participants"))
+		lbl := widget.NewLabel(lang.LocalizeKey("voice.participants.empty", "No voice participants"))
 		lbl.Alignment = fyne.TextAlignCenter
 		items = append(items, lbl)
 	} else {
@@ -305,6 +305,9 @@ func (vp *voicePanel) renderParticipants(vs proximity.ViewState) {
 
 func (vp *voicePanel) buildParticipantRow(p proximity.ParticipantView, unlinked []proximity.PlayerState) fyne.CanvasObject {
 	nameText := p.DisplayName
+	if p.IsSelf {
+		nameText = fmt.Sprintf("%s (%s)", nameText, lang.LocalizeKey("voice.participant.self", "You"))
+	}
 	if p.IsSpeaking {
 		nameText = "● " + nameText
 	}
@@ -330,6 +333,16 @@ func (vp *voicePanel) buildParticipantRow(p proximity.ParticipantView, unlinked 
 		metaParts = append(metaParts, fmt.Sprintf("%s (%s)", p.LinkedPlayer.Name, stateTag))
 	} else {
 		metaParts = append(metaParts, lang.LocalizeKey("voice.player.unlinked", "Unlinked"))
+	}
+	if p.IsSelf {
+		if p.IsRemoteDeaf {
+			metaParts = append(metaParts, lang.LocalizeKey("voice.self_deaf", "Deaf"))
+		} else if p.IsRemoteMuted {
+			metaParts = append(metaParts, lang.LocalizeKey("voice.self_mute", "Mic Off"))
+		}
+		metaLabel := widget.NewLabel(strings.Join(metaParts, " • "))
+		metaLabel.TextStyle = fyne.TextStyle{Italic: true}
+		return container.NewBorder(nil, nil, nameRich, metaLabel)
 	}
 	if p.Distance >= 0 {
 		metaParts = append(metaParts, fmt.Sprintf("%.1fm", p.Distance))

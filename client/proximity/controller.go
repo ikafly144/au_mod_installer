@@ -911,16 +911,17 @@ func (c *Controller) SnapshotViewState() ViewState {
 	}
 
 	var speaking map[uint64]bool
+	var callParticipants []uint64
 	if c.voice != nil {
 		vs.CallStatus = c.voice.GetCallStatus()
 		vs.SelfMuted = c.voice.GetSelfMute()
 		vs.SelfDeafened = c.voice.GetSelfDeaf()
 		speaking = c.voice.GetSpeakingUsers()
-		if vs.LastError == "" {
-			if dp, ok := c.voice.(VoiceDiagnosticsProvider); ok {
-				if diag := dp.DiagnosticInfo(); diag.LastError != "" {
-					vs.LastError = diag.LastError
-				}
+		if dp, ok := c.voice.(VoiceDiagnosticsProvider); ok {
+			diag := dp.DiagnosticInfo()
+			callParticipants = diag.CallParticipants
+			if vs.LastError == "" && diag.LastError != "" {
+				vs.LastError = diag.LastError
 			}
 		}
 	} else {
@@ -947,55 +948,97 @@ func (c *Controller) SnapshotViewState() ViewState {
 		vs.UnlinkedPlayers = unlinked
 	}
 
+	voiceSet := make(map[uint64]bool, len(callParticipants))
+	for _, pid := range callParticipants {
+		voiceSet[pid] = true
+	}
 	if lobbySnap != nil {
-		voiceSet := make(map[uint64]bool, len(lobbySnap.VoiceParticipants))
 		for _, pid := range lobbySnap.VoiceParticipants {
 			voiceSet[pid] = true
 		}
+	}
 
-		for _, mem := range lobbySnap.Members {
-			if mem.UserID == localUID {
-				continue
-			}
-			volPct := float32(100)
-			if prefs.ParticipantVolumes != nil {
-				if v, ok := prefs.ParticipantVolumes[mem.UserID]; ok {
-					volPct = v
-				}
-			}
-			t := targets[mem.UserID]
-			vState := lobbySnap.VoiceStates[mem.UserID]
-			name := strings.TrimSpace(mem.DisplayName)
-			if name == "" {
-				name = fmt.Sprintf("User %d", mem.UserID)
-			}
-			var linkedCopy *PlayerState
-			if lp := linked[mem.UserID]; lp != nil {
-				cp := *lp
-				linkedCopy = &cp
-			}
-			vs.Participants = append(vs.Participants, ParticipantView{
-				UserID:         mem.UserID,
-				DisplayName:    name,
-				AvatarURL:      mem.AvatarURL,
-				LinkedPlayer:   linkedCopy,
-				IsSpeaking:     speaking[mem.UserID],
-				IsVoiceActive:  voiceSet[mem.UserID],
-				IsRemoteMuted:  vState.SelfMute,
-				IsRemoteDeaf:   vState.SelfDeaf,
-				IsLocalMuted:   prefs.LocalMuted[mem.UserID],
-				UserVolumePct:  volPct,
-				EffectiveGain:  t.Gain,
-				EffectiveMuted: t.Muted,
-				Distance:       t.Distance,
-				Reason:         t.Reason,
-				GhostEffect:    t.GhostEffect,
-			})
+	added := make(map[uint64]bool)
+	appendMember := func(uid uint64, displayName, avatarURL string, vState VoiceParticipantState) {
+		if uid == 0 || added[uid] {
+			return
 		}
-		sort.Slice(vs.Participants, func(i, j int) bool {
-			return strings.ToLower(vs.Participants[i].DisplayName) < strings.ToLower(vs.Participants[j].DisplayName)
+		added[uid] = true
+		isSelf := localUID != 0 && uid == localUID
+		volPct := float32(100)
+		if prefs.ParticipantVolumes != nil {
+			if v, ok := prefs.ParticipantVolumes[uid]; ok {
+				volPct = v
+			}
+		}
+		t := targets[uid]
+		name := strings.TrimSpace(displayName)
+		if name == "" {
+			if lp := linked[uid]; lp != nil && strings.TrimSpace(lp.Name) != "" {
+				name = strings.TrimSpace(lp.Name)
+			} else if isSelf {
+				name = "You"
+			} else {
+				name = fmt.Sprintf("User %d", uid)
+			}
+		}
+		var linkedCopy *PlayerState
+		if lp := linked[uid]; lp != nil {
+			cp := *lp
+			linkedCopy = &cp
+		}
+		isVoiceActive := voiceSet[uid]
+		isRemoteMuted := vState.SelfMute
+		isRemoteDeaf := vState.SelfDeaf
+		if isSelf {
+			isVoiceActive = isVoiceActive || vs.CallStatus == CallStatusConnected
+			isRemoteMuted = vs.SelfMuted
+			isRemoteDeaf = vs.SelfDeafened
+		}
+		vs.Participants = append(vs.Participants, ParticipantView{
+			UserID:         uid,
+			DisplayName:    name,
+			AvatarURL:      avatarURL,
+			IsSelf:         isSelf,
+			LinkedPlayer:   linkedCopy,
+			IsSpeaking:     speaking[uid],
+			IsVoiceActive:  isVoiceActive,
+			IsRemoteMuted:  isRemoteMuted,
+			IsRemoteDeaf:   isRemoteDeaf,
+			IsLocalMuted:   !isSelf && prefs.LocalMuted[uid],
+			UserVolumePct:  volPct,
+			EffectiveGain:  t.Gain,
+			EffectiveMuted: t.Muted,
+			Distance:       t.Distance,
+			Reason:         t.Reason,
+			GhostEffect:    t.GhostEffect,
 		})
 	}
+
+	if lobbySnap != nil {
+		for _, mem := range lobbySnap.Members {
+			appendMember(mem.UserID, mem.DisplayName, mem.AvatarURL, lobbySnap.VoiceStates[mem.UserID])
+		}
+		for _, uid := range lobbySnap.VoiceParticipants {
+			appendMember(uid, "", "", lobbySnap.VoiceStates[uid])
+		}
+	}
+	for _, uid := range callParticipants {
+		var vState VoiceParticipantState
+		if lobbySnap != nil {
+			vState = lobbySnap.VoiceStates[uid]
+		}
+		appendMember(uid, "", "", vState)
+	}
+	if localUID != 0 && (lobbyID != 0 || vs.CallStatus != CallStatusDisconnected) {
+		appendMember(localUID, "", "", VoiceParticipantState{})
+	}
+	sort.Slice(vs.Participants, func(i, j int) bool {
+		if vs.Participants[i].IsSelf != vs.Participants[j].IsSelf {
+			return vs.Participants[i].IsSelf
+		}
+		return strings.ToLower(vs.Participants[i].DisplayName) < strings.ToLower(vs.Participants[j].DisplayName)
+	})
 
 	return vs
 }
@@ -1089,6 +1132,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 	}
 
 	if snap != nil {
+		ds.LobbySecretKey = FormatLobbySecretKey(snap.MatchMakerIP, snap.MatchMakerPort, snap.ServerIP, snap.ServerPort, snap.LobbyCode)
 		ds.LobbyCode = snap.LobbyCode
 		ds.Phase = snap.Phase
 		ds.MapID = snap.MapID
@@ -1114,6 +1158,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 			ds.InGameRoom = true
 		}
 	} else if legacy != nil && legacy.Connected && strings.TrimSpace(legacy.LobbyCode) != "" {
+		ds.LobbySecretKey = FormatLobbySecretKey(legacy.MatchMakerIP, legacy.MatchMakerPort, legacy.ServerIP, legacy.ServerPort, legacy.LobbyCode)
 		ds.InGameRoom = true
 		ds.LobbyCode = legacy.LobbyCode
 		if strings.EqualFold(legacy.GameState, "Started") {
@@ -1154,48 +1199,67 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 		linked, ds.UnlinkedPlayers = c.mapper.Resolve(snap.Players)
 	}
 
+	callSet := make(map[uint64]bool, len(ds.Voice.CallParticipants))
+	for _, uid := range ds.Voice.CallParticipants {
+		callSet[uid] = true
+	}
+	callInfoSet := make(map[uint64]bool)
+	seenDiag := make(map[uint64]bool)
+	addDiagMember := func(uid uint64, displayName string, connected bool, rawMeta map[string]string, vState VoiceParticipantState) {
+		if uid == 0 || seenDiag[uid] {
+			return
+		}
+		seenDiag[uid] = true
+		if strings.TrimSpace(displayName) == "" {
+			displayName = fmt.Sprintf("User %d", uid)
+		}
+		mv := DiagnosticMemberView{
+			UserID:        uid,
+			DisplayName:   displayName,
+			Connected:     connected,
+			RawMetadata:   maps.Clone(rawMeta),
+			InCall:        callSet[uid],
+			InCallInfo:    callInfoSet[uid],
+			IsSpeaking:    speaking[uid],
+			IsRemoteMuted: vState.SelfMute,
+			IsRemoteDeaf:  vState.SelfDeaf,
+		}
+		if lp := linked[uid]; lp != nil {
+			cp := *lp
+			mv.LinkedPlayer = &cp
+		}
+		if t, ok := targets[uid]; ok {
+			tc := t
+			mv.Target = &tc
+		}
+		if ap, ok := ds.Voice.AppliedTargets[uid]; ok {
+			ac := ap
+			mv.Applied = &ac
+		}
+		ds.Members = append(ds.Members, mv)
+	}
 	if lobbySnap != nil {
 		ds.LobbyMetadata = maps.Clone(lobbySnap.Metadata)
-		callSet := make(map[uint64]bool, len(ds.Voice.CallParticipants))
-		for _, uid := range ds.Voice.CallParticipants {
-			callSet[uid] = true
-		}
-		callInfoSet := make(map[uint64]bool, len(lobbySnap.CallInfoParticipants))
 		for _, uid := range lobbySnap.CallInfoParticipants {
 			callInfoSet[uid] = true
 		}
-
 		for _, mem := range lobbySnap.Members {
-			vState := lobbySnap.VoiceStates[mem.UserID]
-			mv := DiagnosticMemberView{
-				UserID:        mem.UserID,
-				DisplayName:   mem.DisplayName,
-				Connected:     mem.Connected,
-				RawMetadata:   maps.Clone(mem.Metadata),
-				InCall:        callSet[mem.UserID],
-				InCallInfo:    callInfoSet[mem.UserID],
-				IsSpeaking:    speaking[mem.UserID],
-				IsRemoteMuted: vState.SelfMute,
-				IsRemoteDeaf:  vState.SelfDeaf,
-			}
-			if lp := linked[mem.UserID]; lp != nil {
-				cp := *lp
-				mv.LinkedPlayer = &cp
-			}
-			if t, ok := targets[mem.UserID]; ok {
-				tc := t
-				mv.Target = &tc
-			}
-			if ap, ok := ds.Voice.AppliedTargets[mem.UserID]; ok {
-				ac := ap
-				mv.Applied = &ac
-			}
-			ds.Members = append(ds.Members, mv)
+			addDiagMember(mem.UserID, mem.DisplayName, mem.Connected, mem.Metadata, lobbySnap.VoiceStates[mem.UserID])
 		}
-		sort.Slice(ds.Members, func(i, j int) bool {
-			return ds.Members[i].UserID < ds.Members[j].UserID
-		})
+		for _, uid := range lobbySnap.VoiceParticipants {
+			addDiagMember(uid, "", false, nil, lobbySnap.VoiceStates[uid])
+		}
 	}
+	for _, uid := range ds.Voice.CallParticipants {
+		var vState VoiceParticipantState
+		if lobbySnap != nil {
+			vState = lobbySnap.VoiceStates[uid]
+		}
+		addDiagMember(uid, "", false, nil, vState)
+	}
+	sort.Slice(ds.Members, func(i, j int) bool {
+		return ds.Members[i].UserID < ds.Members[j].UserID
+	})
 
 	return ds
 }

@@ -18,6 +18,7 @@
       <ComponentRef Id="UpdaterExe" />
       <ComponentRef Id="DiscordSdkDll" />
       <ComponentRef Id="DiscordKrispDll" />
+      <ComponentGroupRef Id="DiscordKrispModels" />
       <ComponentRef Id="AppIconFile" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>

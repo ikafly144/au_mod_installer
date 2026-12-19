@@ -110,9 +110,20 @@ func (a *App) sendLobbyJoinByPID(pid int, joinInfo LaunchJoinInfo, retryCount in
 		payload["Ip"] = joinInfo.ServerIP
 		payload["Port"] = joinInfo.ServerPort
 	}
-	if joinInfo.MatchMakerIp != "" && joinInfo.MatchMakerPort > 0 {
-		payload["MatchMakerIp"] = joinInfo.MatchMakerIp
-		payload["MatchMakerPort"] = joinInfo.MatchMakerPort
+	if joinInfo.MatchMakerIp != "" {
+		mmPort := joinInfo.MatchMakerPort
+		if mmPort == 0 {
+			lower := strings.ToLower(strings.TrimSpace(joinInfo.MatchMakerIp))
+			if strings.HasPrefix(lower, "https://") {
+				mmPort = 443
+			} else if strings.HasPrefix(lower, "http://") {
+				mmPort = 80
+			}
+		}
+		if mmPort > 0 {
+			payload["MatchMakerIp"] = joinInfo.MatchMakerIp
+			payload["MatchMakerPort"] = mmPort
+		}
 	}
 	if err := writeIPCJSON(conn, payload); err != nil {
 		errCh <- err
