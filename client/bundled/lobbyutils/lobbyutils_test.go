@@ -37,12 +37,14 @@ func TestResolveWith_EnvOverrideWinsAndNeverFallsBack(t *testing.T) {
 	missing := filepath.Join(dir, "does-not-exist.dll")
 	_, err = resolveWith(missing, dir, dir, []byte("embedded-dll"))
 	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrNotAvailable)
 	assert.Contains(t, err.Error(), EnvOverridePath)
 
 	empty := filepath.Join(dir, "empty.dll")
 	mustWriteFile(t, empty, nil)
 	_, err = resolveWith(empty, dir, dir, []byte("embedded-dll"))
 	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrNotAvailable)
 }
 
 func TestResolveWith_EmbeddedIgnoresExeDirDLL(t *testing.T) {
@@ -88,6 +90,8 @@ func TestResolveWith_NotAvailable(t *testing.T) {
 	_, err := resolveWith("", emptyDir, emptyDir, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrNotAvailable)
+	assert.NotContains(t, err.Error(), "build_lobby_utils")
+	assert.NotContains(t, err.Error(), EnvOverridePath)
 }
 
 func TestEmbeddedAssetWhenTagEnabled(t *testing.T) {

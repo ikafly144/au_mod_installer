@@ -38,6 +38,7 @@ import (
 
 	discordsdk "github.com/ikafly144/discord_social_sdk"
 
+	"github.com/ikafly144/au_mod_installer/client/bundled/lobbyutils"
 	"github.com/ikafly144/au_mod_installer/client/core"
 	"github.com/ikafly144/au_mod_installer/client/discord"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
@@ -2397,7 +2398,8 @@ func (l *Launcher) runLaunch() {
 		}
 		if targetProfile.IsLobbyUtilsEnabled() {
 			if _, err := l.state.Core.ResolveBundledLobbyUtils(); err != nil {
-				launchErr = errors.New(lang.LocalizeKey("profile.error.bundled_lobby_utils_missing", "Bundled LobbyUtils.dll not found: {{.Error}}", map[string]any{"Error": err.Error()}))
+				slog.Error("Failed to resolve bundled LobbyUtils.dll", "error", err)
+				launchErr = errors.New(lang.LocalizeKey("profile.error.bundled_lobby_utils_missing", "Bundled LobbyUtils.dll not found."))
 				return
 			}
 		}
@@ -2556,7 +2558,8 @@ func (l *Launcher) syncProfile(prof profile.Profile) {
 		}
 		if prof.IsLobbyUtilsEnabled() {
 			if _, err := l.state.Core.ResolveBundledLobbyUtils(); err != nil {
-				syncErr = errors.New(lang.LocalizeKey("profile.error.bundled_lobby_utils_missing", "Bundled LobbyUtils.dll not found: {{.Error}}", map[string]any{"Error": err.Error()}))
+				slog.Error("Failed to resolve bundled LobbyUtils.dll", "error", err)
+				syncErr = errors.New(lang.LocalizeKey("profile.error.bundled_lobby_utils_missing", "Bundled LobbyUtils.dll not found."))
 				return
 			}
 		}
@@ -2578,6 +2581,11 @@ func (l *Launcher) syncProfile(prof profile.Profile) {
 		// Sync profile directory
 		copyProgress := progress.NewPhaseProgress(syncProgress, 0.5, 0.5)
 		if err := l.state.Core.SyncProfile(prof.ID, binaryType, gameVersion, copyProgress); err != nil {
+			if errors.Is(err, lobbyutils.ErrNotAvailable) {
+				slog.Error("Failed to resolve bundled LobbyUtils.dll", "error", err)
+				syncErr = errors.New(lang.LocalizeKey("profile.error.bundled_lobby_utils_missing", "Bundled LobbyUtils.dll not found."))
+				return
+			}
 			syncErr = err
 			return
 		}

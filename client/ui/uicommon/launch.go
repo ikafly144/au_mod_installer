@@ -10,6 +10,7 @@ import (
 
 	"uuid"
 
+	"github.com/ikafly144/au_mod_installer/client/bundled/lobbyutils"
 	"github.com/ikafly144/au_mod_installer/client/core"
 	"github.com/ikafly144/au_mod_installer/common/versioning"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
@@ -67,6 +68,10 @@ func (s *State) Launch(path string, directJoinEnabled bool, proximityVoiceEnable
 	profileDir, cleanup, err := s.Core.PrepareLaunch(path, activeProfileID)
 	if err != nil {
 		slog.Error("Failed to prepare launch", "error", err)
+		if errors.Is(err, lobbyutils.ErrNotAvailable) {
+			s.ShowErrorDialog(errors.New(lang.LocalizeKey("profile.error.bundled_lobby_utils_missing", "Bundled LobbyUtils.dll not found.")))
+			return
+		}
 		s.SetError(err)
 		return
 	}

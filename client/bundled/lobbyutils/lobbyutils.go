@@ -49,7 +49,7 @@ func resolveWith(envPath, exeDir, cwd string, embedded []byte) (*Asset, error) {
 	if trimmed := strings.TrimSpace(envPath); trimmed != "" {
 		data, err := readNonEmptyFile(trimmed)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read %s (%q): %w", EnvOverridePath, trimmed, err)
+			return nil, fmt.Errorf("%w: failed to read %s (%q): %w", ErrNotAvailable, EnvOverridePath, trimmed, err)
 		}
 		return &Asset{
 			Data:   data,
@@ -88,7 +88,7 @@ func resolveWith(envPath, exeDir, cwd string, embedded []byte) (*Asset, error) {
 		}, nil
 	}
 
-	return nil, fmt.Errorf("%w: build lobby-utils (scripts/build_lobby_utils.ps1) or set %s", ErrNotAvailable, EnvOverridePath)
+	return nil, ErrNotAvailable
 }
 
 func readNonEmptyFile(path string) ([]byte, error) {
