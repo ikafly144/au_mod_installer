@@ -121,6 +121,7 @@ type mockVoiceBackend struct {
 	endCount     int
 	status       VoiceCallStatus
 	lastTargets  map[uint64]ParticipantAudioTarget
+	speaking     map[uint64]bool
 	selfMute     bool
 	selfDeaf     bool
 }
@@ -168,9 +169,13 @@ func (m *mockVoiceBackend) SetAudioMode(mode AudioInputMode)               {}
 func (m *mockVoiceBackend) SetPTTActive(active bool)                       {}
 func (m *mockVoiceBackend) SetPTTReleaseDelay(ms uint32)                   {}
 func (m *mockVoiceBackend) SetVADThreshold(auto bool, thresholdDB float32) {}
-func (m *mockVoiceBackend) GetSpeakingUsers() map[uint64]bool              { return nil }
-func (m *mockVoiceBackend) AddCallStateChangedCallback(cb func()) int      { return 1 }
-func (m *mockVoiceBackend) RemoveCallStateChangedCallback(id int)          {}
+func (m *mockVoiceBackend) GetSpeakingUsers() map[uint64]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return maps.Clone(m.speaking)
+}
+func (m *mockVoiceBackend) AddCallStateChangedCallback(cb func()) int { return 1 }
+func (m *mockVoiceBackend) RemoveCallStateChangedCallback(id int)     {}
 
 func TestControllerLifecycleAndSpatialModeSwitch(t *testing.T) {
 	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 555}
@@ -453,4 +458,309 @@ func TestControllerShowsSelfAndFallbackParticipants(t *testing.T) {
 	require.Len(t, vsAlone.Participants, 1)
 	assert.True(t, vsAlone.Participants[0].IsSelf)
 	assert.Equal(t, uint64(100), vsAlone.Participants[0].UserID)
+}
+
+func TestControllerSpeakingFilterHidesInaudibleUsers(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 601}
+	voice := &mockVoiceBackend{
+		status: CallStatusConnected,
+		speaking: map[uint64]bool{
+			100: true,
+			200: true,
+		},
+	}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 601
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           601,
+		VoiceParticipants: []uint64{100, 200},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "Self", Metadata: map[string]string{MemberMetaClientID: "1"}},
+			{UserID: 200, DisplayName: "Mate", Metadata: map[string]string{MemberMetaClientID: "2"}},
+		},
+	}
+	lobby.mu.Unlock()
+
+	find := func(vs ViewState, uid uint64) ParticipantView {
+		t.Helper()
+		for _, p := range vs.Participants {
+			if p.UserID == uid {
+				return p
+			}
+		}
+		t.Fatalf("participant %d not found", uid)
+		return ParticipantView{}
+	}
+
+	step := func(snap *GameSnapshot) ViewState {
+		ctrl.OnGameSnapshot(snap)
+		ctrl.evaluateStep(time.Now())
+		return ctrl.SnapshotViewState()
+	}
+
+	base := func(phase GamePhase, local, remote PlayerState, comms bool) *GameSnapshot {
+		return &GameSnapshot{
+			Version:        2,
+			Connected:      true,
+			LobbyCode:      "SPK001",
+			Phase:          phase,
+			CommsSabotaged: comms,
+			LocalClientID:  1,
+			LocalPlayerID:  0,
+			Players:        []PlayerState{local, remote},
+		}
+	}
+
+	// Audible proximity -> both self and remote highlight.
+	vs := step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 1, Y: 0},
+		false,
+	))
+	assert.True(t, find(vs, 100).IsSpeaking)
+	assert.True(t, find(vs, 200).IsSpeaking)
+
+	// Out of range -> remote hidden, self still lit.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 20, Y: 0},
+		false,
+	))
+	assert.True(t, find(vs, 100).IsSpeaking)
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Dead speaker while local alive -> remote hidden.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 0.5, Y: 0, IsDead: true},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Vent speaker -> remote hidden.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 0.5, Y: 0, InVent: true},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Comms sabotage -> remote hidden.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 0.5, Y: 0},
+		true,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Intro mute -> remote hidden.
+	vs = step(base(PhaseIntro,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 0.5, Y: 0},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+
+	// Meeting audible -> remote lit; local mute hides remote.
+	vs = step(base(PhaseMeeting,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate"},
+		false,
+	))
+	assert.True(t, find(vs, 200).IsSpeaking)
+	ctrl.SetUserLocalMute(200, true)
+	vs = step(base(PhaseMeeting,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate"},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+	ctrl.SetUserLocalMute(200, false)
+
+	// 0% user volume -> remote hidden.
+	ctrl.SetUserVolume(200, 0)
+	vs = step(base(PhaseMeeting,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", IsLocal: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate"},
+		false,
+	))
+	assert.False(t, find(vs, 200).IsSpeaking)
+	ctrl.SetUserVolume(200, 100)
+
+	// Ghost-to-ghost -> remote lit.
+	vs = step(base(PhaseTasks,
+		PlayerState{ClientID: 1, PlayerID: 0, Name: "Me", X: 0, Y: 0, IsLocal: true, IsDead: true},
+		PlayerState{ClientID: 2, PlayerID: 1, Name: "Mate", X: 50, Y: 50, IsDead: true},
+		false,
+	))
+	assert.True(t, find(vs, 200).IsSpeaking)
+
+	// Self mute hides self; self deafen hides both self and remote.
+	voice.SetSelfMute(true)
+	vs = ctrl.SnapshotViewState()
+	assert.False(t, find(vs, 100).IsSpeaking)
+	assert.True(t, find(vs, 200).IsSpeaking)
+	voice.SetSelfMute(false)
+	voice.SetSelfDeaf(true)
+	vs = ctrl.SnapshotViewState()
+	assert.False(t, find(vs, 100).IsSpeaking)
+	assert.False(t, find(vs, 200).IsSpeaking)
+}
+
+func TestControllerGhostVisibilityTurnDelayAndLocalGhost(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 602}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 602
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           602,
+		VoiceParticipants: []uint64{100, 200, 300},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "Self", Metadata: map[string]string{MemberMetaClientID: "1"}},
+			{UserID: 200, DisplayName: "Alpha", Metadata: map[string]string{MemberMetaClientID: "2"}},
+			{UserID: 300, DisplayName: "Beta", Metadata: map[string]string{MemberMetaClientID: "3"}},
+		},
+	}
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+
+	makeSnap := func(phase GamePhase, localDead, alphaDead, betaDead bool) *GameSnapshot {
+		return &GameSnapshot{
+			Version:       2,
+			Connected:     true,
+			LobbyCode:     "GHST01",
+			Phase:         phase,
+			LocalClientID: 1,
+			LocalPlayerID: 0,
+			Players: []PlayerState{
+				{ClientID: 1, PlayerID: 0, Name: "Self", IsLocal: true, IsDead: localDead},
+				{ClientID: 2, PlayerID: 1, Name: "Alpha", IsDead: alphaDead},
+				{ClientID: 3, PlayerID: 2, Name: "Beta", IsDead: betaDead},
+			},
+		}
+	}
+	orderOf := func(vs ViewState) []uint64 {
+		ids := make([]uint64, len(vs.Participants))
+		for i, p := range vs.Participants {
+			ids[i] = p.UserID
+		}
+		return ids
+	}
+	ghostMap := func(vs ViewState) map[uint64]bool {
+		m := make(map[uint64]bool, len(vs.Participants))
+		for _, p := range vs.Participants {
+			m[p.UserID] = p.DisplayAsGhost
+		}
+		return m
+	}
+
+	// Tasks 1: Alpha dies mid-turn while local is alive -> still shown alive.
+	ctrl.OnGameSnapshot(makeSnap(PhaseTasks, false, true, false))
+	vs := ctrl.SnapshotViewState()
+	baseOrder := orderOf(vs)
+	gm := ghostMap(vs)
+	assert.False(t, gm[100])
+	assert.False(t, gm[200])
+	assert.False(t, gm[300])
+
+	// Meeting 1: Alpha is revealed as ghost; card order stays fixed.
+	ctrl.OnGameSnapshot(makeSnap(PhaseMeeting, false, true, false))
+	vs = ctrl.SnapshotViewState()
+	assert.Equal(t, baseOrder, orderOf(vs))
+	gm = ghostMap(vs)
+	assert.True(t, gm[200])
+	assert.False(t, gm[300])
+
+	// Exile: Beta voted out -> still hidden during Exile animation.
+	ctrl.OnGameSnapshot(makeSnap(PhaseExile, false, true, true))
+	gm = ghostMap(ctrl.SnapshotViewState())
+	assert.True(t, gm[200])
+	assert.False(t, gm[300])
+
+	// Tasks 2: Beta revealed as ghost upon entering next Tasks turn.
+	ctrl.OnGameSnapshot(makeSnap(PhaseTasks, false, true, true))
+	vs = ctrl.SnapshotViewState()
+	assert.Equal(t, baseOrder, orderOf(vs))
+	gm = ghostMap(vs)
+	assert.True(t, gm[200])
+	assert.True(t, gm[300])
+
+	// Lobby resets ghost state.
+	ctrl.OnGameSnapshot(makeSnap(PhaseLobby, false, false, false))
+	gm = ghostMap(ctrl.SnapshotViewState())
+	assert.False(t, gm[100])
+	assert.False(t, gm[200])
+	assert.False(t, gm[300])
+
+	// Local player becomes ghost in Tasks -> immediately sees self and newly dead Alpha as ghosts.
+	ctrl.OnGameSnapshot(makeSnap(PhaseTasks, true, true, false))
+	gm = ghostMap(ctrl.SnapshotViewState())
+	assert.True(t, gm[100])
+	assert.True(t, gm[200])
+	assert.False(t, gm[300])
+}
+
+func TestControllerPropagatesPaletteColorsAndNames(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 603}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 603
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{
+		LobbyID:           603,
+		VoiceParticipants: []uint64{100, 200, 300},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "SelfDiscord", Metadata: map[string]string{MemberMetaClientID: "1"}},
+			{UserID: 200, DisplayName: "ModDiscord", Metadata: map[string]string{MemberMetaClientID: "2"}},
+			{UserID: 300, DisplayName: "UnlinkedDiscord"},
+		},
+	}
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "COLR01",
+		Phase:         PhaseLobby,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "SelfInGame", ColorID: 0, BodyColor: "#C51111", ShadowColor: "#7A0838", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "ModMate", ColorID: 25, BodyColor: "#AA33FF", ShadowColor: "#551188"},
+		},
+	})
+
+	vs := ctrl.SnapshotViewState()
+	require.Len(t, vs.Participants, 3)
+	byID := make(map[uint64]ParticipantView, len(vs.Participants))
+	for _, p := range vs.Participants {
+		byID[p.UserID] = p
+	}
+
+	assert.True(t, byID[200].IsLinked)
+	assert.Equal(t, "ModMate", byID[200].InGameName)
+	assert.Equal(t, "ModDiscord", byID[200].DisplayName)
+	assert.Equal(t, 25, byID[200].ColorID)
+	assert.Equal(t, "#AA33FF", byID[200].BodyColorHex)
+	assert.Equal(t, "#551188", byID[200].ShadowColorHex)
+
+	assert.False(t, byID[300].IsLinked)
+	assert.Equal(t, -1, byID[300].ColorID)
+	assert.Empty(t, byID[300].InGameName)
+	assert.Empty(t, byID[300].BodyColorHex)
 }

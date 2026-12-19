@@ -71,6 +71,11 @@ type Controller struct {
 	isLocalHost    bool
 	cachedSnapshot *LobbyStateSnapshot
 
+	// Spoiler-safe ghost reveal tracking
+	ghostTrackLobbyCode string
+	lastObservedPhase   GamePhase
+	revealedDeadPlayers map[int]bool
+
 	// Listener subscriptions
 	listenersMu      sync.RWMutex
 	listeners        map[int]func(ViewState)
@@ -109,8 +114,9 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 			ParticipantVolumes: make(map[uint64]float32),
 			LocalMuted:         make(map[uint64]bool),
 		},
-		prevTargets: make(map[uint64]ParticipantAudioTarget),
-		listeners:   make(map[int]func(ViewState)),
+		prevTargets:         make(map[uint64]ParticipantAudioTarget),
+		revealedDeadPlayers: make(map[int]bool),
+		listeners:           make(map[int]func(ViewState)),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -337,6 +343,7 @@ func (c *Controller) OnIPCConnectionChanged(connected bool) {
 	c.ipcConnected = connected
 	if !connected {
 		c.lastSnapshot = nil
+		c.resetGhostVisibilityLocked()
 	}
 	c.mu.Unlock()
 	if changed {
@@ -355,6 +362,7 @@ func (c *Controller) OnGameSnapshot(snap *GameSnapshot) {
 		cp.ActiveCameras = append([]Vec2(nil), snap.ActiveCameras...)
 		c.lastSnapshot = &cp
 		c.lastSnapshotAt = now
+		c.updateGhostVisibilityLocked(&cp)
 
 		if cp.Connected && strings.TrimSpace(cp.LobbyCode) != "" {
 			c.disconnectedAt = time.Time{}
@@ -414,6 +422,7 @@ func (c *Controller) OnGameExited() {
 	c.manualDisconnected = false
 	c.roomDetectedAt = time.Time{}
 	c.disconnectedAt = time.Time{}
+	c.resetGhostVisibilityLocked()
 	c.mu.Unlock()
 
 	c.leaveActiveLobbyAndCall()
@@ -760,6 +769,7 @@ func (c *Controller) leaveActiveLobbyAndCall() {
 	c.lastSentHostCfg = nil
 	c.cachedSnapshot = nil
 	c.prevTargets = make(map[uint64]ParticipantAudioTarget)
+	c.resetGhostVisibilityLocked()
 	c.mu.Unlock()
 
 	if c.voice != nil && callLobbyID != 0 {
@@ -768,6 +778,60 @@ func (c *Controller) leaveActiveLobbyAndCall() {
 	if c.lobby != nil && lobbyID != 0 {
 		c.lobby.LeaveProximityLobby(lobbyID, nil)
 	}
+}
+
+func playerTrackKey(p PlayerState) (int, bool) {
+	if p.PlayerID >= 0 {
+		return p.PlayerID, true
+	}
+	if p.ClientID > 0 {
+		return -p.ClientID, true
+	}
+	return 0, false
+}
+
+func (c *Controller) resetGhostVisibilityLocked() {
+	c.ghostTrackLobbyCode = ""
+	c.lastObservedPhase = PhaseMenu
+	c.revealedDeadPlayers = make(map[int]bool)
+}
+
+func (c *Controller) syncRevealedDeadLocked(players []PlayerState) {
+	next := make(map[int]bool, len(players))
+	for _, p := range players {
+		if !p.IsDead {
+			continue
+		}
+		if key, ok := playerTrackKey(p); ok {
+			next[key] = true
+		}
+	}
+	c.revealedDeadPlayers = next
+}
+
+func (c *Controller) updateGhostVisibilityLocked(snap *GameSnapshot) {
+	if snap == nil || !snap.Connected || strings.TrimSpace(snap.LobbyCode) == "" {
+		c.resetGhostVisibilityLocked()
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(snap.LobbyCode))
+	if code != c.ghostTrackLobbyCode {
+		c.revealedDeadPlayers = make(map[int]bool)
+		c.ghostTrackLobbyCode = code
+		c.lastObservedPhase = ""
+	}
+	prev, curr := c.lastObservedPhase, snap.Phase
+	if curr == PhaseMenu || curr == PhaseLobby || curr == PhaseIntro || curr == "" {
+		c.revealedDeadPlayers = make(map[int]bool)
+		c.lastObservedPhase = curr
+		return
+	}
+	if curr == PhaseMeeting {
+		c.syncRevealedDeadLocked(snap.Players)
+	} else if curr == PhaseTasks && (prev == PhaseMeeting || prev == PhaseExile) {
+		c.syncRevealedDeadLocked(snap.Players)
+	}
+	c.lastObservedPhase = curr
 }
 
 func (c *Controller) evaluateStep(now time.Time) {
@@ -835,7 +899,29 @@ func (c *Controller) evaluateStep(now time.Time) {
 		c.mapper.SetLocalHint(0, 0, -1, "")
 	}
 
-	targets := Evaluate(evalSnap, localUID, lobbySnap.VoiceParticipants, c.mapper, activeCfg, prefs, prev)
+	voiceParticipants := lobbySnap.VoiceParticipants
+	if dp, ok := c.voice.(VoiceDiagnosticsProvider); ok {
+		diag := dp.DiagnosticInfo()
+		if diag.ActiveLobbyID == lobbyID && len(diag.CallParticipants) > 0 {
+			seen := make(map[uint64]bool, len(voiceParticipants)+len(diag.CallParticipants))
+			union := make([]uint64, 0, len(voiceParticipants)+len(diag.CallParticipants))
+			for _, uid := range voiceParticipants {
+				if uid != 0 && !seen[uid] {
+					seen[uid] = true
+					union = append(union, uid)
+				}
+			}
+			for _, uid := range diag.CallParticipants {
+				if uid != 0 && !seen[uid] {
+					seen[uid] = true
+					union = append(union, uid)
+				}
+			}
+			voiceParticipants = union
+		}
+	}
+
+	targets := Evaluate(evalSnap, localUID, voiceParticipants, c.mapper, activeCfg, prefs, prev)
 	c.voice.ApplyTargets(targets)
 
 	c.mu.Lock()
@@ -868,6 +954,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	pttActive := c.pttActive
 	lobbySnap := c.cachedSnapshot
 	targets := maps.Clone(c.prevTargets)
+	revealedDead := maps.Clone(c.revealedDeadPlayers)
 	prefs := UserAudioPrefs{
 		ParticipantVolumes: maps.Clone(c.userPrefs.ParticipantVolumes),
 		LocalMuted:         maps.Clone(c.userPrefs.LocalMuted),
@@ -943,12 +1030,20 @@ func (c *Controller) SnapshotViewState() ViewState {
 
 	var linked map[uint64]*PlayerState
 	var unlinked []PlayerState
+	var localPlayer *PlayerState
 	if snap != nil && c.mapper != nil {
 		linked, unlinked = c.mapper.Resolve(snap.Players)
+		localPlayer = findLocalPlayer(snap, localUID, linked)
 	}
 	if lobbyID != 0 {
 		vs.UnlinkedPlayers = unlinked
 	}
+	inActiveMatch := snap != nil && snap.Connected &&
+		snap.Phase != PhaseMenu &&
+		snap.Phase != PhaseLobby &&
+		snap.Phase != PhaseIntro &&
+		snap.Phase != ""
+	localIsGhost := inActiveMatch && localPlayer != nil && localPlayer.IsDead
 
 	voiceSet := make(map[uint64]bool, len(callParticipants))
 	for _, pid := range callParticipants {
@@ -973,10 +1068,11 @@ func (c *Controller) SnapshotViewState() ViewState {
 				volPct = v
 			}
 		}
-		t := targets[uid]
+		t, hasTarget := targets[uid]
+		lp := linked[uid]
 		name := strings.TrimSpace(displayName)
 		if name == "" {
-			if lp := linked[uid]; lp != nil && strings.TrimSpace(lp.Name) != "" {
+			if lp != nil && strings.TrimSpace(lp.Name) != "" {
 				name = strings.TrimSpace(lp.Name)
 			} else if isSelf {
 				name = "You"
@@ -984,10 +1080,24 @@ func (c *Controller) SnapshotViewState() ViewState {
 				name = fmt.Sprintf("User %d", uid)
 			}
 		}
-		var linkedCopy *PlayerState
-		if lp := linked[uid]; lp != nil {
-			cp := *lp
-			linkedCopy = &cp
+		isLinked := lp != nil
+		inGameName := ""
+		colorID := -1
+		bodyColorHex := ""
+		shadowColorHex := ""
+		displayAsGhost := false
+		if lp != nil {
+			inGameName = strings.TrimSpace(lp.Name)
+			colorID = lp.ColorID
+			bodyColorHex = lp.BodyColor
+			shadowColorHex = lp.ShadowColor
+			if inActiveMatch {
+				if localIsGhost {
+					displayAsGhost = lp.IsDead
+				} else if key, ok := playerTrackKey(*lp); ok {
+					displayAsGhost = revealedDead[key]
+				}
+			}
 		}
 		isVoiceActive := voiceSet[uid]
 		isRemoteMuted := vState.SelfMute
@@ -997,23 +1107,32 @@ func (c *Controller) SnapshotViewState() ViewState {
 			isRemoteMuted = vs.SelfMuted
 			isRemoteDeaf = vs.SelfDeafened
 		}
+		isLocalMuted := !isSelf && prefs.LocalMuted[uid]
+		isSpeaking := false
+		if speaking[uid] {
+			if isSelf {
+				isSpeaking = !vs.SelfMuted && !vs.SelfDeafened
+			} else {
+				isSpeaking = !vs.SelfDeafened && !isLocalMuted && hasTarget && !t.Muted && t.Gain > 0.0005
+			}
+		}
 		vs.Participants = append(vs.Participants, ParticipantView{
 			UserID:         uid,
 			DisplayName:    name,
 			AvatarURL:      avatarURL,
 			IsSelf:         isSelf,
-			LinkedPlayer:   linkedCopy,
-			IsSpeaking:     speaking[uid],
+			IsLinked:       isLinked,
+			InGameName:     inGameName,
+			ColorID:        colorID,
+			BodyColorHex:   bodyColorHex,
+			ShadowColorHex: shadowColorHex,
+			DisplayAsGhost: displayAsGhost,
+			IsSpeaking:     isSpeaking,
 			IsVoiceActive:  isVoiceActive,
 			IsRemoteMuted:  isRemoteMuted,
 			IsRemoteDeaf:   isRemoteDeaf,
-			IsLocalMuted:   !isSelf && prefs.LocalMuted[uid],
+			IsLocalMuted:   isLocalMuted,
 			UserVolumePct:  volPct,
-			EffectiveGain:  t.Gain,
-			EffectiveMuted: t.Muted,
-			Distance:       t.Distance,
-			Reason:         t.Reason,
-			GhostEffect:    t.GhostEffect,
 		})
 	}
 
@@ -1039,7 +1158,19 @@ func (c *Controller) SnapshotViewState() ViewState {
 		if vs.Participants[i].IsSelf != vs.Participants[j].IsSelf {
 			return vs.Participants[i].IsSelf
 		}
-		return strings.ToLower(vs.Participants[i].DisplayName) < strings.ToLower(vs.Participants[j].DisplayName)
+		ni := vs.Participants[i].InGameName
+		if ni == "" {
+			ni = vs.Participants[i].DisplayName
+		}
+		nj := vs.Participants[j].InGameName
+		if nj == "" {
+			nj = vs.Participants[j].DisplayName
+		}
+		li, lj := strings.ToLower(ni), strings.ToLower(nj)
+		if li != lj {
+			return li < lj
+		}
+		return vs.Participants[i].UserID < vs.Participants[j].UserID
 	})
 
 	return vs

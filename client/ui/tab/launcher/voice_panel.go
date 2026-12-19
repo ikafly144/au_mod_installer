@@ -3,11 +3,15 @@
 package launcher
 
 import (
+	"context"
 	"fmt"
 	"image/color"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -22,39 +26,191 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
 )
 
+const (
+	voiceGridCardWidth    = float32(94)
+	voiceGridCardHeight   = float32(128)
+	voiceGridIconAreaSize = float32(74)
+	voiceGridIconInset    = float32(3)
+	voiceGridBadgeSize    = float32(20)
+	voiceGridBadgeInset   = float32(2)
+	voiceGridScrollHeight = float32(268)
+	voiceSubLabelMaxRunes = 14
+)
+
+var (
+	voiceSpeakingStrokeColor   = color.NRGBA{R: 56, G: 170, B: 92, A: 255}
+	voiceBadgeLocalMuteColor   = color.NRGBA{R: 210, G: 65, B: 65, A: 255}
+	voiceBadgeRemoteDeafColor  = color.NRGBA{R: 150, G: 35, B: 35, A: 255}
+	voiceBadgeRemoteMuteColor  = color.NRGBA{R: 110, G: 115, B: 125, A: 255}
+	voiceBadgeUnlinkedBgColor  = color.NRGBA{R: 210, G: 145, B: 40, A: 255}
+	voiceStatusIdleColor       = color.NRGBA{R: 130, G: 130, B: 130, A: 255}
+	voiceStatusWarnColor       = color.NRGBA{R: 180, G: 120, B: 40, A: 255}
+	voiceStatusErrorColor      = color.NRGBA{R: 210, G: 70, B: 70, A: 255}
+	voiceStatusConnectedColor  = color.NRGBA{R: 56, G: 170, B: 92, A: 255}
+	voiceStatusConnectingColor = color.NRGBA{R: 220, G: 170, B: 50, A: 255}
+	voiceStatusReadyColor      = color.NRGBA{R: 100, G: 140, B: 220, A: 255}
+)
+
+type voiceBarSnapshot struct {
+	initialized    bool
+	visible        bool
+	dotColor       color.NRGBA
+	statusText     string
+	pttVisible     bool
+	warningText    string
+	joinText       string
+	joinImportance widget.Importance
+	joinEnabled    bool
+	muteText       string
+	muteIcon       fyne.Resource
+	muteImportance widget.Importance
+	deafText       string
+	deafImportance widget.Importance
+	roomConfigText string
+	unlinkedText   string
+}
+
+type participantCard struct {
+	root            *fyne.Container
+	userID          uint64
+	cardBg          *canvas.Rectangle
+	iconImg         *canvas.Image
+	localMuteBadge  *fyne.Container
+	remoteDeafBadge *fyne.Container
+	remoteMuteBadge *fyne.Container
+	unlinkedBadge   *fyne.Container
+	nameLabel       *widget.Label
+	subLabel        *canvas.Text
+
+	spriteKey      crewSpriteKey
+	hasSprite      bool
+	lastSpeaking   bool
+	hasSpeaking    bool
+	lastName       string
+	lastSub        string
+	lastLocalMute  bool
+	lastRemoteDeaf bool
+	lastRemoteMute bool
+	lastUnlinked   bool
+	hasBadges      bool
+	lastPart       proximity.ParticipantView
+}
+
+type voiceParticipantGridLayout struct {
+	cardSize      fyne.Size
+	spacing       float32
+	lastCols      int
+	onColsChanged func()
+}
+
+func (l *voiceParticipantGridLayout) columnCount(width float32) int {
+	if l.cardSize.Width <= 0 {
+		return 1
+	}
+	cols := int((width + l.spacing) / (l.cardSize.Width + l.spacing))
+	if cols < 1 {
+		return 1
+	}
+	return cols
+}
+
+func (l *voiceParticipantGridLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	if len(objects) == 0 {
+		return
+	}
+	cols := l.columnCount(size.Width)
+	if cols != l.lastCols {
+		l.lastCols = cols
+		if l.onColsChanged != nil {
+			cb := l.onColsChanged
+			fyne.Do(cb)
+		}
+	}
+
+	gridWidth := float32(cols)*l.cardSize.Width + float32(cols-1)*l.spacing
+	offsetX := (size.Width - gridWidth) / 2
+	if offsetX < 0 {
+		offsetX = 0
+	}
+
+	idx := 0
+	for _, obj := range objects {
+		if !obj.Visible() {
+			continue
+		}
+		row := idx / cols
+		col := idx % cols
+		x := offsetX + float32(col)*(l.cardSize.Width+l.spacing)
+		y := float32(row) * (l.cardSize.Height + l.spacing)
+		obj.Move(fyne.NewPos(x, y))
+		obj.Resize(l.cardSize)
+		idx++
+	}
+}
+
+func (l *voiceParticipantGridLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	if l.cardSize.Width <= 0 || l.cardSize.Height <= 0 {
+		return fyne.NewSize(0, 0)
+	}
+	visibleCount := 0
+	for _, obj := range objects {
+		if obj.Visible() {
+			visibleCount++
+		}
+	}
+	if visibleCount == 0 {
+		return fyne.NewSize(l.cardSize.Width, 0)
+	}
+	cols := max(1, l.lastCols)
+	rows := (visibleCount + cols - 1) / cols
+	height := float32(rows)*l.cardSize.Height + float32(max(rows-1, 0))*l.spacing
+	return fyne.NewSize(l.cardSize.Width, height)
+}
+
 type voicePanel struct {
 	launcher *Launcher
 
-	root            *fyne.Container
-	statusDot       *canvas.Circle
-	statusLabel     *widget.Label
-	warningLabel    *widget.Label
-	pttBadge        *widget.Label
-	joinLeaveBtn    *widget.Button
-	muteBtn         *widget.Button
-	deafBtn         *widget.Button
-	expandBtn       *widget.Button
-	drawerBox       *fyne.Container
-	debugBtn        *widget.Button
-	roomConfigBtn   *widget.Button
-	unlinkedLabel   *widget.Label
-	participantsBox *fyne.Container
-	simBox          *fyne.Container
+	root               *fyne.Container
+	statusDot          *canvas.Circle
+	statusLabel        *widget.Label
+	warningLabel       *widget.Label
+	pttBadge           *widget.Label
+	joinLeaveBtn       *widget.Button
+	muteBtn            *widget.Button
+	deafBtn            *widget.Button
+	expandBtn          *widget.Button
+	drawerBox          *fyne.Container
+	debugBtn           *widget.Button
+	roomConfigBtn      *widget.Button
+	unlinkedLabel      *widget.Label
+	emptyLabel         *widget.Label
+	participantsGrid   *fyne.Container
+	participantsScroll *container.Scroll
+	simBox             *fyne.Container
 
-	expanded      bool
-	mu            sync.Mutex
-	latestState   proximity.ViewState
-	draggingUsers map[uint64]bool
-	listenerID    int
+	barState    voiceBarSnapshot
+	cards       map[uint64]*participantCard
+	cardOrder   []uint64
+	spriteCache *crewSpriteCache
+
+	mu              sync.Mutex
+	expanded        bool
+	hasVisibleGhost bool
+	ghostAnimFrame  int
+	latestState     proximity.ViewState
+	ghostAnimCancel context.CancelFunc
+	listenerID      int
 }
 
 func newVoicePanel(l *Launcher) *voicePanel {
 	vp := &voicePanel{
-		launcher:      l,
-		draggingUsers: make(map[uint64]bool),
+		launcher:    l,
+		cards:       make(map[uint64]*participantCard),
+		spriteCache: newCrewSpriteCache(),
 	}
 	vp.build()
-	if l.state.Core != nil && l.state.Core.Proximity != nil {
+	vp.startGhostAnimationLoop()
+	if l.state != nil && l.state.Core != nil && l.state.Core.Proximity != nil {
 		vp.listenerID = l.state.Core.Proximity.AddViewStateListener(func(vs proximity.ViewState) {
 			vp.mu.Lock()
 			vp.latestState = vs
@@ -64,11 +220,70 @@ func newVoicePanel(l *Launcher) *voicePanel {
 			})
 		})
 	}
+	if l.state != nil {
+		l.state.RegisterVoiceCleanup(func() {
+			if vp.ghostAnimCancel != nil {
+				vp.ghostAnimCancel()
+				vp.ghostAnimCancel = nil
+			}
+			if vp.listenerID != 0 && l.state.Core != nil && l.state.Core.Proximity != nil {
+				l.state.Core.Proximity.RemoveViewStateListener(vp.listenerID)
+				vp.listenerID = 0
+			}
+		})
+	}
 	return vp
 }
 
+func (vp *voicePanel) startGhostAnimationLoop() {
+	ctx, cancel := context.WithCancel(context.Background())
+	vp.ghostAnimCancel = cancel
+	go func() {
+		ticker := time.NewTicker(ghostAnimInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				vp.mu.Lock()
+				shouldTick := vp.expanded && vp.hasVisibleGhost
+				if shouldTick {
+					vp.ghostAnimFrame = (vp.ghostAnimFrame + 1) % ghostAnimFrameCount
+				}
+				frame := vp.ghostAnimFrame
+				vp.mu.Unlock()
+				if !shouldTick {
+					continue
+				}
+				fyne.Do(func() {
+					vp.advanceGhostFrames(frame)
+				})
+			}
+		}
+	}()
+}
+
+func (vp *voicePanel) advanceGhostFrames(frame int) {
+	vp.mu.Lock()
+	expanded := vp.expanded
+	vp.mu.Unlock()
+	if !expanded {
+		return
+	}
+	for _, card := range vp.cards {
+		if !card.hasSprite || !card.spriteKey.ghost {
+			continue
+		}
+		if img := vp.spriteCache.Frame(card.spriteKey, frame); img != nil {
+			card.iconImg.Image = img
+			card.iconImg.Refresh()
+		}
+	}
+}
+
 func (vp *voicePanel) build() {
-	vp.statusDot = canvas.NewCircle(color.NRGBA{R: 130, G: 130, B: 130, A: 255})
+	vp.statusDot = canvas.NewCircle(voiceStatusIdleColor)
 	dotSizer := canvas.NewRectangle(color.Transparent)
 	dotSizer.SetMinSize(fyne.NewSize(10, 10))
 	dotContainer := container.NewCenter(container.NewStack(dotSizer, vp.statusDot))
@@ -91,7 +306,10 @@ func (vp *voicePanel) build() {
 	vp.muteBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.action.mute", "Mute"), theme.VolumeUpIcon(), vp.onToggleMute)
 	vp.deafBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.action.deafen", "Deafen"), theme.MediaMusicIcon(), vp.onToggleDeafen)
 	vp.expandBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.action.details", "Details"), theme.MoveUpIcon(), func() {
-		vp.setExpanded(!vp.expanded)
+		vp.mu.Lock()
+		next := !vp.expanded
+		vp.mu.Unlock()
+		vp.setExpanded(next)
 	})
 	vp.expandBtn.Importance = widget.LowImportance
 
@@ -110,9 +328,26 @@ func (vp *voicePanel) build() {
 	vp.unlinkedLabel.Wrapping = fyne.TextWrapWord
 	vp.unlinkedLabel.Hide()
 
-	vp.participantsBox = container.NewVBox()
-	partScroll := container.NewVScroll(vp.participantsBox)
-	partScroll.SetMinSize(fyne.NewSize(0, 140))
+	vp.emptyLabel = widget.NewLabel(lang.LocalizeKey("voice.participants.empty", "No voice participants"))
+	vp.emptyLabel.Alignment = fyne.TextAlignCenter
+
+	gridLayout := &voiceParticipantGridLayout{
+		cardSize: fyne.NewSize(voiceGridCardWidth, voiceGridCardHeight),
+		spacing:  theme.Padding(),
+		lastCols: 4,
+		onColsChanged: func() {
+			if vp.participantsGrid != nil {
+				vp.participantsGrid.Refresh()
+			}
+			if vp.participantsScroll != nil {
+				vp.participantsScroll.Refresh()
+			}
+		},
+	}
+	vp.participantsGrid = container.New(gridLayout)
+	gridStack := container.NewStack(container.NewCenter(vp.emptyLabel), vp.participantsGrid)
+	vp.participantsScroll = container.NewVScroll(gridStack)
+	vp.participantsScroll.SetMinSize(fyne.NewSize(0, voiceGridScrollHeight))
 
 	vp.simBox = vp.buildSimulatorBox()
 
@@ -125,7 +360,7 @@ func (vp *voicePanel) build() {
 		widget.NewSeparator(),
 		drawerHeader,
 		vp.unlinkedLabel,
-		partScroll,
+		vp.participantsScroll,
 		vp.simBox,
 	)
 	vp.drawerBox.Hide()
@@ -148,10 +383,14 @@ func (vp *voicePanel) widget() fyne.CanvasObject {
 }
 
 func (vp *voicePanel) setExpanded(exp bool) {
+	vp.mu.Lock()
 	vp.expanded = exp
+	frame := vp.ghostAnimFrame
+	vp.mu.Unlock()
 	if exp {
 		vp.drawerBox.Show()
 		vp.expandBtn.SetIcon(theme.MoveDownIcon())
+		vp.advanceGhostFrames(frame)
 	} else {
 		vp.drawerBox.Hide()
 		vp.expandBtn.SetIcon(theme.MoveUpIcon())
@@ -161,23 +400,31 @@ func (vp *voicePanel) setExpanded(exp bool) {
 
 func (vp *voicePanel) render(vs proximity.ViewState) {
 	if !vs.Enabled {
-		vp.root.Hide()
+		if !vp.barState.initialized || vp.barState.visible {
+			vp.root.Hide()
+			vp.barState.visible = false
+			vp.barState.initialized = true
+		}
 		return
 	}
-	vp.root.Show()
+	if !vp.barState.initialized || !vp.barState.visible {
+		vp.root.Show()
+		vp.barState.visible = true
+		vp.barState.initialized = true
+	}
 
 	// Status dot & text
-	dotColor := color.NRGBA{R: 130, G: 130, B: 130, A: 255}
+	dotColor := voiceStatusIdleColor
 	statusText := lang.LocalizeKey("voice.status.idle", "Proximity VC: Idle")
 	switch {
 	case !vs.DiscordLoggedIn:
 		statusText = lang.LocalizeKey("voice.status.not_logged_in", "Proximity VC: Log in to Discord in Settings")
-		dotColor = color.NRGBA{R: 180, G: 120, B: 40, A: 255}
+		dotColor = voiceStatusWarnColor
 	case vs.RateLimited:
 		statusText = lang.LocalizeKey("voice.status.rate_limited", "Proximity VC: Rate limited, retrying later")
-		dotColor = color.NRGBA{R: 210, G: 70, B: 70, A: 255}
+		dotColor = voiceStatusErrorColor
 	case vs.CallStatus == proximity.CallStatusConnected:
-		dotColor = color.NRGBA{R: 56, G: 170, B: 92, A: 255}
+		dotColor = voiceStatusConnectedColor
 		phaseLabel := localizePhase(vs.Phase, vs.CommsSabotaged, vs.IPCConnected)
 		if vs.LobbyCode != "" {
 			statusText = fmt.Sprintf("%s (%s)", phaseLabel, vs.LobbyCode)
@@ -185,21 +432,30 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 			statusText = phaseLabel
 		}
 	case vs.CallStatus == proximity.CallStatusJoining || vs.CallStatus == proximity.CallStatusConnecting || vs.CallStatus == proximity.CallStatusReconnecting:
-		dotColor = color.NRGBA{R: 220, G: 170, B: 50, A: 255}
+		dotColor = voiceStatusConnectingColor
 		statusText = lang.LocalizeKey("voice.status.connecting", "Proximity VC: Connecting...")
 	case vs.InGameRoom:
-		dotColor = color.NRGBA{R: 100, G: 140, B: 220, A: 255}
+		dotColor = voiceStatusReadyColor
 		statusText = lang.LocalizeKey("voice.status.in_room_ready", "Proximity VC: Ready ({{.Code}})", map[string]any{"Code": vs.LobbyCode})
 	}
-	vp.statusDot.FillColor = dotColor
-	vp.statusDot.Refresh()
-	vp.statusLabel.SetText(statusText)
+	if vp.barState.dotColor != dotColor {
+		vp.statusDot.FillColor = dotColor
+		vp.statusDot.Refresh()
+		vp.barState.dotColor = dotColor
+	}
+	if vp.barState.statusText != statusText {
+		vp.statusLabel.SetText(statusText)
+		vp.barState.statusText = statusText
+	}
 
 	// PTT badge
-	if vs.PTTActive {
-		vp.pttBadge.Show()
-	} else {
-		vp.pttBadge.Hide()
+	if vp.barState.pttVisible != vs.PTTActive {
+		if vs.PTTActive {
+			vp.pttBadge.Show()
+		} else {
+			vp.pttBadge.Hide()
+		}
+		vp.barState.pttVisible = vs.PTTActive
 	}
 
 	// Warnings
@@ -213,52 +469,97 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 	if vs.LastError != "" && !vs.RateLimited {
 		warns = append(warns, vs.LastError)
 	}
-	if len(warns) > 0 {
-		vp.warningLabel.SetText(strings.Join(warns, " / "))
-		vp.warningLabel.Show()
-	} else {
-		vp.warningLabel.Hide()
+	warningText := strings.Join(warns, " / ")
+	if vp.barState.warningText != warningText {
+		vp.warningLabel.SetText(warningText)
+		if warningText != "" {
+			vp.warningLabel.Show()
+		} else {
+			vp.warningLabel.Hide()
+		}
+		vp.barState.warningText = warningText
 	}
 
 	// Buttons
+	var joinText string
+	var joinImportance widget.Importance
+	var joinEnabled bool
 	if vs.LobbyID != 0 || vs.CallStatus != proximity.CallStatusDisconnected {
-		vp.joinLeaveBtn.SetText(lang.LocalizeKey("voice.action.leave", "Leave VC"))
-		vp.joinLeaveBtn.Importance = widget.DangerImportance
-		vp.joinLeaveBtn.Enable()
+		joinText = lang.LocalizeKey("voice.action.leave", "Leave VC")
+		joinImportance = widget.DangerImportance
+		joinEnabled = true
 	} else if vs.InGameRoom && vs.DiscordLoggedIn {
-		vp.joinLeaveBtn.SetText(lang.LocalizeKey("voice.action.join", "Join VC"))
-		vp.joinLeaveBtn.Importance = widget.MediumImportance
-		vp.joinLeaveBtn.Enable()
+		joinText = lang.LocalizeKey("voice.action.join", "Join VC")
+		joinImportance = widget.MediumImportance
+		joinEnabled = true
 	} else {
-		vp.joinLeaveBtn.SetText(lang.LocalizeKey("voice.action.join", "Join VC"))
-		vp.joinLeaveBtn.Importance = widget.LowImportance
-		vp.joinLeaveBtn.Disable()
+		joinText = lang.LocalizeKey("voice.action.join", "Join VC")
+		joinImportance = widget.LowImportance
+		joinEnabled = false
+	}
+	if vp.barState.joinText != joinText || vp.barState.joinImportance != joinImportance || vp.barState.joinEnabled != joinEnabled {
+		vp.joinLeaveBtn.SetText(joinText)
+		vp.joinLeaveBtn.Importance = joinImportance
+		if joinEnabled {
+			vp.joinLeaveBtn.Enable()
+		} else {
+			vp.joinLeaveBtn.Disable()
+		}
+		vp.joinLeaveBtn.Refresh()
+		vp.barState.joinText = joinText
+		vp.barState.joinImportance = joinImportance
+		vp.barState.joinEnabled = joinEnabled
 	}
 
+	var muteText string
+	var muteIcon fyne.Resource
+	var muteImportance widget.Importance
 	if vs.SelfMuted {
-		vp.muteBtn.SetText(lang.LocalizeKey("voice.action.unmute", "Muted"))
-		vp.muteBtn.SetIcon(theme.VolumeMuteIcon())
-		vp.muteBtn.Importance = widget.DangerImportance
+		muteText = lang.LocalizeKey("voice.action.unmute", "Muted")
+		muteIcon = theme.VolumeMuteIcon()
+		muteImportance = widget.DangerImportance
 	} else {
-		vp.muteBtn.SetText(lang.LocalizeKey("voice.action.mute", "Mute"))
-		vp.muteBtn.SetIcon(theme.VolumeUpIcon())
-		vp.muteBtn.Importance = widget.MediumImportance
+		muteText = lang.LocalizeKey("voice.action.mute", "Mute")
+		muteIcon = theme.VolumeUpIcon()
+		muteImportance = widget.MediumImportance
+	}
+	if vp.barState.muteText != muteText || vp.barState.muteIcon != muteIcon || vp.barState.muteImportance != muteImportance {
+		vp.muteBtn.SetText(muteText)
+		vp.muteBtn.SetIcon(muteIcon)
+		vp.muteBtn.Importance = muteImportance
+		vp.muteBtn.Refresh()
+		vp.barState.muteText = muteText
+		vp.barState.muteIcon = muteIcon
+		vp.barState.muteImportance = muteImportance
 	}
 
+	var deafText string
+	var deafImportance widget.Importance
 	if vs.SelfDeafened {
-		vp.deafBtn.SetText(lang.LocalizeKey("voice.action.undeafen", "Deafened"))
-		vp.deafBtn.Importance = widget.DangerImportance
+		deafText = lang.LocalizeKey("voice.action.undeafen", "Deafened")
+		deafImportance = widget.DangerImportance
 	} else {
-		vp.deafBtn.SetText(lang.LocalizeKey("voice.action.deafen", "Deafen"))
-		vp.deafBtn.Importance = widget.MediumImportance
+		deafText = lang.LocalizeKey("voice.action.deafen", "Deafen")
+		deafImportance = widget.MediumImportance
+	}
+	if vp.barState.deafText != deafText || vp.barState.deafImportance != deafImportance {
+		vp.deafBtn.SetText(deafText)
+		vp.deafBtn.Importance = deafImportance
+		vp.deafBtn.Refresh()
+		vp.barState.deafText = deafText
+		vp.barState.deafImportance = deafImportance
 	}
 
+	roomConfigText := lang.LocalizeKey("voice.room_config.button_view", "Room Rules")
 	if vs.IsHost {
-		vp.roomConfigBtn.SetText(lang.LocalizeKey("voice.room_config.button_host", "Room Rules (Host)"))
-	} else {
-		vp.roomConfigBtn.SetText(lang.LocalizeKey("voice.room_config.button_view", "Room Rules"))
+		roomConfigText = lang.LocalizeKey("voice.room_config.button_host", "Room Rules (Host)")
+	}
+	if vp.barState.roomConfigText != roomConfigText {
+		vp.roomConfigBtn.SetText(roomConfigText)
+		vp.barState.roomConfigText = roomConfigText
 	}
 
+	unlinkedText := ""
 	if len(vs.UnlinkedPlayers) > 0 && vs.InGameRoom && vs.IPCConnected && vs.LobbyID != 0 {
 		names := make([]string, 0, len(vs.UnlinkedPlayers))
 		for _, p := range vs.UnlinkedPlayers {
@@ -267,13 +568,17 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 			}
 		}
 		if len(names) > 0 {
-			vp.unlinkedLabel.SetText(lang.LocalizeKey("voice.unlinked_players", "Unlinked players: {{.Names}}", map[string]any{"Names": strings.Join(names, ", ")}))
+			unlinkedText = lang.LocalizeKey("voice.unlinked_players", "Unlinked players: {{.Names}}", map[string]any{"Names": strings.Join(names, ", ")})
+		}
+	}
+	if vp.barState.unlinkedText != unlinkedText {
+		vp.unlinkedLabel.SetText(unlinkedText)
+		if unlinkedText != "" {
 			vp.unlinkedLabel.Show()
 		} else {
 			vp.unlinkedLabel.Hide()
 		}
-	} else {
-		vp.unlinkedLabel.Hide()
+		vp.barState.unlinkedText = unlinkedText
 	}
 
 	vp.renderParticipants(vs)
@@ -281,134 +586,472 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 
 func (vp *voicePanel) renderParticipants(vs proximity.ViewState) {
 	vp.mu.Lock()
-	draggingAny := len(vp.draggingUsers) > 0
+	animFrame := vp.ghostAnimFrame
 	vp.mu.Unlock()
-	if draggingAny {
-		// Avoid rebuilding the slider widgets mid-drag.
+
+	if len(vs.Participants) == 0 {
+		if !vp.emptyLabel.Visible() {
+			vp.emptyLabel.Show()
+		}
+	} else if vp.emptyLabel.Visible() {
+		vp.emptyLabel.Hide()
+	}
+
+	newOrder := make([]uint64, 0, len(vs.Participants))
+	activeSet := make(map[uint64]bool, len(vs.Participants))
+	hasGhost := false
+
+	for _, p := range vs.Participants {
+		newOrder = append(newOrder, p.UserID)
+		activeSet[p.UserID] = true
+		if p.DisplayAsGhost {
+			hasGhost = true
+		}
+		card, ok := vp.cards[p.UserID]
+		if !ok {
+			card = vp.newParticipantCard(p.UserID)
+			vp.cards[p.UserID] = card
+		}
+		vp.updateParticipantCard(card, p, vs, animFrame)
+	}
+
+	vp.mu.Lock()
+	vp.hasVisibleGhost = hasGhost
+	vp.mu.Unlock()
+
+	for uid := range vp.cards {
+		if !activeSet[uid] {
+			delete(vp.cards, uid)
+		}
+	}
+
+	if !slices.Equal(vp.cardOrder, newOrder) {
+		vp.cardOrder = newOrder
+		objs := make([]fyne.CanvasObject, 0, len(newOrder))
+		for _, uid := range newOrder {
+			objs = append(objs, vp.cards[uid].root)
+		}
+		vp.participantsGrid.Objects = objs
+		vp.participantsGrid.Refresh()
+		if vp.participantsScroll != nil {
+			vp.participantsScroll.Refresh()
+		}
+	}
+}
+
+func newCrewCornerBadge(bgColor color.NRGBA, iconRes fyne.Resource, x, y float32) *fyne.Container {
+	bg := canvas.NewCircle(bgColor)
+	bg.StrokeColor = theme.Color(theme.ColorNameBackground)
+	bg.StrokeWidth = 1
+	bg.Resize(fyne.NewSquareSize(voiceGridBadgeSize))
+	bg.Move(fyne.NewPos(x, y))
+
+	icon := widget.NewIcon(iconRes)
+	iconSize := voiceGridBadgeSize * 0.62
+	icon.Resize(fyne.NewSquareSize(iconSize))
+	icon.Move(fyne.NewPos(
+		x+(voiceGridBadgeSize-iconSize)/2,
+		y+(voiceGridBadgeSize-iconSize)/2,
+	))
+	return container.NewWithoutLayout(bg, icon)
+}
+
+func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
+	card := &participantCard{
+		userID: uid,
+	}
+
+	iconAreaBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
+	iconAreaBg.CornerRadius = 6
+	iconAreaBg.Resize(fyne.NewSquareSize(voiceGridIconAreaSize))
+	iconAreaBg.Move(fyne.NewPos(0, 0))
+
+	iconSize := voiceGridIconAreaSize - voiceGridIconInset*2
+	card.iconImg = canvas.NewImageFromImage(nil)
+	card.iconImg.FillMode = canvas.ImageFillContain
+	card.iconImg.Move(fyne.NewPos(voiceGridIconInset, voiceGridIconInset))
+	card.iconImg.Resize(fyne.NewSquareSize(iconSize))
+
+	card.localMuteBadge = newCrewCornerBadge(
+		voiceBadgeLocalMuteColor,
+		theme.VolumeMuteIcon(),
+		voiceGridIconAreaSize-voiceGridBadgeSize-voiceGridBadgeInset,
+		voiceGridBadgeInset,
+	)
+	card.localMuteBadge.Hide()
+
+	card.remoteDeafBadge = newCrewCornerBadge(
+		voiceBadgeRemoteDeafColor,
+		theme.MediaMusicIcon(),
+		voiceGridBadgeInset,
+		voiceGridBadgeInset,
+	)
+	card.remoteDeafBadge.Hide()
+
+	card.remoteMuteBadge = newCrewCornerBadge(
+		voiceBadgeRemoteMuteColor,
+		theme.VolumeMuteIcon(),
+		voiceGridBadgeInset,
+		voiceGridBadgeInset,
+	)
+	card.remoteMuteBadge.Hide()
+
+	card.unlinkedBadge = newCrewCornerBadge(
+		voiceBadgeUnlinkedBgColor,
+		theme.QuestionIcon(),
+		voiceGridIconAreaSize-voiceGridBadgeSize-voiceGridBadgeInset,
+		voiceGridIconAreaSize-voiceGridBadgeSize-voiceGridBadgeInset,
+	)
+	card.unlinkedBadge.Hide()
+
+	iconAreaSizer := canvas.NewRectangle(color.Transparent)
+	iconAreaSizer.SetMinSize(fyne.NewSquareSize(voiceGridIconAreaSize))
+	iconArea := container.NewStack(
+		iconAreaSizer,
+		container.NewWithoutLayout(
+			iconAreaBg,
+			card.iconImg,
+			card.localMuteBadge,
+			card.remoteDeafBadge,
+			card.remoteMuteBadge,
+			card.unlinkedBadge,
+		),
+	)
+
+	card.nameLabel = widget.NewLabelWithStyle("", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	card.nameLabel.Wrapping = fyne.TextWrapOff
+	card.nameLabel.Truncation = fyne.TextTruncateEllipsis
+
+	card.subLabel = canvas.NewText("", theme.Color(theme.ColorNameDisabled))
+	card.subLabel.Alignment = fyne.TextAlignCenter
+	card.subLabel.TextSize = theme.TextSize() * 0.74
+
+	cardContent := container.NewVBox(
+		container.NewCenter(iconArea),
+		card.nameLabel,
+		card.subLabel,
+	)
+
+	tappable := uicommon.NewTappableContainerWithSecondary(cardContent, func() {
+		if card.lastPart.IsSelf {
+			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(card.root)
+			vp.showSelfMenuAt(pos)
+			return
+		}
+		vp.showParticipantControlDialog(card.userID)
+	}, func(ev *fyne.PointEvent) {
+		if card.lastPart.IsSelf {
+			vp.showSelfMenuAt(ev.AbsolutePosition)
+			return
+		}
+		vp.showParticipantControlDialog(card.userID)
+	})
+
+	card.cardBg = canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
+	card.cardBg.CornerRadius = theme.InputRadiusSize()
+	card.cardBg.StrokeColor = theme.Color(theme.ColorNameButton)
+	card.cardBg.StrokeWidth = 1
+
+	card.root = container.NewStack(card.cardBg, container.NewPadded(tappable))
+	return card
+}
+
+func (vp *voicePanel) updateParticipantCard(card *participantCard, p proximity.ParticipantView, vs proximity.ViewState, animFrame int) {
+	card.lastPart = p
+
+	// Speaking border highlight
+	if !card.hasSpeaking || card.lastSpeaking != p.IsSpeaking {
+		if p.IsSpeaking {
+			card.cardBg.StrokeColor = voiceSpeakingStrokeColor
+			card.cardBg.StrokeWidth = 2.5
+		} else {
+			card.cardBg.StrokeColor = theme.Color(theme.ColorNameButton)
+			card.cardBg.StrokeWidth = 1
+		}
+		card.cardBg.Refresh()
+		card.lastSpeaking = p.IsSpeaking
+		card.hasSpeaking = true
+	}
+
+	// Crew/Ghost sprite
+	key := crewSpriteKey{
+		linked:    p.IsLinked,
+		colorID:   p.ColorID,
+		bodyHex:   p.BodyColorHex,
+		shadowHex: p.ShadowColorHex,
+		ghost:     p.DisplayAsGhost,
+	}
+	if !card.hasSprite || card.spriteKey != key {
+		card.spriteKey = key
+		card.hasSprite = true
+		frame := 0
+		if key.ghost {
+			frame = animFrame
+		}
+		if img := vp.spriteCache.Frame(key, frame); img != nil {
+			card.iconImg.Image = img
+			card.iconImg.Refresh()
+		}
+	}
+
+	// Primary display name (In-game name preferred, otherwise Discord name)
+	nameText := primaryParticipantName(p)
+	if card.lastName != nameText {
+		card.nameLabel.SetText(nameText)
+		card.lastName = nameText
+	}
+
+	// Secondary line (Self label, or Discord name / non-100% individual volume)
+	subText := formatParticipantSubLabel(p)
+	if card.lastSub != subText {
+		card.subLabel.Text = subText
+		card.subLabel.Refresh()
+		card.lastSub = subText
+	}
+
+	// Status corner badges (spoiler-free)
+	showLocalMute := p.IsLocalMuted
+	showRemoteDeaf := p.IsRemoteDeaf
+	showRemoteMute := !p.IsRemoteDeaf && p.IsRemoteMuted
+	showUnlinked := !p.IsLinked && vs.InGameRoom && vs.IPCConnected
+	if !card.hasBadges || card.lastLocalMute != showLocalMute {
+		if showLocalMute {
+			card.localMuteBadge.Show()
+		} else {
+			card.localMuteBadge.Hide()
+		}
+		card.lastLocalMute = showLocalMute
+	}
+	if !card.hasBadges || card.lastRemoteDeaf != showRemoteDeaf {
+		if showRemoteDeaf {
+			card.remoteDeafBadge.Show()
+		} else {
+			card.remoteDeafBadge.Hide()
+		}
+		card.lastRemoteDeaf = showRemoteDeaf
+	}
+	if !card.hasBadges || card.lastRemoteMute != showRemoteMute {
+		if showRemoteMute {
+			card.remoteMuteBadge.Show()
+		} else {
+			card.remoteMuteBadge.Hide()
+		}
+		card.lastRemoteMute = showRemoteMute
+	}
+	if !card.hasBadges || card.lastUnlinked != showUnlinked {
+		if showUnlinked {
+			card.unlinkedBadge.Show()
+		} else {
+			card.unlinkedBadge.Hide()
+		}
+		card.lastUnlinked = showUnlinked
+	}
+	card.hasBadges = true
+}
+
+func primaryParticipantName(p proximity.ParticipantView) string {
+	if p.IsLinked && strings.TrimSpace(p.InGameName) != "" {
+		return strings.TrimSpace(p.InGameName)
+	}
+	return strings.TrimSpace(p.DisplayName)
+}
+
+func formatParticipantSubLabel(p proximity.ParticipantView) string {
+	if p.IsSelf {
+		return lang.LocalizeKey("voice.participant.self", "You")
+	}
+	parts := make([]string, 0, 2)
+	if p.IsLinked && strings.TrimSpace(p.InGameName) != "" &&
+		!strings.EqualFold(strings.TrimSpace(p.DisplayName), strings.TrimSpace(p.InGameName)) {
+		parts = append(parts, strings.TrimSpace(p.DisplayName))
+	}
+	volRounded := int(math.Round(float64(p.UserVolumePct)))
+	if volRounded != 100 {
+		parts = append(parts, fmt.Sprintf("%d%%", volRounded))
+	}
+	return truncateRunes(strings.Join(parts, " · "), voiceSubLabelMaxRunes)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return "…"
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+func (vp *voicePanel) showSelfMenuAt(pos fyne.Position) {
+	vp.mu.Lock()
+	vs := vp.latestState
+	vp.mu.Unlock()
+
+	var selfPart *proximity.ParticipantView
+	for i := range vs.Participants {
+		if vs.Participants[i].IsSelf {
+			cp := vs.Participants[i]
+			selfPart = &cp
+			break
+		}
+	}
+
+	muteLabel := lang.LocalizeKey("voice.action.mute", "Mute")
+	if vs.SelfMuted {
+		muteLabel = lang.LocalizeKey("voice.action.unmute", "Unmute")
+	}
+	deafLabel := lang.LocalizeKey("voice.action.deafen", "Deafen")
+	if vs.SelfDeafened {
+		deafLabel = lang.LocalizeKey("voice.action.undeafen", "Undeafen")
+	}
+
+	items := []*fyne.MenuItem{
+		fyne.NewMenuItem(muteLabel, vp.onToggleMute),
+		fyne.NewMenuItem(deafLabel, vp.onToggleDeafen),
+	}
+	if selfPart != nil && !selfPart.IsLinked && len(vs.UnlinkedPlayers) > 0 {
+		part := *selfPart
+		unlinked := append([]proximity.PlayerState(nil), vs.UnlinkedPlayers...)
+		items = append(items, fyne.NewMenuItem(lang.LocalizeKey("voice.action.link_player", "Link"), func() {
+			vp.showManualLinkDialog(part, unlinked)
+		}))
+	}
+	menu := fyne.NewMenu("", items...)
+	widget.ShowPopUpMenuAtPosition(menu, vp.launcher.state.Window.Canvas(), pos)
+}
+
+func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
+	vp.mu.Lock()
+	vs := vp.latestState
+	vp.mu.Unlock()
+
+	var part proximity.ParticipantView
+	found := false
+	for _, p := range vs.Participants {
+		if p.UserID == uid {
+			part = p
+			found = true
+			break
+		}
+	}
+	if !found {
 		return
 	}
 
-	items := make([]fyne.CanvasObject, 0, len(vs.Participants))
-	if len(vs.Participants) == 0 {
-		lbl := widget.NewLabel(lang.LocalizeKey("voice.participants.empty", "No voice participants"))
-		lbl.Alignment = fyne.TextAlignCenter
-		items = append(items, lbl)
-	} else {
-		for _, part := range vs.Participants {
-			p := part
-			items = append(items, vp.buildParticipantRow(p, vs.UnlinkedPlayers))
-		}
+	key := crewSpriteKey{
+		linked:    part.IsLinked,
+		colorID:   part.ColorID,
+		bodyHex:   part.BodyColorHex,
+		shadowHex: part.ShadowColorHex,
+		ghost:     part.DisplayAsGhost,
 	}
-	vp.participantsBox.Objects = items
-	vp.participantsBox.Refresh()
-}
+	iconImg := canvas.NewImageFromImage(vp.spriteCache.Frame(key, 0))
+	iconImg.FillMode = canvas.ImageFillContain
+	iconImg.SetMinSize(fyne.NewSquareSize(56))
 
-func (vp *voicePanel) buildParticipantRow(p proximity.ParticipantView, unlinked []proximity.PlayerState) fyne.CanvasObject {
-	nameText := p.DisplayName
-	if p.IsSelf {
-		nameText = fmt.Sprintf("%s (%s)", nameText, lang.LocalizeKey("voice.participant.self", "You"))
-	}
-	if p.IsSpeaking {
-		nameText = "● " + nameText
-	}
-	nameSeg := &widget.TextSegment{
-		Text: nameText,
-		Style: widget.RichTextStyle{
-			TextStyle: fyne.TextStyle{Bold: p.IsSpeaking},
-		},
-	}
-	if p.IsSpeaking {
-		nameSeg.Style.ColorName = theme.ColorNameSuccess
-	}
-	nameRich := widget.NewRichText(nameSeg)
+	primaryName := primaryParticipantName(part)
+	nameLbl := widget.NewLabelWithStyle(primaryName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	nameLbl.Wrapping = fyne.TextWrapWord
 
-	metaParts := []string{}
-	if p.LinkedPlayer != nil {
-		stateTag := lang.LocalizeKey("voice.player.alive", "Alive")
-		if p.LinkedPlayer.IsDead {
-			stateTag = lang.LocalizeKey("voice.player.dead", "Ghost")
-		} else if p.LinkedPlayer.InVent {
-			stateTag = lang.LocalizeKey("voice.player.vent", "Vent")
-		}
-		metaParts = append(metaParts, fmt.Sprintf("%s (%s)", p.LinkedPlayer.Name, stateTag))
-	} else {
-		metaParts = append(metaParts, lang.LocalizeKey("voice.player.unlinked", "Unlinked"))
+	headerText := container.NewVBox(nameLbl)
+	if part.IsLinked && strings.TrimSpace(part.InGameName) != "" &&
+		!strings.EqualFold(strings.TrimSpace(part.DisplayName), strings.TrimSpace(part.InGameName)) {
+		discordLbl := widget.NewLabel(lang.LocalizeKey("voice.participant_dialog.discord_name", "Discord: {{.Name}}", map[string]any{"Name": part.DisplayName}))
+		discordLbl.Wrapping = fyne.TextWrapWord
+		headerText.Add(discordLbl)
 	}
-	if p.IsSelf {
-		if p.IsRemoteDeaf {
-			metaParts = append(metaParts, lang.LocalizeKey("voice.self_deaf", "Deaf"))
-		} else if p.IsRemoteMuted {
-			metaParts = append(metaParts, lang.LocalizeKey("voice.self_mute", "Mic Off"))
-		}
-		metaLabel := widget.NewLabel(strings.Join(metaParts, " • "))
-		metaLabel.TextStyle = fyne.TextStyle{Italic: true}
-		return container.NewBorder(nil, nil, nameRich, metaLabel)
-	}
-	if p.Distance >= 0 {
-		metaParts = append(metaParts, fmt.Sprintf("%.1fm", p.Distance))
-	}
-	if p.EffectiveMuted {
-		metaParts = append(metaParts, lang.LocalizeKey("voice.reason."+p.Reason, p.Reason))
-	} else {
-		metaParts = append(metaParts, fmt.Sprintf("%.0f%%", p.EffectiveGain*100))
-	}
-	if p.IsRemoteDeaf {
-		metaParts = append(metaParts, lang.LocalizeKey("voice.remote_deaf", "Deaf"))
-	} else if p.IsRemoteMuted {
-		metaParts = append(metaParts, lang.LocalizeKey("voice.remote_mute", "Mic Off"))
-	}
-	metaLabel := widget.NewLabel(strings.Join(metaParts, " • "))
-	metaLabel.TextStyle = fyne.TextStyle{Italic: true}
+	header := container.NewBorder(nil, nil, container.NewCenter(iconImg), nil, container.NewCenter(headerText))
 
-	volLabel := widget.NewLabel(fmt.Sprintf("%.0f%%", p.UserVolumePct))
+	volValLabel := widget.NewLabel(fmt.Sprintf("%.0f%%", part.UserVolumePct))
 	volSlider := widget.NewSlider(0, 200)
 	volSlider.Step = 5
-	volSlider.Value = float64(p.UserVolumePct)
+	volSlider.Value = float64(part.UserVolumePct)
 	volSlider.OnChanged = func(val float64) {
-		vp.mu.Lock()
-		vp.draggingUsers[p.UserID] = true
-		vp.mu.Unlock()
-		volLabel.SetText(fmt.Sprintf("%.0f%%", val))
+		volValLabel.SetText(fmt.Sprintf("%.0f%%", val))
 		if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-			vp.launcher.state.Core.Proximity.SetUserVolume(p.UserID, float32(val))
+			vp.launcher.state.Core.Proximity.SetUserVolume(uid, float32(val))
 		}
 	}
 	volSlider.OnChangeEnded = func(val float64) {
-		vp.mu.Lock()
-		delete(vp.draggingUsers, p.UserID)
-		vp.mu.Unlock()
-		uicommon.SaveUserVolume(p.UserID, float32(val))
+		uicommon.SaveUserVolume(uid, float32(val))
 	}
 
-	muteLabel := lang.LocalizeKey("voice.action.local_mute", "Mute")
-	if p.IsLocalMuted {
-		muteLabel = lang.LocalizeKey("voice.action.local_unmute", "Unmute")
-	}
-	localMuteBtn := widget.NewButton(muteLabel, func() {
-		next := !p.IsLocalMuted
-		uicommon.SaveUserLocalMute(p.UserID, next)
+	resetBtn := widget.NewButton(lang.LocalizeKey("voice.participant_dialog.reset_volume", "Reset to 100%"), func() {
+		volSlider.SetValue(100)
+		uicommon.SaveUserVolume(uid, 100)
 		if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-			vp.launcher.state.Core.Proximity.SetUserLocalMute(p.UserID, next)
+			vp.launcher.state.Core.Proximity.SetUserVolume(uid, 100)
 		}
 	})
-	if p.IsLocalMuted {
-		localMuteBtn.Importance = widget.DangerImportance
+	resetBtn.Importance = widget.LowImportance
+
+	volHeader := container.NewBorder(nil, nil,
+		widget.NewLabel(lang.LocalizeKey("voice.participant_dialog.volume", "Volume")),
+		container.NewHBox(volValLabel, resetBtn),
+	)
+
+	localMuted := part.IsLocalMuted
+	var localMuteBtn *widget.Button
+	applyMuteBtn := func() {
+		if localMuted {
+			localMuteBtn.SetText(lang.LocalizeKey("voice.action.local_unmute", "Unmute"))
+			localMuteBtn.SetIcon(theme.VolumeMuteIcon())
+			localMuteBtn.Importance = widget.DangerImportance
+		} else {
+			localMuteBtn.SetText(lang.LocalizeKey("voice.action.local_mute", "Mute"))
+			localMuteBtn.SetIcon(theme.VolumeUpIcon())
+			localMuteBtn.Importance = widget.MediumImportance
+		}
+		localMuteBtn.Refresh()
+	}
+	localMuteBtn = widget.NewButtonWithIcon("", theme.VolumeUpIcon(), func() {
+		localMuted = !localMuted
+		uicommon.SaveUserLocalMute(uid, localMuted)
+		if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+			vp.launcher.state.Core.Proximity.SetUserLocalMute(uid, localMuted)
+		}
+		applyMuteBtn()
+	})
+	applyMuteBtn()
+
+	bodyItems := []fyne.CanvasObject{
+		header,
+		widget.NewSeparator(),
+		volHeader,
+		volSlider,
+		localMuteBtn,
 	}
 
-	controls := container.NewHBox(localMuteBtn)
-	if len(unlinked) > 0 && p.LinkedPlayer == nil {
-		linkBtn := widget.NewButton(lang.LocalizeKey("voice.action.link_player", "Link"), func() {
-			vp.showManualLinkDialog(p, unlinked)
+	var d *dialog.CustomDialog
+	if !part.IsLinked && len(vs.UnlinkedPlayers) > 0 {
+		unlinked := append([]proximity.PlayerState(nil), vs.UnlinkedPlayers...)
+		hint := widget.NewLabel(lang.LocalizeKey("voice.participant_dialog.unlinked_hint", "Not yet linked to an in-game player"))
+		hint.Wrapping = fyne.TextWrapWord
+		linkBtn := widget.NewButtonWithIcon(lang.LocalizeKey("voice.action.link_player", "Link"), theme.QuestionIcon(), func() {
+			if d != nil {
+				d.Hide()
+			}
+			vp.showManualLinkDialog(part, unlinked)
 		})
 		linkBtn.Importance = widget.LowImportance
-		controls.Add(linkBtn)
+		bodyItems = append(bodyItems, widget.NewSeparator(), hint, linkBtn)
 	}
 
-	sliderRow := container.NewBorder(nil, nil, nil, container.NewHBox(volLabel, controls), volSlider)
-	return container.NewVBox(
-		container.NewBorder(nil, nil, nameRich, metaLabel),
-		sliderRow,
+	sizer := canvas.NewRectangle(color.Transparent)
+	sizer.SetMinSize(fyne.NewSize(340, 0))
+	body := container.NewStack(sizer, container.NewVBox(bodyItems...))
+
+	d = dialog.NewCustom(
+		lang.LocalizeKey("voice.participant_dialog.title", "Participant Settings"),
+		lang.LocalizeKey("common.close", "Close"),
+		body,
+		vp.launcher.state.Window,
 	)
+	d.Show()
 }
 
 func (vp *voicePanel) showManualLinkDialog(part proximity.ParticipantView, unlinked []proximity.PlayerState) {

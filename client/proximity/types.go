@@ -63,6 +63,8 @@ type PlayerState struct {
 	PlayerID        int     `json:"playerId"`
 	Name            string  `json:"name"`
 	ColorID         int     `json:"colorId"`
+	BodyColor       string  `json:"bodyColor,omitempty"`
+	ShadowColor     string  `json:"shadowColor,omitempty"`
 	X               float32 `json:"x"`
 	Y               float32 `json:"y"`
 	IsDead          bool    `json:"isDead"`
@@ -136,24 +138,24 @@ type ParticipantAudioTarget struct {
 	Reason       string  // "lobby" | "meeting" | "proximity" | "camera" | "ghost" | "comms" | "vent" | "dead" | "out_of_range" | "unlinked" | "manual_mute" | "intro" | "fallback"
 }
 
-// ParticipantView is a UI-friendly read-only representation of a lobby voice participant.
+// ParticipantView is a spoiler-free read-only representation of a lobby voice participant for UI rendering.
 type ParticipantView struct {
 	UserID         uint64
 	DisplayName    string
 	AvatarURL      string
 	IsSelf         bool
-	LinkedPlayer   *PlayerState
+	IsLinked       bool
+	InGameName     string
+	ColorID        int
+	BodyColorHex   string
+	ShadowColorHex string
+	DisplayAsGhost bool
 	IsSpeaking     bool
 	IsVoiceActive  bool
 	IsRemoteMuted  bool
 	IsRemoteDeaf   bool
 	IsLocalMuted   bool
 	UserVolumePct  float32
-	EffectiveGain  float32
-	EffectiveMuted bool
-	Distance       float32
-	Reason         string
-	GhostEffect    bool
 }
 
 // ViewState is a read-only snapshot emitted by Controller to UI listeners.

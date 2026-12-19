@@ -484,5 +484,10 @@
     "voice.debug.title": "ボイスセッション デバッグ情報",
     "voice.debug.copy": "診断情報をコピー",
     "voice.debug.copied": "コピーしました",
-    "voice.debug.refresh": "更新"
+    "voice.debug.refresh": "更新",
+    "voice.participant_dialog.title": "参加者設定",
+    "voice.participant_dialog.volume": "個別音量",
+    "voice.participant_dialog.reset_volume": "100%に戻す",
+    "voice.participant_dialog.discord_name": "Discord: {{.Name}}",
+    "voice.participant_dialog.unlinked_hint": "ゲーム内のプレイヤーとまだ紐付けられていません"
 }
