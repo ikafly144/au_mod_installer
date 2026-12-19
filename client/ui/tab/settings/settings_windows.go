@@ -34,6 +34,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 	"github.com/ikafly144/au_mod_installer/common/versioning"
 )
 
@@ -234,9 +235,8 @@ func NewSettings(state *uicommon.State) *Settings {
 		theme.SettingsIcon(),
 		s.openDiscordSocialSettings,
 	)
-	discordSocialDesc := widget.NewLabel(lang.LocalizeKey("settings.discord_social_experience.description", "Manage global privacy and communication settings for Discord Social SDK in Discord."))
+	discordSocialDesc := uitheme.NewSecondaryLabel(lang.LocalizeKey("settings.discord_social_experience.description", "Manage global privacy and communication settings for Discord Social SDK in Discord."))
 	discordSocialDesc.Wrapping = fyne.TextWrapWord
-	discordSocialDesc.Importance = widget.LowImportance
 	s.discordSocialSection = container.NewVBox(
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle(lang.LocalizeKey("settings.discord_social_experience.title", "Discord Social Experience"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),

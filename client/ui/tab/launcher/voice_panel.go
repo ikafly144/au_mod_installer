@@ -23,6 +23,7 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/client/proximity"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 )
 
 const (
@@ -37,17 +38,17 @@ const (
 )
 
 var (
-	voiceSpeakingStrokeColor   = color.NRGBA{R: 56, G: 170, B: 92, A: 255}
+	voiceSpeakingStrokeColor   = color.NRGBA{R: 43, G: 138, B: 74, A: 255}
 	voiceBadgeLocalMuteColor   = color.NRGBA{R: 210, G: 65, B: 65, A: 255}
 	voiceBadgeRemoteDeafColor  = color.NRGBA{R: 150, G: 35, B: 35, A: 255}
 	voiceBadgeRemoteMuteColor  = color.NRGBA{R: 110, G: 115, B: 125, A: 255}
-	voiceBadgeUnlinkedBgColor  = color.NRGBA{R: 210, G: 145, B: 40, A: 255}
+	voiceBadgeUnlinkedBgColor  = color.NRGBA{R: 180, G: 105, B: 14, A: 255}
 	voiceStatusIdleColor       = color.NRGBA{R: 130, G: 130, B: 130, A: 255}
 	voiceStatusWarnColor       = color.NRGBA{R: 180, G: 120, B: 40, A: 255}
 	voiceStatusErrorColor      = color.NRGBA{R: 210, G: 70, B: 70, A: 255}
-	voiceStatusConnectedColor  = color.NRGBA{R: 56, G: 170, B: 92, A: 255}
-	voiceStatusConnectingColor = color.NRGBA{R: 220, G: 170, B: 50, A: 255}
-	voiceStatusReadyColor      = color.NRGBA{R: 100, G: 140, B: 220, A: 255}
+	voiceStatusConnectedColor  = color.NRGBA{R: 43, G: 138, B: 74, A: 255}
+	voiceStatusConnectingColor = color.NRGBA{R: 184, G: 120, B: 10, A: 255}
+	voiceStatusReadyColor      = color.NRGBA{R: 74, G: 120, B: 208, A: 255}
 )
 
 type voiceBarSnapshot struct {
@@ -85,7 +86,7 @@ type participantCard struct {
 	remoteMuteBadge *fyne.Container
 	unlinkedBadge   *fyne.Container
 	nameLabel       *widget.Label
-	subLabel        *canvas.Text
+	subLabel        *uitheme.SecondaryText
 
 	spriteKey      crewSpriteKey
 	hasSprite      bool
@@ -713,20 +714,10 @@ func (vp *voicePanel) renderParticipants(vs proximity.ViewState) {
 }
 
 func newCrewCornerBadge(bgColor color.NRGBA, iconRes fyne.Resource, x, y float32) *fyne.Container {
-	bg := canvas.NewCircle(bgColor)
-	bg.StrokeColor = theme.Color(theme.ColorNameBackground)
-	bg.StrokeWidth = 1
-	bg.Resize(fyne.NewSquareSize(voiceGridBadgeSize))
-	bg.Move(fyne.NewPos(x, y))
-
-	icon := widget.NewIcon(iconRes)
-	iconSize := voiceGridBadgeSize * 0.62
-	icon.Resize(fyne.NewSquareSize(iconSize))
-	icon.Move(fyne.NewPos(
-		x+(voiceGridBadgeSize-iconSize)/2,
-		y+(voiceGridBadgeSize-iconSize)/2,
-	))
-	return container.NewWithoutLayout(bg, icon)
+	badge := uitheme.NewIndicatorBadge(bgColor, iconRes, voiceGridBadgeSize)
+	badge.Resize(fyne.NewSquareSize(voiceGridBadgeSize))
+	badge.Move(fyne.NewPos(x, y))
+	return container.NewWithoutLayout(badge)
 }
 
 func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
@@ -795,9 +786,7 @@ func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
 	card.nameLabel.Wrapping = fyne.TextWrapOff
 	card.nameLabel.Truncation = fyne.TextTruncateEllipsis
 
-	card.subLabel = canvas.NewText("", theme.Color(theme.ColorNameDisabled))
-	card.subLabel.Alignment = fyne.TextAlignCenter
-	card.subLabel.TextSize = theme.TextSize() * 0.74
+	card.subLabel = uitheme.NewSecondaryText("", fyne.TextAlignCenter, 0.74)
 
 	cardContent := container.NewVBox(
 		container.NewCenter(iconArea),
@@ -822,7 +811,7 @@ func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
 
 	card.cardBg = canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
 	card.cardBg.CornerRadius = theme.InputRadiusSize()
-	card.cardBg.StrokeColor = theme.Color(theme.ColorNameButton)
+	card.cardBg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 	card.cardBg.StrokeWidth = 1
 
 	card.root = container.NewStack(card.cardBg, container.NewPadded(tappable))
@@ -838,7 +827,7 @@ func (vp *voicePanel) updateParticipantCard(card *participantCard, p proximity.P
 			card.cardBg.StrokeColor = voiceSpeakingStrokeColor
 			card.cardBg.StrokeWidth = 2.5
 		} else {
-			card.cardBg.StrokeColor = theme.Color(theme.ColorNameButton)
+			card.cardBg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 			card.cardBg.StrokeWidth = 1
 		}
 		card.cardBg.Refresh()
@@ -877,8 +866,7 @@ func (vp *voicePanel) updateParticipantCard(card *participantCard, p proximity.P
 	// Secondary line (Self label, or Discord name / non-100% individual volume)
 	subText := formatParticipantSubLabel(p)
 	if card.lastSub != subText {
-		card.subLabel.Text = subText
-		card.subLabel.Refresh()
+		card.subLabel.SetText(subText)
 		card.lastSub = subText
 	}
 

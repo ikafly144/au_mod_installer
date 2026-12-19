@@ -32,6 +32,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/rest"
 	"github.com/ikafly144/au_mod_installer/client/ui"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 )
 
 const AppUserModelID = "com.github.ikafly.au_mod_installer"
@@ -127,6 +128,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 	)
 
 	a := app.New()
+	a.Settings().SetTheme(uitheme.NewAppTheme(a.Settings().Theme()))
 
 	social := sdk.NewClient()
 	activityService := discord.NewDiscordService(social)

@@ -39,6 +39,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/core"
 	"github.com/ikafly144/au_mod_installer/client/discord"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 	"github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/common/versioning"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
@@ -134,7 +135,7 @@ const (
 	roomLinkTrayWidth            = float32(320)
 )
 
-var launcherRunningProfileStrokeColor = color.NRGBA{R: 56, G: 170, B: 92, A: 255}
+var launcherRunningProfileStrokeColor = color.NRGBA{R: 43, G: 138, B: 74, A: 255}
 
 func NewLauncherTab(s *uicommon.State) *Launcher {
 	var l Launcher
@@ -638,25 +639,14 @@ func (l *Launcher) refreshProfileHighlights() {
 }
 
 func (l *Launcher) newRunningProfileBadge() *fyne.Container {
-	bg := canvas.NewCircle(launcherRunningProfileStrokeColor)
-	bg.StrokeColor = theme.Color(theme.ColorNameBackground)
-	bg.StrokeWidth = 1
-	bg.Resize(fyne.NewSquareSize(launcherRunningBadgeSize))
-	bg.Move(fyne.NewPos(launcherRunningBadgeGap, launcherRunningBadgeGap))
-
-	icon := widget.NewIcon(theme.MediaPlayIcon())
-	iconSize := launcherRunningBadgeSize * 0.62
-	icon.Resize(fyne.NewSquareSize(iconSize))
-	icon.Move(fyne.NewPos(
-		launcherRunningBadgeGap+(launcherRunningBadgeSize-iconSize)/2,
-		launcherRunningBadgeGap+(launcherRunningBadgeSize-iconSize)/2,
-	))
-
-	return container.NewWithoutLayout(bg, icon)
+	badge := uitheme.NewIndicatorBadge(launcherRunningProfileStrokeColor, theme.MediaPlayIcon(), launcherRunningBadgeSize)
+	badge.Resize(fyne.NewSquareSize(launcherRunningBadgeSize))
+	badge.Move(fyne.NewPos(launcherRunningBadgeGap, launcherRunningBadgeGap))
+	return container.NewWithoutLayout(badge)
 }
 
 func (l *Launcher) applyProfileBorderStyle(bg *canvas.Rectangle, profileID uuid.UUID) {
-	bg.StrokeColor = theme.Color(theme.ColorNameButton)
+	bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 	bg.StrokeWidth = 1
 	if l.state.Core.IsProfileRunning(profileID) {
 		bg.StrokeColor = launcherRunningProfileStrokeColor
@@ -1010,14 +1000,13 @@ func (l *Launcher) showDiscordFriendsDialog() {
 	}
 
 	buildSectionHeader := func(title string, count int) fyne.CanvasObject {
-		lbl := widget.NewLabelWithStyle(fmt.Sprintf("%s (%d)", title, count), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-		lbl.Importance = widget.LowImportance
+		lbl := uitheme.NewSecondaryLabelWithStyle(fmt.Sprintf("%s (%d)", title, count), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 		return container.NewVBox(widget.NewSeparator(), lbl)
 	}
 
 	wrapCard := func(content fyne.CanvasObject) fyne.CanvasObject {
 		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.StrokeColor = theme.Color(theme.ColorNameButton)
+		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 		bg.StrokeWidth = 1
 		bg.CornerRadius = theme.InputRadiusSize()
 		return container.NewStack(bg, container.NewPadded(content))
@@ -1036,10 +1025,9 @@ func (l *Launcher) showDiscordFriendsDialog() {
 		}
 		textItems := []fyne.CanvasObject{nameRow}
 		if entry.PlayingModOfUs && entry.ActivityDetails != "" {
-			details := widget.NewLabel(entry.ActivityDetails)
+			details := uitheme.NewSecondaryLabel(entry.ActivityDetails)
 			details.Wrapping = fyne.TextWrapOff
 			details.Truncation = fyne.TextTruncateEllipsis
-			details.Importance = widget.LowImportance
 			textItems = append(textItems, details)
 		}
 
@@ -2071,7 +2059,7 @@ func (l *Launcher) setupProfileList() {
 			tappable := uicommon.NewTappableContainerWithSecondary(content, nil, nil)
 
 			bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-			bg.StrokeColor = theme.Color(theme.ColorNameButton)
+			bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 			bg.StrokeWidth = 1
 			bg.CornerRadius = theme.InputRadiusSize()
 
@@ -2379,8 +2367,7 @@ func (l *Launcher) refreshProfileGrid() {
 		text := widget.NewLabelWithStyle(prof.Name, fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 		text.Wrapping = fyne.TextWrapOff
 		text.Truncation = fyne.TextTruncateEllipsis
-		desc := canvas.NewText(l.profileMetaText(p), theme.Color(theme.ColorNameDisabled))
-		desc.TextSize = theme.TextSize() * 0.76
+		desc := uitheme.NewSecondaryText(l.profileMetaText(p), fyne.TextAlignLeading, 0.76)
 
 		menuBtn := widget.NewButtonWithIcon("", theme.MoreHorizontalIcon(), nil)
 		menuBtn.Importance = widget.LowImportance
@@ -3468,7 +3455,7 @@ func (l *Launcher) showProfileIconSelectionDialog(prof profile.Profile, onSelect
 			})
 
 			itemBg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-			itemBg.StrokeColor = theme.Color(theme.ColorNameButton)
+			itemBg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 			itemBg.StrokeWidth = 1
 			itemBg.CornerRadius = theme.InputRadiusSize()
 			modGrid.Add(container.NewStack(itemBg, container.NewPadded(item)))
@@ -3588,7 +3575,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 
 		card := uicommon.NewTappableContainer(itemContent, onTap)
 		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.StrokeColor = theme.Color(theme.ColorNameButton)
+		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 		bg.StrokeWidth = 1
 		bg.CornerRadius = theme.InputRadiusSize()
 		return container.NewStack(bg, container.NewPadded(card))
@@ -3615,9 +3602,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 			for range modIDs {
 				contentBox.Add(buildItem("", lang.LocalizeKey("profile.loading_mod", "Loading mod details..."), "", nil))
 			}
-			endLabel := widget.NewLabel(lang.LocalizeKey("common.scroll_end_reached", "Reached the bottom."))
-			endLabel.Alignment = fyne.TextAlignCenter
-			endLabel.Importance = widget.LowImportance
+			endLabel := uitheme.NewSecondaryLabelWithStyle(lang.LocalizeKey("common.scroll_end_reached", "Reached the bottom."), fyne.TextAlignCenter, fyne.TextStyle{})
 			contentBox.Add(container.NewCenter(endLabel))
 			contentBox.Refresh()
 		})
@@ -3664,7 +3649,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 }
 
 func placeholderProfileIcon(size int) image.Image {
-	return image.NewPaletted(image.Rect(0, 0, size, size), color.Palette{theme.Color(theme.ColorNameDisabled)})
+	return image.NewPaletted(image.Rect(0, 0, size, size), color.Palette{theme.Color(theme.ColorNameInputBorder)})
 }
 
 func centerCropSquare(src image.Image) image.Image {
@@ -3769,7 +3754,7 @@ func (l *Launcher) refreshProfileIconCanvasFromPNG(target *canvas.Image, iconPNG
 }
 
 func placeholderModThumbnail(size int) image.Image {
-	return image.NewPaletted(image.Rect(0, 0, max(size, 1), max(size, 1)), color.Palette{theme.Color(theme.ColorNameDisabled)})
+	return image.NewPaletted(image.Rect(0, 0, max(size, 1), max(size, 1)), color.Palette{theme.Color(theme.ColorNameInputBorder)})
 }
 
 func (l *Launcher) modThumbnailImage(modID string, fallbackSize int) image.Image {
