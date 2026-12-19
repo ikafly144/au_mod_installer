@@ -12,6 +12,7 @@ type TappableContainer struct {
 	Content           fyne.CanvasObject
 	OnTapped          func()
 	OnSecondaryTapped func(*fyne.PointEvent)
+	focused           bool
 }
 
 func NewTappableContainer(content fyne.CanvasObject, tapped func()) *TappableContainer {
@@ -57,8 +58,33 @@ func (c *TappableContainer) MouseOut() {
 func (c *TappableContainer) MouseMoved(*desktop.MouseEvent) {
 }
 
+func (c *TappableContainer) FocusGained() {
+	c.focused = true
+	c.Refresh()
+}
+
+func (c *TappableContainer) FocusLost() {
+	c.focused = false
+	c.Refresh()
+}
+
+func (c *TappableContainer) TypedRune(_ rune) {
+}
+
+func (c *TappableContainer) TypedKey(ev *fyne.KeyEvent) {
+	if ev == nil {
+		return
+	}
+	if ev.Name == fyne.KeyReturn || ev.Name == fyne.KeyEnter || ev.Name == fyne.KeySpace {
+		if c.OnTapped != nil {
+			c.OnTapped()
+		}
+	}
+}
+
 // Ensure TappableContainer implements necessary interfaces
 var _ fyne.Widget = (*TappableContainer)(nil)
 var _ fyne.Tappable = (*TappableContainer)(nil)
 var _ fyne.SecondaryTappable = (*TappableContainer)(nil)
+var _ fyne.Focusable = (*TappableContainer)(nil)
 var _ desktop.Hoverable = (*TappableContainer)(nil)

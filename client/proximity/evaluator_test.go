@@ -71,6 +71,56 @@ func TestConfigEncodeDecodeAndTamperRejection(t *testing.T) {
 	assert.Equal(t, uint64(1001), resolvedHost)
 	assert.Equal(t, DefaultRoomConfig(), decodedTampered, "tampered non-host metadata must fall back to defaults")
 
+	// Unmapped host or invalid hostClientID must return defaults and verified=false
+	decodedNoHost, hostUIDZero, okNoHost := DecodeAndVerifyHostConfig(meta, 0, mapper)
+	assert.False(t, okNoHost)
+	assert.Equal(t, uint64(0), hostUIDZero)
+	assert.Equal(t, DefaultRoomConfig(), decodedNoHost)
+
+	decodedUnmapped, hostUIDUnmapped, okUnmapped := DecodeAndVerifyHostConfig(meta, 999, mapper)
+	assert.False(t, okUnmapped)
+	assert.Equal(t, uint64(0), hostUIDUnmapped)
+	assert.Equal(t, DefaultRoomConfig(), decodedUnmapped)
+
+	// DecodeHostConfigFromMember verifies host member metadata and rejects non-host metadata
+	nonHostMembers := []LobbyMemberInfo{
+		{UserID: 1001, Metadata: map[string]string{MemberMetaClientID: "10"}},
+		{UserID: 2002, Metadata: EncodeLobbyMetadata(cfg, 2002)},
+	}
+	nonHostMembers[1].Metadata[MemberMetaClientID] = "20"
+	decMemNoHost, resolvedMemHost, okMemNoHost := DecodeHostConfigFromMember(nonHostMembers, 10, mapper)
+	assert.False(t, okMemNoHost)
+	assert.Equal(t, uint64(1001), resolvedMemHost)
+	assert.Equal(t, DefaultRoomConfig(), decMemNoHost)
+
+	hostMembers := []LobbyMemberInfo{
+		{UserID: 1001, Metadata: EncodeLobbyMetadata(cfg, 1001)},
+		{UserID: 2002, Metadata: map[string]string{MemberMetaClientID: "20"}},
+	}
+	hostMembers[0].Metadata[MemberMetaClientID] = "10"
+	decMemHost, resolvedMemHostOK, okMemHost := DecodeHostConfigFromMember(hostMembers, 10, mapper)
+	assert.True(t, okMemHost)
+	assert.Equal(t, uint64(1001), resolvedMemHostOK)
+	assert.InDelta(t, 8.5, decMemHost.MaxDistance, 0.001)
+	assert.False(t, decMemHost.WallsBlockAudio)
+
+	// NaN / +/-Inf sanitization falls back to DefaultRoomConfig values
+	nanDef := DefaultRoomConfig()
+	nanSanitized := RoomConfig{
+		MinDistance:            float32(math.NaN()),
+		MaxDistance:            float32(math.Inf(1)),
+		RolloffFactor:          float32(math.Inf(-1)),
+		WallAttenuation:        float32(math.NaN()),
+		CameraVolumeScale:      float32(math.Inf(1)),
+		GhostsHearLivingVolume: float32(math.Inf(-1)),
+	}.Sanitize()
+	assert.InDelta(t, nanDef.MinDistance, nanSanitized.MinDistance, 0.001)
+	assert.InDelta(t, nanDef.MaxDistance, nanSanitized.MaxDistance, 0.001)
+	assert.InDelta(t, nanDef.RolloffFactor, nanSanitized.RolloffFactor, 0.001)
+	assert.InDelta(t, nanDef.WallAttenuation, nanSanitized.WallAttenuation, 0.001)
+	assert.InDelta(t, nanDef.CameraVolumeScale, nanSanitized.CameraVolumeScale, 0.001)
+	assert.InDelta(t, nanDef.GhostsHearLivingVolume, nanSanitized.GhostsHearLivingVolume, 0.001)
+
 	// Clamping sanity
 	raw := RoomConfig{
 		MinDistance:            99,
@@ -218,15 +268,17 @@ func TestEvaluatorRulesAndDistances(t *testing.T) {
 		assert.InDelta(t, 0.1, res[2].Pan, 0.001)
 
 		// Mid: (3 - 1) / (5 - 1) = 0.5 -> gain 0.5, pan 3/5 = 0.6
+		assert.Equal(t, uint64(3), res[3].UserID)
 		assert.False(t, res[3].Muted)
 		assert.InDelta(t, 0.5, res[3].Gain, 0.001)
 		assert.InDelta(t, 0.6, res[3].Pan, 0.001)
 
 		// Far: 6.0 >= 5.0 -> muted
+		assert.Equal(t, uint64(4), res[4].UserID)
 		assert.True(t, res[4].Muted)
 		assert.Equal(t, "out_of_range", res[4].Reason)
 
-		// Hysteresis: player 3 moves to 5.1 (within 5.0 + 0.25) while previously unmuted -> stays unmuted!
+		// Hysteresis: player 3 moves to 5.1 (within 5.0 + 0.25) while previously unmuted -> stays unmuted with positive gain!
 		snapMove := &GameSnapshot{
 			Connected: true, Phase: PhaseTasks, LocalClientID: 1,
 			Players: []PlayerState{
@@ -237,8 +289,8 @@ func TestEvaluatorRulesAndDistances(t *testing.T) {
 			},
 		}
 		resHyst := Evaluate(snapMove, 1, parts, mapper, cfg, UserAudioPrefs{}, res)
-		// Note: at d=5.1 > MaxDistance(5.0), t is clamped to 1.0 so gain is 0 for linear curve!
-		// Wait: verify behavior with exponential/hysteresis: when d >= MaxDistance, t=1.0 -> gain=0.
+		assert.False(t, resHyst[3].Muted)
+		assert.Greater(t, resHyst[3].Gain, float32(0))
 		assert.True(t, resHyst[4].Muted)
 	})
 
@@ -323,8 +375,10 @@ func TestEvaluatorRulesAndDistances(t *testing.T) {
 		res := Evaluate(snapMeeting, 1, []uint64{1, 2, 3}, mapper, cfg, UserAudioPrefs{
 			ParticipantVolumes: map[uint64]float32{2: 150},
 		}, nil)
+		assert.Equal(t, uint64(2), res[2].UserID)
 		assert.False(t, res[2].Muted)
 		assert.InDelta(t, 1.5, res[2].Gain, 0.001)
+		assert.Equal(t, uint64(3), res[3].UserID)
 		assert.True(t, res[3].Muted)
 		assert.Equal(t, "dead", res[3].Reason)
 
@@ -408,5 +462,37 @@ func TestProcessPCM16InPlace(t *testing.T) {
 			}
 		}
 		assert.Less(t, peak, int16(3000))
+	})
+
+	t.Run("fade-out block plays before returning mute", func(t *testing.T) {
+		state := &UserDSPState{}
+		audible := []int16{10000, 10000, 10000, 10000}
+		muted := ProcessPCM16InPlace(audible, 2, 48000, ParticipantAudioTarget{Gain: 1.0}, state)
+		assert.False(t, muted)
+
+		fadeOut := []int16{10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000}
+		muted = ProcessPCM16InPlace(fadeOut, 2, 48000, ParticipantAudioTarget{Muted: true, Gain: 0}, state)
+		assert.False(t, muted, "fade-out block must return false so ramp-to-zero samples are played")
+		assert.Greater(t, fadeOut[0], int16(0))
+		assert.Equal(t, int16(0), fadeOut[len(fadeOut)-1])
+
+		nextMuted := []int16{10000, 10000, 10000, 10000}
+		muted = ProcessPCM16InPlace(nextMuted, 2, 48000, ParticipantAudioTarget{Muted: true, Gain: 0}, state)
+		assert.True(t, muted, "subsequent block after fade-out must return true")
+	})
+
+	t.Run("re-muffling after unmuffled silence has no stale LP state", func(t *testing.T) {
+		state := &UserDSPState{}
+		loudMuffled := []int16{20000, 20000, 20000, 20000, 20000, 20000, 20000, 20000}
+		ProcessPCM16InPlace(loudMuffled, 2, 48000, ParticipantAudioTarget{Gain: 1.0, MuffleFactor: 1.0}, state)
+
+		unmuffled := []int16{10000, 10000, 10000, 10000}
+		ProcessPCM16InPlace(unmuffled, 2, 48000, ParticipantAudioTarget{Gain: 1.0, MuffleFactor: 0.0}, state)
+
+		silence := make([]int16, 8)
+		ProcessPCM16InPlace(silence, 2, 48000, ParticipantAudioTarget{Gain: 1.0, MuffleFactor: 1.0}, state)
+		for i, s := range silence {
+			assert.Equal(t, int16(0), s, "sample %d must be zero with no stale LP residue", i)
+		}
 	})
 }

@@ -6,6 +6,7 @@ import "math"
 // It is owned by the real-time audio callback thread for each remote user.
 type UserDSPState struct {
 	Initialized bool
+	LPActive    bool
 	PrevGain    float32
 	PrevPan     float32
 	LPL         float32
@@ -25,6 +26,7 @@ func ProcessPCM16InPlace(samples []int16, channels int, sampleRate int, target P
 	}
 	if target.Muted && (!state.Initialized || state.PrevGain <= 0.0005) {
 		state.PrevGain = 0
+		state.LPActive = false
 		state.Initialized = true
 		return true
 	}
@@ -60,6 +62,8 @@ func ProcessPCM16InPlace(samples []int16, channels int, sampleRate int, target P
 		rc := 1.0 / (2.0 * math.Pi * cutoffHz)
 		dt := 1.0 / float64(sampleRate)
 		alpha = float32(dt / (rc + dt))
+	} else {
+		state.LPActive = false
 	}
 
 	switch channels {
@@ -69,8 +73,13 @@ func ProcessPCM16InPlace(samples []int16, channels int, sampleRate int, target P
 			g := startGain + (targetGain-startGain)*t
 			s := float32(samples[f])
 			if useLP {
-				state.LPL += alpha * (s - state.LPL)
-				s = state.LPL
+				if !state.LPActive {
+					state.LPL = s
+					state.LPActive = true
+				} else {
+					state.LPL += alpha * (s - state.LPL)
+					s = state.LPL
+				}
 			}
 			samples[f] = clampInt16(s * g)
 		}
@@ -87,10 +96,16 @@ func ProcessPCM16InPlace(samples []int16, channels int, sampleRate int, target P
 			sL := float32(samples[idx])
 			sR := float32(samples[idx+1])
 			if useLP {
-				state.LPL += alpha * (sL - state.LPL)
-				state.LPR += alpha * (sR - state.LPR)
-				sL = state.LPL
-				sR = state.LPR
+				if !state.LPActive {
+					state.LPL = sL
+					state.LPR = sR
+					state.LPActive = true
+				} else {
+					state.LPL += alpha * (sL - state.LPL)
+					state.LPR += alpha * (sR - state.LPR)
+					sL = state.LPL
+					sR = state.LPR
+				}
 			}
 			samples[idx] = clampInt16(sL * gainL)
 			samples[idx+1] = clampInt16(sR * gainR)
@@ -108,7 +123,9 @@ func ProcessPCM16InPlace(samples []int16, channels int, sampleRate int, target P
 
 	state.PrevGain = targetGain
 	state.PrevPan = targetPan
-	return target.Muted && targetGain <= 0.0005
+	// Return false so any fade-out samples written into this block are played;
+	// subsequent muted blocks hit the early return above and return true.
+	return false
 }
 
 func clampInt16(v float32) int16 {

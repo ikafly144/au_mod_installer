@@ -46,24 +46,26 @@ type Controller struct {
 
 	// Game / IPC state
 	ipcConnected   bool
+	v2SessionSeen  bool
 	lastSnapshot   *GameSnapshot
 	lastSnapshotAt time.Time
 	legacyRoom     *legacyRoomInfo
 
 	// Active Discord lobby / call state
-	sessionGen         uint64
-	currentSecret      string
-	joiningSecret      string
-	joiningStartedAt   time.Time
-	activeLobbyID      uint64
-	manualDisconnected bool
-	callStartedLobbyID uint64
-	callStartedAt      time.Time
-	callRetryAt        time.Time
-	callFailCount      int
-	missingSnapSince   time.Time
-	lastSentMemberMeta map[string]string
-	lastSentHostCfg    *RoomConfig
+	sessionGen               uint64
+	currentSecret            string
+	joiningSecret            string
+	joiningStartedAt         time.Time
+	activeLobbyID            uint64
+	manualDisconnected       bool
+	manualDisconnectedSecret string
+	callStartedLobbyID       uint64
+	callStartedAt            time.Time
+	callRetryAt              time.Time
+	callFailCount            int
+	missingSnapSince         time.Time
+	lastSentMemberMeta       map[string]string
+	lastSentHostCfg          *RoomConfig
 
 	// Timers / debouncing (timestamps evaluated in ticker or via scheduled timers)
 	roomDetectedAt      time.Time
@@ -71,6 +73,8 @@ type Controller struct {
 	memberMetaDirtyAt   time.Time
 	hostConfigDirtyAt   time.Time
 	pendingHostCfg      *RoomConfig
+	hostCfgGen          uint64
+	hostUpdateInFlight  bool
 	rateLimitUntil      time.Time
 	lastError           string
 	noAudioInputWarning bool
@@ -99,6 +103,7 @@ type Controller struct {
 	voiceCbID        int
 	reconcileCh      chan struct{}
 	forceReconcile   bool
+	ctx              context.Context
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
 }
@@ -136,6 +141,7 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	c.ctx = ctx
 	c.cancel = cancel
 
 	if lobby != nil {
@@ -163,6 +169,11 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 
 // Close stops the evaluation loop and unregisters backend callbacks.
 func (c *Controller) Close() {
+	c.mu.Lock()
+	c.sessionGen++
+	c.joiningSecret = ""
+	c.joiningStartedAt = time.Time{}
+	c.mu.Unlock()
 	if c.cancel != nil {
 		c.cancel()
 	}
@@ -240,22 +251,36 @@ func (c *Controller) SetStereoEnabled(enabled bool) {
 	c.notifyUI(true)
 }
 
-func (c *Controller) inGameRoomLocked() bool {
+func (c *Controller) hasFreshV2Locked(now time.Time) bool {
+	return c.ipcConnected && c.lastSnapshot != nil && now.Sub(c.lastSnapshotAt) <= ipcStaleThreshold
+}
+
+func (c *Controller) inGameRoomLocked(now time.Time) bool {
+	if c.hasFreshV2Locked(now) {
+		return c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != ""
+	}
 	if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
 		return true
 	}
-	if c.legacyRoom != nil && c.legacyRoom.Connected && strings.TrimSpace(c.legacyRoom.LobbyCode) != "" {
+	if !c.v2SessionSeen && c.legacyRoom != nil && c.legacyRoom.Connected && strings.TrimSpace(c.legacyRoom.LobbyCode) != "" {
 		return true
 	}
 	return false
 }
 
-func (c *Controller) isLocalHostLocked() bool {
+func (c *Controller) isLocalHostLocked(now time.Time) bool {
+	if c.hasFreshV2Locked(now) {
+		if !c.lastSnapshot.Connected || strings.TrimSpace(c.lastSnapshot.LobbyCode) == "" {
+			return false
+		}
+		s := c.lastSnapshot
+		return s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
+	}
 	if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
 		s := c.lastSnapshot
 		return s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
 	}
-	if c.legacyRoom != nil && c.legacyRoom.Connected && strings.TrimSpace(c.legacyRoom.LobbyCode) != "" {
+	if !c.v2SessionSeen && c.legacyRoom != nil && c.legacyRoom.Connected && strings.TrimSpace(c.legacyRoom.LobbyCode) != "" {
 		return c.legacyRoom.IsHost
 	}
 	return false
@@ -263,11 +288,12 @@ func (c *Controller) isLocalHostLocked() bool {
 
 // SetDefaultHostConfig updates the local user's preferred RoomConfig used when hosting.
 func (c *Controller) SetDefaultHostConfig(cfg RoomConfig) {
+	now := time.Now()
 	clean := cfg.Sanitize()
 	c.mu.Lock()
 	c.defaultCfg = clean
 	if c.activeLobbyID == 0 {
-		if !c.inGameRoomLocked() || c.isLocalHostLocked() {
+		if !c.inGameRoomLocked(now) || c.isLocalHostLocked(now) {
 			c.activeConfig = clean
 		} else {
 			c.activeConfig = DefaultRoomConfig()
@@ -275,8 +301,9 @@ func (c *Controller) SetDefaultHostConfig(cfg RoomConfig) {
 	} else if c.isLocalHost {
 		c.activeConfig = clean
 		cfgCopy := clean
+		c.hostCfgGen++
 		c.pendingHostCfg = &cfgCopy
-		c.hostConfigDirtyAt = time.Now()
+		c.hostConfigDirtyAt = now
 	}
 	c.mu.Unlock()
 	c.notifyUI(true)
@@ -359,7 +386,9 @@ func (c *Controller) UpdateHostRoomConfig(cfg RoomConfig) {
 	c.mu.Lock()
 	c.defaultCfg = clean
 	c.activeConfig = clean
-	c.pendingHostCfg = &clean
+	cfgCopy := clean
+	c.hostCfgGen++
+	c.pendingHostCfg = &cfgCopy
 	c.hostConfigDirtyAt = time.Now()
 	c.mu.Unlock()
 	c.notifyUI(true)
@@ -370,7 +399,9 @@ func (c *Controller) OnIPCConnectionChanged(connected bool) {
 	c.mu.Lock()
 	changed := c.ipcConnected != connected
 	c.ipcConnected = connected
-	if !connected {
+	if connected {
+		c.v2SessionSeen = true
+	} else {
 		c.lastSnapshot = nil
 		c.resetGhostVisibilityLocked()
 	}
@@ -385,6 +416,8 @@ func (c *Controller) OnGameSnapshot(snap *GameSnapshot) {
 	now := time.Now()
 	c.mu.Lock()
 	c.ipcConnected = true
+	c.v2SessionSeen = true
+	c.legacyRoom = nil
 	if snap != nil {
 		cp := *snap
 		cp.Players = append([]PlayerState(nil), snap.Players...)
@@ -400,7 +433,7 @@ func (c *Controller) OnGameSnapshot(snap *GameSnapshot) {
 			}
 			// Check if local player identity metadata changed.
 			desiredMeta := encodeLocalMemberMeta(&cp)
-			if c.activeLobbyID != 0 && !maps.Equal(c.lastSentMemberMeta, desiredMeta) && c.memberMetaDirtyAt.IsZero() {
+			if c.activeLobbyID != 0 && !memberIdentityMetaEqual(c.lastSentMemberMeta, desiredMeta) && c.memberMetaDirtyAt.IsZero() {
 				c.memberMetaDirtyAt = now
 			}
 		} else if c.disconnectedAt.IsZero() {
@@ -416,7 +449,7 @@ func (c *Controller) OnGameSnapshot(snap *GameSnapshot) {
 func (c *Controller) OnLegacyLobbyInfo(connected bool, lobbyCode, serverIP string, serverPort int, matchMakerIP string, matchMakerPort int, gameState string, isHost bool) {
 	now := time.Now()
 	c.mu.Lock()
-	if c.ipcConnected && c.lastSnapshot != nil && now.Sub(c.lastSnapshotAt) < ipcStaleThreshold {
+	if c.v2SessionSeen {
 		c.mu.Unlock()
 		return
 	}
@@ -446,9 +479,14 @@ func (c *Controller) OnLegacyLobbyInfo(connected bool, lobbyCode, serverIP strin
 func (c *Controller) OnGameExited() {
 	c.mu.Lock()
 	c.ipcConnected = false
+	c.v2SessionSeen = false
 	c.lastSnapshot = nil
 	c.legacyRoom = nil
 	c.manualDisconnected = false
+	c.manualDisconnectedSecret = ""
+	c.pendingHostCfg = nil
+	c.hostConfigDirtyAt = time.Time{}
+	c.hostUpdateInFlight = false
 	c.roomDetectedAt = time.Time{}
 	c.disconnectedAt = time.Time{}
 	c.resetGhostVisibilityLocked()
@@ -502,6 +540,7 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 func (c *Controller) ManualJoin() {
 	c.mu.Lock()
 	c.manualDisconnected = false
+	c.manualDisconnectedSecret = ""
 	c.rateLimitUntil = time.Time{}
 	c.callRetryAt = time.Time{}
 	c.callFailCount = 0
@@ -515,8 +554,14 @@ func (c *Controller) ManualJoin() {
 // ManualLeave manually disconnects from the Discord voice call and lobby until ManualJoin is pressed
 // or the player joins a new Among Us room.
 func (c *Controller) ManualLeave() {
+	now := time.Now()
 	c.mu.Lock()
+	secret := c.currentSecret
+	if secret == "" && c.lobby != nil {
+		secret, _, _, _, _ = c.desiredRoomSessionLocked(now)
+	}
 	c.manualDisconnected = true
+	c.manualDisconnectedSecret = secret
 	c.lastError = ""
 	c.callRetryAt = time.Time{}
 	c.callFailCount = 0
@@ -574,9 +619,10 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	enabled := c.enabled
 	autoJoin := c.autoJoin
 	manualDisc := c.manualDisconnected
+	manualDiscSecret := c.manualDisconnectedSecret
 	loggedIn := c.lobby.IsLoggedIn()
 	clientReady := c.lobby.IsClientReady()
-	secret, lobbyMeta, memberMeta, isHost, hasReadyIDs := c.desiredRoomSessionLocked()
+	secret, lobbyMeta, memberMeta, isHost, hasReadyIDs := c.desiredRoomSessionLocked(now)
 	activeLobbyID := c.activeLobbyID
 	currentSecret := c.currentSecret
 	joiningSecret := c.joiningSecret
@@ -586,6 +632,8 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	memberMetaDirtyAt := c.memberMetaDirtyAt
 	hostConfigDirtyAt := c.hostConfigDirtyAt
 	pendingHostCfg := c.pendingHostCfg
+	hostCfgGen := c.hostCfgGen
+	hostUpdateInFlight := c.hostUpdateInFlight
 	lastSentMemberMeta := maps.Clone(c.lastSentMemberMeta)
 	defaultCfg := c.defaultCfg
 	var cachedLobbyMeta map[string]string
@@ -613,13 +661,16 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	}
 
 	// Switched to a different Among Us lobby: reset manualDisconnected and leave previous lobby.
-	if currentSecret != "" && currentSecret != secret {
+	if (currentSecret != "" && currentSecret != secret) || (manualDisc && manualDiscSecret != "" && manualDiscSecret != secret) {
 		c.mu.Lock()
 		c.manualDisconnected = false
+		c.manualDisconnectedSecret = ""
 		c.lastSentMemberMeta = nil
 		c.lastSentHostCfg = nil
 		c.mu.Unlock()
-		c.leaveActiveLobbyAndCall()
+		if activeLobbyID != 0 {
+			c.leaveActiveLobbyAndCall()
+		}
 		manualDisc = false
 		activeLobbyID = 0
 	}
@@ -683,8 +734,11 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 				return
 			}
 			if c.sessionGen != joinGen || !c.enabled || c.manualDisconnected {
+				shouldLeave := c.activeLobbyID != lobbyID
 				c.mu.Unlock()
-				c.lobby.LeaveProximityLobby(lobbyID, nil)
+				if shouldLeave {
+					c.leaveLobbyWithRetry(lobbyID, 2)
+				}
 				c.notifyUI(true)
 				return
 			}
@@ -698,7 +752,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			c.lastSentMemberMeta = maps.Clone(memberMeta)
 			if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
 				latestMeta := encodeLocalMemberMeta(c.lastSnapshot)
-				if !maps.Equal(c.lastSentMemberMeta, latestMeta) {
+				if !memberIdentityMetaEqual(c.lastSentMemberMeta, latestMeta) {
 					c.memberMetaDirtyAt = time.Now().Add(-memberMetaDebounce)
 				} else {
 					c.memberMetaDirtyAt = time.Time{}
@@ -810,7 +864,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	}
 
 	// Ensure member metadata dirty timer is armed if local identity appeared or changed after join.
-	if !maps.Equal(lastSentMemberMeta, memberMeta) && memberMetaDirtyAt.IsZero() {
+	if !memberIdentityMetaEqual(lastSentMemberMeta, memberMeta) && memberMetaDirtyAt.IsZero() {
 		if lastSentMemberMeta[MemberMetaClientID] == "" && memberMeta[MemberMetaClientID] != "" {
 			memberMetaDirtyAt = now.Add(-memberMetaDebounce)
 		} else {
@@ -824,15 +878,16 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	}
 
 	// Debounced metadata sync if local player identity settled or host changed room rules.
-	// CreateOrJoinLobbyWithMetadata overwrites both lobby and member metadata on every call,
-	// so always pass full memberMeta and preserve lobbyMeta.
-	needMemberUpdate := !memberMetaDirtyAt.IsZero() && now.Sub(memberMetaDirtyAt) >= memberMetaDebounce && !maps.Equal(lastSentMemberMeta, memberMeta)
-	needHostUpdate := isHost && pendingHostCfg != nil && !hostConfigDirtyAt.IsZero() && now.Sub(hostConfigDirtyAt) >= hostConfigDebounce
+	// Host RoomConfig is written to BOTH lobbyMeta and the host's memberMeta so non-host
+	// CreateOrJoinLobbyWithMetadata calls can never clear or roll back the host's rules.
+	needMemberUpdate := !memberMetaDirtyAt.IsZero() && now.Sub(memberMetaDirtyAt) >= memberMetaDebounce && !memberIdentityMetaEqual(lastSentMemberMeta, memberMeta)
+	needHostUpdate := isHost && !hostUpdateInFlight && pendingHostCfg != nil && !hostConfigDirtyAt.IsZero() && now.Sub(hostConfigDirtyAt) >= hostConfigDebounce
 
 	if needMemberUpdate || needHostUpdate {
 		updMemberMeta := maps.Clone(memberMeta)
 		var updLobbyMeta map[string]string
 		var updatedHostCfg *RoomConfig
+		var sendHostGen uint64
 		if isHost {
 			cfgToSend := defaultCfg
 			if pendingHostCfg != nil {
@@ -840,6 +895,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			}
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				updLobbyMeta = EncodeLobbyMetadata(cfgToSend, uid)
+				updMemberMeta = mergeHostMetaIntoMemberMeta(updMemberMeta, updLobbyMeta)
 				cfgCopy := cfgToSend
 				updatedHostCfg = &cfgCopy
 			}
@@ -847,19 +903,30 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			updLobbyMeta = cachedLobbyMeta
 		}
 		c.mu.Lock()
-		c.memberMetaDirtyAt = time.Time{}
+		if needMemberUpdate {
+			c.memberMetaDirtyAt = time.Time{}
+		}
 		if needHostUpdate {
-			c.hostConfigDirtyAt = time.Time{}
-			c.pendingHostCfg = nil
+			c.hostUpdateInFlight = true
+			sendHostGen = hostCfgGen
 		}
 		c.mu.Unlock()
 
 		c.lobby.UpdateProximityLobbyMetadata(activeLobbyID, secret, updLobbyMeta, updMemberMeta, func(err error) {
 			c.mu.Lock()
+			if needHostUpdate {
+				c.hostUpdateInFlight = false
+			}
 			if err != nil {
 				c.lastError = err.Error()
 				if errors.Is(err, ErrRateLimited) {
 					c.rateLimitUntil = time.Now().Add(rateLimitBackoff)
+				}
+				if needMemberUpdate && c.memberMetaDirtyAt.IsZero() {
+					c.memberMetaDirtyAt = time.Now()
+				}
+				if needHostUpdate && c.pendingHostCfg != nil {
+					c.hostConfigDirtyAt = time.Now()
 				}
 			} else {
 				if updMemberMeta != nil {
@@ -868,6 +935,10 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 				if needHostUpdate && updatedHostCfg != nil {
 					cfgCopy := *updatedHostCfg
 					c.lastSentHostCfg = &cfgCopy
+					if c.hostCfgGen == sendHostGen {
+						c.pendingHostCfg = nil
+						c.hostConfigDirtyAt = time.Time{}
+					}
 				}
 			}
 			c.mu.Unlock()
@@ -876,7 +947,25 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	}
 }
 
-func (c *Controller) desiredRoomSessionLocked() (secret string, lobbyMeta, memberMeta map[string]string, isHost bool, hasReadyIDs bool) {
+func (c *Controller) desiredRoomSessionLocked(now time.Time) (secret string, lobbyMeta, memberMeta map[string]string, isHost bool, hasReadyIDs bool) {
+	if c.hasFreshV2Locked(now) {
+		if !c.lastSnapshot.Connected || strings.TrimSpace(c.lastSnapshot.LobbyCode) == "" {
+			return "", nil, nil, false, false
+		}
+		s := c.lastSnapshot
+		secret = ComputeLobbySecret(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
+		isHost = s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
+		memberMeta = encodeLocalMemberMeta(s)
+		hasReadyIDs = s.LocalClientID > 0 && s.LocalPlayerID >= 0
+		if isHost && c.lobby.IsClientReady() {
+			if uid, ok := c.lobby.CurrentUserID(); ok {
+				lobbyMeta = EncodeLobbyMetadata(c.defaultCfg, uid)
+				memberMeta = mergeHostMetaIntoMemberMeta(memberMeta, lobbyMeta)
+			}
+		}
+		return secret, lobbyMeta, memberMeta, isHost, hasReadyIDs
+	}
+
 	if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
 		s := c.lastSnapshot
 		secret = ComputeLobbySecret(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
@@ -886,12 +975,13 @@ func (c *Controller) desiredRoomSessionLocked() (secret string, lobbyMeta, membe
 		if isHost && c.lobby.IsClientReady() {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				lobbyMeta = EncodeLobbyMetadata(c.defaultCfg, uid)
+				memberMeta = mergeHostMetaIntoMemberMeta(memberMeta, lobbyMeta)
 			}
 		}
 		return secret, lobbyMeta, memberMeta, isHost, hasReadyIDs
 	}
 
-	if c.legacyRoom != nil && c.legacyRoom.Connected && strings.TrimSpace(c.legacyRoom.LobbyCode) != "" {
+	if !c.v2SessionSeen && c.legacyRoom != nil && c.legacyRoom.Connected && strings.TrimSpace(c.legacyRoom.LobbyCode) != "" {
 		r := c.legacyRoom
 		secret = ComputeLobbySecret(r.MatchMakerIP, r.MatchMakerPort, r.ServerIP, r.ServerPort, r.LobbyCode)
 		isHost = r.IsHost
@@ -899,11 +989,34 @@ func (c *Controller) desiredRoomSessionLocked() (secret string, lobbyMeta, membe
 		if isHost && c.lobby.IsClientReady() {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				lobbyMeta = EncodeLobbyMetadata(c.defaultCfg, uid)
+				memberMeta = mergeHostMetaIntoMemberMeta(memberMeta, lobbyMeta)
 			}
 		}
 		return secret, lobbyMeta, memberMeta, isHost, hasReadyIDs
 	}
 	return "", nil, nil, false, false
+}
+
+func mergeHostMetaIntoMemberMeta(memberMeta, hostMeta map[string]string) map[string]string {
+	if len(hostMeta) == 0 {
+		return memberMeta
+	}
+	out := maps.Clone(memberMeta)
+	if out == nil {
+		out = make(map[string]string, 3)
+	}
+	for _, k := range []string{MetaKeyVersion, MetaKeyHostUID, MetaKeyRoomConfig} {
+		if v, ok := hostMeta[k]; ok && v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func memberIdentityMetaEqual(a, b map[string]string) bool {
+	return a[MemberMetaClientID] == b[MemberMetaClientID] &&
+		a[MemberMetaPlayerID] == b[MemberMetaPlayerID] &&
+		a[MemberMetaPlayerName] == b[MemberMetaPlayerName]
 }
 
 func localHintFromSnapshot(snap *GameSnapshot) (clientID, playerID int, name string) {
@@ -935,6 +1048,35 @@ func encodeLocalMemberMeta(snap *GameSnapshot) map[string]string {
 	return EncodeMemberMetadata(cid, pid, name)
 }
 
+func (c *Controller) leaveLobbyWithRetry(lobbyID uint64, retriesLeft int) {
+	if c.lobby == nil || lobbyID == 0 {
+		return
+	}
+	c.lobby.LeaveProximityLobby(lobbyID, func(err error) {
+		if err == nil {
+			return
+		}
+		c.mu.Lock()
+		stillDifferent := c.activeLobbyID != lobbyID
+		if stillDifferent {
+			c.lastError = err.Error()
+		}
+		ctx := c.ctx
+		c.mu.Unlock()
+		if stillDifferent && retriesLeft > 0 && (ctx == nil || ctx.Err() == nil) {
+			time.AfterFunc(2*time.Second, func() {
+				c.mu.Lock()
+				shouldRetry := c.activeLobbyID != lobbyID && (c.ctx == nil || c.ctx.Err() == nil)
+				c.mu.Unlock()
+				if shouldRetry {
+					c.leaveLobbyWithRetry(lobbyID, retriesLeft-1)
+				}
+			})
+		}
+		c.notifyUI(true)
+	})
+}
+
 func (c *Controller) leaveActiveLobbyAndCall() {
 	c.mu.Lock()
 	lobbyID := c.activeLobbyID
@@ -953,7 +1095,6 @@ func (c *Controller) leaveActiveLobbyAndCall() {
 	c.lastSentHostCfg = nil
 	c.cachedSnapshot = nil
 	c.prevTargets = make(map[uint64]ParticipantAudioTarget)
-	c.resetGhostVisibilityLocked()
 	c.mu.Unlock()
 
 	endCallLobbyID := callLobbyID
@@ -964,7 +1105,7 @@ func (c *Controller) leaveActiveLobbyAndCall() {
 		_ = c.voice.EndCall(endCallLobbyID)
 	}
 	if c.lobby != nil && lobbyID != 0 {
-		c.lobby.LeaveProximityLobby(lobbyID, nil)
+		c.leaveLobbyWithRetry(lobbyID, 2)
 	}
 }
 
@@ -1028,10 +1169,12 @@ func (c *Controller) evaluateStep(now time.Time) {
 	}
 
 	c.mu.Lock()
+	evalGen := c.sessionGen
 	lobbyID := c.activeLobbyID
 	snap := c.lastSnapshot
 	snapAt := c.lastSnapshotAt
 	ipcConn := c.ipcConnected
+	v2Seen := c.v2SessionSeen
 	defaultCfg := c.defaultCfg
 	stereoEnabled := c.stereoEnabled
 	prefs := UserAudioPrefs{
@@ -1062,7 +1205,7 @@ func (c *Controller) evaluateStep(now time.Time) {
 	if evalSnap != nil {
 		hostClientID = evalSnap.HostClientID
 		isLocalHost = evalSnap.HostClientID > 0 && evalSnap.LocalClientID > 0 && evalSnap.HostClientID == evalSnap.LocalClientID
-	} else {
+	} else if !v2Seen {
 		c.mu.Lock()
 		if c.legacyRoom != nil {
 			isLocalHost = c.legacyRoom.IsHost
@@ -1075,9 +1218,12 @@ func (c *Controller) evaluateStep(now time.Time) {
 	if isLocalHost {
 		activeCfg = defaultCfg
 		hostVerified = true
-	} else if parsedCfg, _, verified := DecodeAndVerifyHostConfig(lobbySnap.Metadata, hostClientID, c.mapper); len(lobbySnap.Metadata) > 0 && lobbySnap.Metadata[MetaKeyRoomConfig] != "" {
+	} else if parsedCfg, _, verified := DecodeHostConfigFromMember(lobbySnap.Members, hostClientID, c.mapper); verified {
 		activeCfg = parsedCfg
-		hostVerified = verified
+		hostVerified = true
+	} else if parsedCfg, _, verified := DecodeAndVerifyHostConfig(lobbySnap.Metadata, hostClientID, c.mapper); verified {
+		activeCfg = parsedCfg
+		hostVerified = true
 	}
 
 	localUID, _ := c.lobby.CurrentUserID()
@@ -1110,7 +1256,7 @@ func (c *Controller) evaluateStep(now time.Time) {
 		}
 	}
 
-	targets := Evaluate(evalSnap, localUID, voiceParticipants, c.mapper, activeCfg, prefs, prev)
+	targets := evaluate(evalSnap, localUID, voiceParticipants, c.mapper, activeCfg, prefs, prev, !v2Seen)
 	if !stereoEnabled {
 		for uid, target := range targets {
 			if target.Pan != 0 {
@@ -1119,15 +1265,20 @@ func (c *Controller) evaluateStep(now time.Time) {
 			}
 		}
 	}
-	c.voice.ApplyTargets(targets)
 
 	c.mu.Lock()
+	if c.sessionGen != evalGen || c.activeLobbyID != lobbyID {
+		c.mu.Unlock()
+		return
+	}
 	c.prevTargets = targets
 	c.activeConfig = activeCfg
 	c.hostVerified = hostVerified
 	c.isLocalHost = isLocalHost
 	c.cachedSnapshot = lobbySnap
 	c.mu.Unlock()
+
+	c.voice.ApplyTargets(targets)
 }
 
 // SnapshotViewState returns a consistent read-only ViewState for UI rendering.
@@ -1138,6 +1289,8 @@ func (c *Controller) SnapshotViewState() ViewState {
 	autoJoin := c.autoJoin
 	stereoEnabled := c.stereoEnabled
 	ipcConnected := c.ipcConnected
+	v2Seen := c.v2SessionSeen
+	hasFreshV2 := c.hasFreshV2Locked(now)
 	snap := c.lastSnapshot
 	snapAt := c.lastSnapshotAt
 	legacy := c.legacyRoom
@@ -1156,7 +1309,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	lobbySnap := c.cachedSnapshot
 	targets := maps.Clone(c.prevTargets)
 	revealedDead := maps.Clone(c.revealedDeadPlayers)
-	inGameHost := c.isLocalHostLocked()
+	inGameHost := c.isLocalHostLocked(now)
 	prefs := UserAudioPrefs{
 		ParticipantVolumes: maps.Clone(c.userPrefs.ParticipantVolumes),
 		LocalMuted:         maps.Clone(c.userPrefs.LocalMuted),
@@ -1184,12 +1337,19 @@ func (c *Controller) SnapshotViewState() ViewState {
 	if c.lobby != nil {
 		vs.DiscordLoggedIn = c.lobby.IsLoggedIn()
 	}
-	if snap != nil && snap.Connected && strings.TrimSpace(snap.LobbyCode) != "" {
+	if hasFreshV2 {
+		if snap.Connected && strings.TrimSpace(snap.LobbyCode) != "" {
+			vs.InGameRoom = true
+			vs.LobbyCode = snap.LobbyCode
+			vs.Phase = snap.Phase
+			vs.CommsSabotaged = snap.CommsSabotaged
+		}
+	} else if snap != nil && snap.Connected && strings.TrimSpace(snap.LobbyCode) != "" {
 		vs.InGameRoom = true
 		vs.LobbyCode = snap.LobbyCode
 		vs.Phase = snap.Phase
 		vs.CommsSabotaged = snap.CommsSabotaged
-	} else if legacy != nil && legacy.Connected && strings.TrimSpace(legacy.LobbyCode) != "" {
+	} else if !v2Seen && legacy != nil && legacy.Connected && strings.TrimSpace(legacy.LobbyCode) != "" {
 		vs.InGameRoom = true
 		vs.LobbyCode = legacy.LobbyCode
 		if strings.EqualFold(legacy.GameState, "Started") {
@@ -1236,18 +1396,18 @@ func (c *Controller) SnapshotViewState() ViewState {
 	if c.lobby != nil && c.lobby.IsLoggedIn() {
 		localUID, _ = c.lobby.CurrentUserID()
 	}
-	if localUID != 0 && snap != nil {
-		cid, pid, name := localHintFromSnapshot(snap)
-		c.mapper.SetLocalHint(localUID, cid, pid, name)
-	} else {
-		c.mapper.SetLocalHint(0, 0, -1, "")
-	}
-
 	var linked map[uint64]*PlayerState
 	var unlinked []PlayerState
 	var localPlayer *PlayerState
 	if snap != nil && c.mapper != nil {
-		linked, unlinked = c.mapper.Resolve(snap.Players)
+		var cid, pid int
+		var name string
+		if localUID != 0 {
+			cid, pid, name = localHintFromSnapshot(snap)
+		} else {
+			pid = -1
+		}
+		linked, unlinked = c.mapper.ResolveReadOnly(snap.Players, localUID, cid, pid, name)
 		localPlayer = findLocalPlayer(snap, localUID, linked)
 	}
 	if lobbyID != 0 {
@@ -1423,6 +1583,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 	autoJoin := c.autoJoin
 	stereoEnabled := c.stereoEnabled
 	ipcConnected := c.ipcConnected
+	v2Seen := c.v2SessionSeen
 	snap := c.lastSnapshot
 	snapAt := c.lastSnapshotAt
 	legacy := c.legacyRoom
@@ -1505,7 +1666,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 		if snap.Connected && strings.TrimSpace(snap.LobbyCode) != "" {
 			ds.InGameRoom = true
 		}
-	} else if legacy != nil && legacy.Connected && strings.TrimSpace(legacy.LobbyCode) != "" {
+	} else if !v2Seen && legacy != nil && legacy.Connected && strings.TrimSpace(legacy.LobbyCode) != "" {
 		ds.LobbySecretKey = FormatLobbyEndpointTag(legacy.MatchMakerIP, legacy.MatchMakerPort, legacy.ServerIP, legacy.ServerPort, legacy.LobbyCode)
 		ds.InGameRoom = true
 		ds.LobbyCode = legacy.LobbyCode
@@ -1537,14 +1698,18 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 		}
 	}
 
-	if ds.DiscordLoggedIn && ds.LocalDiscordUID != 0 && snap != nil {
-		cid, pid, name := localHintFromSnapshot(snap)
-		c.mapper.SetLocalHint(ds.LocalDiscordUID, cid, pid, name)
-	}
-
 	var linked map[uint64]*PlayerState
 	if snap != nil && c.mapper != nil {
-		linked, ds.UnlinkedPlayers = c.mapper.Resolve(snap.Players)
+		var diagLocalUID uint64
+		var cid, pid int
+		var name string
+		if ds.DiscordLoggedIn && ds.LocalDiscordUID != 0 {
+			diagLocalUID = ds.LocalDiscordUID
+			cid, pid, name = localHintFromSnapshot(snap)
+		} else {
+			pid = -1
+		}
+		linked, ds.UnlinkedPlayers = c.mapper.ResolveReadOnly(snap.Players, diagLocalUID, cid, pid, name)
 	}
 
 	var matchingCallParticipants []uint64

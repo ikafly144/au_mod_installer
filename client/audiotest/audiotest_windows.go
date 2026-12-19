@@ -142,13 +142,16 @@ func openWASAPIDevice(enum unsafe.Pointer, dataFlow uint32, deviceID string) (un
 	vtbl := (*comObject)(enum).vtbl
 	trimmed := strings.TrimSpace(deviceID)
 	if trimmed != "" && !strings.EqualFold(trimmed, "default") {
-		if ptr, err := windows.UTF16PtrFromString(trimmed); err == nil {
-			var dev unsafe.Pointer
-			hr, _, _ := syscall.SyscallN(vtbl[5], uintptr(enum), uintptr(unsafe.Pointer(ptr)), uintptr(unsafe.Pointer(&dev)))
-			if !hrFailed(hr) && dev != nil {
-				return dev, nil
-			}
+		ptr, err := windows.UTF16PtrFromString(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid audio device id %q: %w", trimmed, err)
 		}
+		var dev unsafe.Pointer
+		hr, _, _ := syscall.SyscallN(vtbl[5], uintptr(enum), uintptr(unsafe.Pointer(ptr)), uintptr(unsafe.Pointer(&dev)))
+		if hrFailed(hr) || dev == nil {
+			return nil, hrError("IMMDeviceEnumerator.GetDevice", hr)
+		}
+		return dev, nil
 	}
 
 	var dev unsafe.Pointer
@@ -443,14 +446,14 @@ func (t *Tester) StartMicTest(
 					uintptr(unsafe.Pointer(&devPos)),
 					uintptr(unsafe.Pointer(&qpcPos)),
 				)
-				if uint32(hr) == audclntSBufferEmpty || numFrames == 0 {
-					break
-				}
 				if hrFailed(hr) {
 					if onError != nil {
 						onError(hrError("IAudioCaptureClient.GetBuffer", hr))
 					}
 					return
+				}
+				if uint32(hr) == audclntSBufferEmpty || numFrames == 0 {
+					break
 				}
 
 				if flags&audclntBufferFlagsSilent != 0 || dataPtr == nil {
@@ -511,6 +514,17 @@ func (t *Tester) StartMicTest(
 				if avail == 0 {
 					continue
 				}
+				var dstPtr *byte
+				hr, _, _ := syscall.SyscallN(renVtbl[3], uintptr(renderSvc), uintptr(avail), uintptr(unsafe.Pointer(&dstPtr)))
+				if hrFailed(hr) {
+					if onError != nil {
+						onError(hrError("IAudioRenderClient.GetBuffer", hr))
+					}
+					return
+				}
+				if dstPtr == nil {
+					continue
+				}
 				if cap(monoScratch) < int(avail) {
 					monoScratch = make([]int16, avail)
 				}
@@ -520,11 +534,6 @@ func (t *Tester) StartMicTest(
 					clear(buf[readN:])
 				}
 
-				var dstPtr *byte
-				hr, _, _ := syscall.SyscallN(renVtbl[3], uintptr(renderSvc), uintptr(avail), uintptr(unsafe.Pointer(&dstPtr)))
-				if hrFailed(hr) || dstPtr == nil {
-					continue
-				}
 				dst := unsafe.Slice((*int16)(unsafe.Pointer(dstPtr)), int(avail)*2)
 				g := float64(outGain)
 				for i, s := range buf {
@@ -532,7 +541,13 @@ func (t *Tester) StartMicTest(
 					dst[i*2] = v
 					dst[i*2+1] = v
 				}
-				_, _, _ = syscall.SyscallN(renVtbl[4], uintptr(renderSvc), uintptr(avail), 0)
+				hr, _, _ = syscall.SyscallN(renVtbl[4], uintptr(renderSvc), uintptr(avail), 0)
+				if hrFailed(hr) {
+					if onError != nil {
+						onError(hrError("IAudioRenderClient.ReleaseBuffer", hr))
+					}
+					return
+				}
 			}
 		}
 	}()
@@ -559,10 +574,17 @@ func (t *Tester) StopMicTest() {
 	}
 }
 
-// PlayTestTone plays a gentle stereo chime through outputDeviceID asynchronously.
+// PlayTestTone plays a gentle stereo chime through outputDeviceID and waits until playback
+// finishes, ctx is cancelled, or a device error occurs.
 // Any previously playing test tone is cancelled first.
-func (t *Tester) PlayTestTone(outputDeviceID string, outputVolPct float32) error {
+func (t *Tester) PlayTestTone(ctx context.Context, outputDeviceID string, outputVolPct float32) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	t.stopTestTone()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	volScale := outputVolPct / 100.0
 	pcm := GenerateTestChimePCM16(SampleRate, volScale)
@@ -571,9 +593,9 @@ func (t *Tester) PlayTestTone(outputDeviceID string, outputVolPct float32) error
 		return nil
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	playCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	ready := make(chan error, 1)
+	resultCh := make(chan error, 1)
 
 	t.mu.Lock()
 	t.toneCancel = cancel
@@ -581,7 +603,9 @@ func (t *Tester) PlayTestTone(outputDeviceID string, outputVolPct float32) error
 	t.mu.Unlock()
 
 	go func() {
+		var playErr error
 		defer func() {
+			resultCh <- playErr
 			close(done)
 			t.mu.Lock()
 			if t.toneDone == done {
@@ -596,7 +620,7 @@ func (t *Tester) PlayTestTone(outputDeviceID string, outputVolPct float32) error
 
 		shouldUninit, err := initCOMThread()
 		if err != nil {
-			ready <- err
+			playErr = err
 			return
 		}
 		if shouldUninit {
@@ -605,39 +629,37 @@ func (t *Tester) PlayTestTone(outputDeviceID string, outputVolPct float32) error
 
 		enum, err := createDeviceEnumerator()
 		if err != nil {
-			ready <- err
+			playErr = err
 			return
 		}
 		defer comRelease(enum)
 
 		outDev, err := openWASAPIDevice(enum, eRender, outputDeviceID)
 		if err != nil {
-			ready <- err
+			playErr = err
 			return
 		}
 		defer comRelease(outDev)
 
 		outClient, err := activateAudioClient(outDev)
 		if err != nil {
-			ready <- err
+			playErr = err
 			return
 		}
 		defer comRelease(outClient)
 
 		renderSvc, bufFrames, err := initAudioClient(outClient, 2, &iidIAudioRenderClient)
 		if err != nil {
-			ready <- err
+			playErr = err
 			return
 		}
 		defer comRelease(renderSvc)
 
 		if err := audioClientStart(outClient); err != nil {
-			ready <- err
+			playErr = err
 			return
 		}
 		defer audioClientStop(outClient)
-
-		ready <- nil
 
 		renVtbl := (*comObject)(renderSvc).vtbl
 		cursor := 0
@@ -646,12 +668,14 @@ func (t *Tester) PlayTestTone(outputDeviceID string, outputVolPct float32) error
 
 		for cursor < totalFrames {
 			select {
-			case <-ctx.Done():
+			case <-playCtx.Done():
+				playErr = playCtx.Err()
 				return
 			case <-ticker.C:
 			}
 			padding, err := audioClientCurrentPadding(outClient)
 			if err != nil {
+				playErr = err
 				return
 			}
 			if padding >= bufFrames {
@@ -665,35 +689,46 @@ func (t *Tester) PlayTestTone(outputDeviceID string, outputVolPct float32) error
 			}
 			var dstPtr *byte
 			hr, _, _ := syscall.SyscallN(renVtbl[3], uintptr(renderSvc), uintptr(writeFrames), uintptr(unsafe.Pointer(&dstPtr)))
-			if hrFailed(hr) || dstPtr == nil {
+			if hrFailed(hr) {
+				playErr = hrError("IAudioRenderClient.GetBuffer", hr)
+				return
+			}
+			if dstPtr == nil {
 				continue
 			}
 			dst := unsafe.Slice((*int16)(unsafe.Pointer(dstPtr)), writeFrames*2)
 			copy(dst, pcm[cursor*2:(cursor+writeFrames)*2])
 			cursor += writeFrames
-			_, _, _ = syscall.SyscallN(renVtbl[4], uintptr(renderSvc), uintptr(writeFrames), 0)
+			hr, _, _ = syscall.SyscallN(renVtbl[4], uintptr(renderSvc), uintptr(writeFrames), 0)
+			if hrFailed(hr) {
+				playErr = hrError("IAudioRenderClient.ReleaseBuffer", hr)
+				return
+			}
 		}
 
 		// Wait until buffered audio finishes playing.
 		for {
 			select {
-			case <-ctx.Done():
+			case <-playCtx.Done():
+				playErr = playCtx.Err()
 				return
 			case <-ticker.C:
 			}
 			padding, err := audioClientCurrentPadding(outClient)
-			if err != nil || padding == 0 {
+			if err != nil {
+				playErr = err
+				return
+			}
+			if padding == 0 {
 				return
 			}
 		}
 	}()
 
-	if err := <-ready; err != nil {
-		cancel()
-		<-done
-		return err
-	}
-	return nil
+	err := <-resultCh
+	cancel()
+	<-done
+	return err
 }
 
 func (t *Tester) stopTestTone() {

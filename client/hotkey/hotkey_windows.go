@@ -15,11 +15,13 @@ const pollInterval = 20 * time.Millisecond
 
 // Manager polls Windows global key state at 50Hz without hooking/blocking Among Us input.
 type Manager struct {
-	mu      sync.Mutex
-	cfg     Config
-	tracker StateTracker
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	notifyMu sync.Mutex
+	mu       sync.Mutex
+	cfg      Config
+	cfgGen   uint64
+	tracker  StateTracker
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 // NewManager creates and starts a global hotkey Manager.
@@ -34,9 +36,13 @@ func NewManager(cfg Config) *Manager {
 
 // UpdateConfig updates bindings and callbacks live.
 func (m *Manager) UpdateConfig(cfg Config) {
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+
 	m.mu.Lock()
 	wasPTT := m.tracker.prevPTT
 	onPTT := m.cfg.OnPTTChanged
+	m.cfgGen++
 	m.cfg = cfg
 	m.tracker = StateTracker{}
 	m.mu.Unlock()
@@ -70,16 +76,24 @@ func (m *Manager) loop(ctx context.Context) {
 }
 
 func (m *Manager) pollOnce() {
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+
 	m.mu.Lock()
 	cfg := m.cfg
+	gen := m.cfgGen
 	mods := readModifiers()
 	muteDown := !cfg.ToggleMute.IsEmpty() && MatchesToggle(cfg.ToggleMute, mods, isVKDown(cfg.ToggleMute.VK))
 	deafDown := !cfg.ToggleDeafen.IsEmpty() && MatchesToggle(cfg.ToggleDeafen, mods, isVKDown(cfg.ToggleDeafen.VK))
 	pttDown := !cfg.PushToTalk.IsEmpty() && MatchesHold(cfg.PushToTalk, mods, isVKDown(cfg.PushToTalk.VK))
 
 	fireMute, fireDeaf, pttChanged, pttActive := m.tracker.Update(muteDown, deafDown, pttDown)
+	stale := m.cfgGen != gen
 	m.mu.Unlock()
 
+	if stale {
+		return
+	}
 	if fireMute && cfg.OnToggleMute != nil {
 		cfg.OnToggleMute()
 	}

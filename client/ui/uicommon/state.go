@@ -164,6 +164,8 @@ type State struct {
 	ProximitySimEnabled bool
 	voiceCleanupMu      sync.Mutex
 	voiceCleanups       []func()
+	voiceTestStopMu     sync.Mutex
+	voiceTestStoppers   []func()
 
 	ModInstalledInfo *widget.Label
 	InstallSelect    *widget.Select
@@ -216,6 +218,26 @@ func (s *State) RegisterVoiceCleanup(fn func()) {
 	s.voiceCleanupMu.Lock()
 	s.voiceCleanups = append(s.voiceCleanups, fn)
 	s.voiceCleanupMu.Unlock()
+}
+
+// RegisterVoiceTestStopper registers a callback invoked when voice settings leave view or hide to tray.
+func (s *State) RegisterVoiceTestStopper(fn func()) {
+	if fn == nil {
+		return
+	}
+	s.voiceTestStopMu.Lock()
+	s.voiceTestStoppers = append(s.voiceTestStoppers, fn)
+	s.voiceTestStopMu.Unlock()
+}
+
+// StopVoiceTests stops any active device tests without affecting active Discord voice calls.
+func (s *State) StopVoiceTests() {
+	s.voiceTestStopMu.Lock()
+	stoppers := append([]func(){}, s.voiceTestStoppers...)
+	s.voiceTestStopMu.Unlock()
+	for _, fn := range stoppers {
+		fn()
+	}
 }
 
 func (s *State) ModInstallDir() string {

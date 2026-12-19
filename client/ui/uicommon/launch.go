@@ -14,18 +14,29 @@ import (
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 )
 
-func (s *State) Launch(path string, directJoinEnabled bool) {
+func (s *State) Launch(path string, directJoinEnabled bool, proximityVoiceEnabled bool, onFinished func()) {
 	s.launchLock.Lock()
 	defer s.launchLock.Unlock()
 
 	if s.Core.DetectLauncherType(path) == aumgr.LauncherEpicGames {
 		if _, err := s.Core.EpicSessionManager.GetValidSession(s.Core.EpicApi); err != nil {
 			s.ShowEpicLoginWindow(func() {
-				go s.Launch(path, directJoinEnabled)
-			}, nil)
+				go s.Launch(path, directJoinEnabled, proximityVoiceEnabled, onFinished)
+			}, func() {
+				if onFinished != nil {
+					onFinished()
+				}
+			})
 			return
 		}
 	}
+	defer func() {
+		if onFinished != nil {
+			onFinished()
+		}
+	}()
+	s.Core.SetRunningDirectJoin(directJoinEnabled)
+	s.Core.SetRunningProximityVoice(proximityVoiceEnabled)
 
 	activeProfileIDStr, _ := s.ActiveProfile.Get()
 	activeProfileID, err := uuid.Parse(activeProfileIDStr)

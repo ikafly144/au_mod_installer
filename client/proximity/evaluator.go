@@ -11,6 +11,7 @@ const (
 
 // Evaluate computes per-participant audio targets given the current Among Us snapshot,
 // Discord lobby voice participants, player linkage, host room rules, and local preferences.
+// When snapshot is nil or disconnected, it falls back to lobby-wide voice (legacy LobbyUtils compatibility).
 func Evaluate(
 	snapshot *GameSnapshot,
 	localDiscordID uint64,
@@ -19,6 +20,19 @@ func Evaluate(
 	cfg RoomConfig,
 	prefs UserAudioPrefs,
 	prev map[uint64]ParticipantAudioTarget,
+) map[uint64]ParticipantAudioTarget {
+	return evaluate(snapshot, localDiscordID, voiceParticipants, mapper, cfg, prefs, prev, true)
+}
+
+func evaluate(
+	snapshot *GameSnapshot,
+	localDiscordID uint64,
+	voiceParticipants []uint64,
+	mapper *PlayerMapper,
+	cfg RoomConfig,
+	prefs UserAudioPrefs,
+	prev map[uint64]ParticipantAudioTarget,
+	allowLegacyFallback bool,
 ) map[uint64]ParticipantAudioTarget {
 	cfg = cfg.Sanitize()
 	targets := make(map[uint64]ParticipantAudioTarget, len(voiceParticipants))
@@ -49,15 +63,25 @@ func Evaluate(
 
 		userScale := userVolumeScale(prefs, uid)
 
-		// 2. Legacy LobbyUtils / no IPC v2 snapshot fallback: lobby-wide voice.
+		// 2. No active IPC v2 snapshot: allow lobby-wide fallback only for confirmed legacy LobbyUtils.
 		if snapshot == nil || !snapshot.Connected {
-			targets[uid] = applyUserScale(ParticipantAudioTarget{
-				UserID:   uid,
-				Gain:     1.0,
-				Muted:    false,
-				Distance: -1,
-				Reason:   "fallback",
-			}, userScale)
+			if allowLegacyFallback {
+				targets[uid] = applyUserScale(ParticipantAudioTarget{
+					UserID:   uid,
+					Gain:     1.0,
+					Muted:    false,
+					Distance: -1,
+					Reason:   "fallback",
+				}, userScale)
+			} else {
+				targets[uid] = ParticipantAudioTarget{
+					UserID:   uid,
+					Gain:     0,
+					Muted:    true,
+					Distance: -1,
+					Reason:   "ipc_stale",
+				}
+			}
 			continue
 		}
 
@@ -129,7 +153,9 @@ func Evaluate(
 
 		// 4. Meeting & Exile phases.
 		if snapshot.Phase == PhaseMeeting || snapshot.Phase == PhaseExile {
-			targets[uid] = applyUserScale(evaluateMeeting(localPlayer, speaker, cfg), userScale)
+			t := applyUserScale(evaluateMeeting(localPlayer, speaker, cfg), userScale)
+			t.UserID = uid
+			targets[uid] = t
 			continue
 		}
 
@@ -140,7 +166,9 @@ func Evaluate(
 				prevTarget = &pt
 			}
 		}
-		targets[uid] = applyUserScale(evaluateTasks(snapshot, localPlayer, speaker, cfg, prevTarget), userScale)
+		t := applyUserScale(evaluateTasks(snapshot, localPlayer, speaker, cfg, prevTarget), userScale)
+		t.UserID = uid
+		targets[uid] = t
 	}
 
 	return targets
@@ -389,7 +417,11 @@ func distanceGain(dist float32, cfg RoomConfig, cutoff float32) float32 {
 	if dist <= cfg.MinDistance {
 		return 1.0
 	}
-	denom := cfg.MaxDistance - cfg.MinDistance
+	effectiveMax := cutoff
+	if effectiveMax < cfg.MaxDistance {
+		effectiveMax = cfg.MaxDistance
+	}
+	denom := effectiveMax - cfg.MinDistance
 	if denom <= 0.001 {
 		return 0
 	}

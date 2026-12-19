@@ -62,7 +62,9 @@ type App struct {
 	runningGamePID     int
 	runningStartedAt   time.Time
 	lobbyPollStop      func()
+	lobbyPollGen       uint64
 	proximityIPCStop   context.CancelFunc
+	proximityIPCGen    uint64
 	lobbyInfo          *IPCLobbyInfo
 
 	// Callbacks for state changes

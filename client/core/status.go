@@ -130,8 +130,17 @@ func (a *App) WatchRestoredRunningProfile(profileID uuid.UUID, pid int, startedA
 
 func (a *App) StartLobbyPolling(pid int) {
 	a.StopLobbyPolling()
+	a.runningProfileMu.Lock()
+	a.lobbyPollGen++
+	gen := a.lobbyPollGen
+	a.runningProfileMu.Unlock()
+
 	stop := a.StartLobbyInfoPolling(pid, 2*time.Second, func(info *IPCLobbyInfo) {
 		a.runningProfileMu.Lock()
+		if a.lobbyPollGen != gen {
+			a.runningProfileMu.Unlock()
+			return
+		}
 		a.lobbyInfo = info
 		onLobbyInfoUpdated := a.OnLobbyInfoUpdated
 		a.runningProfileMu.Unlock()
@@ -154,12 +163,20 @@ func (a *App) StartLobbyPolling(pid int) {
 		slog.Debug("Lobby polling failed", "error", err)
 	})
 	a.runningProfileMu.Lock()
+	if a.lobbyPollGen != gen {
+		a.runningProfileMu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		return
+	}
 	a.lobbyPollStop = stop
 	a.runningProfileMu.Unlock()
 }
 
 func (a *App) StopLobbyPolling() {
 	a.runningProfileMu.Lock()
+	a.lobbyPollGen++
 	stop := a.lobbyPollStop
 	a.lobbyPollStop = nil
 	a.lobbyInfo = nil
@@ -176,6 +193,12 @@ func (a *App) StopLobbyPolling() {
 	}
 }
 
+func (a *App) isCurrentProximityIPCGen(gen uint64) bool {
+	a.runningProfileMu.Lock()
+	defer a.runningProfileMu.Unlock()
+	return a.proximityIPCGen == gen
+}
+
 func (a *App) StartProximityIPCStream(pid int) {
 	a.StopProximityIPC()
 	if a.Proximity == nil || pid <= 0 {
@@ -183,14 +206,22 @@ func (a *App) StartProximityIPCStream(pid int) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.runningProfileMu.Lock()
+	a.proximityIPCGen++
+	gen := a.proximityIPCGen
 	a.proximityIPCStop = cancel
 	a.runningProfileMu.Unlock()
 
 	a.StartProximityIPC(ctx, pid, func(snap *proximity.GameSnapshot) {
+		if !a.isCurrentProximityIPCGen(gen) {
+			return
+		}
 		if a.Proximity != nil {
 			a.Proximity.OnGameSnapshot(snap)
 		}
 	}, func(connected bool) {
+		if !a.isCurrentProximityIPCGen(gen) {
+			return
+		}
 		if a.Proximity != nil {
 			a.Proximity.OnIPCConnectionChanged(connected)
 		}
@@ -199,6 +230,7 @@ func (a *App) StartProximityIPCStream(pid int) {
 
 func (a *App) StopProximityIPC() {
 	a.runningProfileMu.Lock()
+	a.proximityIPCGen++
 	cancel := a.proximityIPCStop
 	a.proximityIPCStop = nil
 	a.runningProfileMu.Unlock()

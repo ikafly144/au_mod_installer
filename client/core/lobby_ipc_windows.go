@@ -4,6 +4,7 @@ package core
 
 import (
 	"bufio"
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -24,16 +25,31 @@ type ipcResponse struct {
 }
 
 func (a *App) GetLobbyInfoByPID(pid int) (*IPCLobbyInfo, error) {
+	return a.getLobbyInfoByPIDCtx(context.Background(), pid)
+}
+
+func (a *App) getLobbyInfoByPIDCtx(ctx context.Context, pid int) (*IPCLobbyInfo, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("invalid pid: %d", pid)
 	}
 	pipeName := fmt.Sprintf(`\\.\pipe\LobbyUtilsPipe-%d`, pid)
-	timeout := 3 * time.Second
-	conn, err := winio.DialPipe(pipeName, &timeout)
+	dialCtx, cancelDial := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelDial()
+	conn, err := winio.DialPipeContext(dialCtx, pipeName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect lobby ipc: %w", err)
 	}
 	defer conn.Close()
+
+	doneWatch := make(chan struct{})
+	defer close(doneWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-doneWatch:
+		}
+	}()
 
 	if err := writeIPCJSON(conn, map[string]any{
 		"Action": "getLobbyInfo",
@@ -154,16 +170,19 @@ func (a *App) StartLobbyInfoPolling(pid int, interval time.Duration, onInfo func
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
-	stopCh := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-stopCh:
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				info, err := a.GetLobbyInfoByPID(pid)
+				info, err := a.getLobbyInfoByPIDCtx(ctx, pid)
+				if ctx.Err() != nil {
+					return
+				}
 				if err != nil {
 					if onError != nil {
 						onError(err)
@@ -176,9 +195,7 @@ func (a *App) StartLobbyInfoPolling(pid int, interval time.Duration, onInfo func
 			}
 		}
 	}()
-	return func() {
-		close(stopCh)
-	}
+	return cancel
 }
 
 func (a *App) IsLobbyInfoAvailable() bool {

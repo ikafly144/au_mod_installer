@@ -2,7 +2,10 @@
 
 package audiotest
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 var ErrUnsupported = errors.New("audio device testing is only supported on Windows")
 
@@ -14,10 +17,10 @@ func (t *Tester) StartMicTest(inputDeviceID, outputDeviceID string, loopback boo
 	return ErrUnsupported
 }
 
-func (t *Tester) StopMicTest()                              {}
-func (t *Tester) IsMicTesting() bool                        { return false }
+func (t *Tester) StopMicTest()                                 {}
+func (t *Tester) IsMicTesting() bool                           { return false }
 func (t *Tester) SetVolumes(inputVolPct, outputVolPct float32) {}
-func (t *Tester) PlayTestTone(outputDeviceID string, outputVolPct float32) error {
+func (t *Tester) PlayTestTone(ctx context.Context, outputDeviceID string, outputVolPct float32) error {
 	return ErrUnsupported
 }
 func (t *Tester) Close() {}

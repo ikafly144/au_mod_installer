@@ -4,6 +4,7 @@ package settings
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -41,28 +42,47 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	var updating bool
 	var saveMu sync.Mutex
 	var saveTimer *time.Timer
+	var pendingRoomRules bool
+	var syncDistanceSliders func(proximity.RoomConfig)
 
-	persistAndApply := func() {
+	persistAndApply := func(roomRulesChanged bool) {
 		saveMu.Lock()
 		if saveTimer != nil {
 			saveTimer.Stop()
 			saveTimer = nil
 		}
+		flushRules := pendingRoomRules || roomRulesChanged
+		pendingRoomRules = false
 		saveMu.Unlock()
 
-		cur.DefaultRoomConfig = cur.DefaultRoomConfig.Sanitize()
+		latest := uicommon.LoadVoicePreferences()
+		cur.UserPrefs = latest.UserPrefs
+		if flushRules {
+			sanitized := cur.DefaultRoomConfig.Sanitize()
+			if sanitized.MaxDistance != cur.DefaultRoomConfig.MaxDistance || sanitized.MinDistance != cur.DefaultRoomConfig.MinDistance {
+				cur.DefaultRoomConfig = sanitized
+				if syncDistanceSliders != nil {
+					syncDistanceSliders(sanitized)
+				}
+			} else {
+				cur.DefaultRoomConfig = sanitized
+			}
+		} else {
+			cur.DefaultRoomConfig = latest.DefaultRoomConfig
+		}
 		cur.Save()
 		s.state.ApplyVoicePreferences(cur)
 	}
 
-	schedulePersistAndApply := func() {
+	schedulePersistAndApply := func(roomRulesChanged bool) {
 		saveMu.Lock()
+		pendingRoomRules = pendingRoomRules || roomRulesChanged
 		if saveTimer != nil {
 			saveTimer.Stop()
 		}
 		saveTimer = time.AfterFunc(150*time.Millisecond, func() {
 			fyne.Do(func() {
-				persistAndApply()
+				persistAndApply(false)
 			})
 		})
 		saveMu.Unlock()
@@ -153,13 +173,30 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		micLevelBar.SetValue(0)
 		micDBLabel.SetText("-∞ dB")
 	}
+	var micTestGen uint64
+	var toneMu sync.Mutex
+	var toneCancel context.CancelFunc
+	var toneGen uint64
+	cancelToneTest := func() {
+		toneMu.Lock()
+		toneGen++
+		cancel := toneCancel
+		toneCancel = nil
+		toneMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}
 	stopMicTest := func() {
+		micTestGen++
 		if tester.IsMicTesting() {
 			tester.StopMicTest()
 		}
 		resetMicMeterUI()
 	}
 	startMicTest := func() {
+		micTestGen++
+		gen := micTestGen
 		testStatusLabel.SetText("")
 		err := tester.StartMicTest(
 			resolveTestInputID(),
@@ -169,7 +206,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			cur.OutputVolume,
 			func(level01 float64, dBFS float64) {
 				fyne.Do(func() {
-					if !tester.IsMicTesting() {
+					if gen != micTestGen || !tester.IsMicTesting() {
 						return
 					}
 					micLevelBar.SetValue(level01)
@@ -182,6 +219,9 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			},
 			func(err error) {
 				fyne.Do(func() {
+					if gen != micTestGen {
+						return
+					}
 					resetMicMeterUI()
 					testStatusLabel.SetText(lang.LocalizeKey(
 						"settings.voice.test.error",
@@ -205,8 +245,12 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		micTestBtn.Importance = widget.DangerImportance
 	}
 	stopVoiceTest := func() {
+		cancelToneTest()
+		micTestGen++
 		tester.Close()
 		resetMicMeterUI()
+		outputTestBtn.SetText(outputPlayLabel)
+		outputTestBtn.Enable()
 	}
 
 	micTestBtn.OnTapped = func() {
@@ -227,25 +271,44 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		outputTestBtn.SetText(outputPlayingLabel)
 		outID := resolveTestOutputID()
 		outVol := cur.OutputVolume
+		toneCtx, cancel := context.WithCancel(context.Background())
+		toneMu.Lock()
+		prev := toneCancel
+		toneGen++
+		gen := toneGen
+		toneCancel = cancel
+		toneMu.Unlock()
+		if prev != nil {
+			prev()
+		}
 		go func() {
-			err := tester.PlayTestTone(outID, outVol)
-			if err != nil {
-				fyne.Do(func() {
-					outputTestBtn.SetText(outputPlayLabel)
-					outputTestBtn.Enable()
+			defer cancel()
+			err := tester.PlayTestTone(toneCtx, outID, outVol)
+			toneMu.Lock()
+			isCurrent := toneGen == gen
+			if isCurrent {
+				toneCancel = nil
+			}
+			toneMu.Unlock()
+			if !isCurrent {
+				return
+			}
+			fyne.Do(func() {
+				toneMu.Lock()
+				stillCurrent := toneGen == gen
+				toneMu.Unlock()
+				if !stillCurrent {
+					return
+				}
+				outputTestBtn.SetText(outputPlayLabel)
+				outputTestBtn.Enable()
+				if err != nil && !errors.Is(err, context.Canceled) {
 					testStatusLabel.SetText(lang.LocalizeKey(
 						"settings.voice.test.error",
 						"Device test error: {{.Error}}",
 						map[string]any{"Error": err.Error()},
 					))
-				})
-				return
-			}
-			time.AfterFunc(850*time.Millisecond, func() {
-				fyne.Do(func() {
-					outputTestBtn.SetText(outputPlayLabel)
-					outputTestBtn.Enable()
-				})
+				}
 			})
 		}()
 	}
@@ -316,7 +379,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 					if err == nil && !b.IsEmpty() {
 						set(b.String())
 						syncLabel()
-						persistAndApply()
+						persistAndApply(false)
 					}
 				})
 			}()
@@ -325,7 +388,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		clearBtn := widget.NewButton(clearLabel, func() {
 			set("")
 			syncLabel()
-			persistAndApply()
+			persistAndApply(false)
 		})
 		clearBtn.Importance = widget.LowImportance
 
@@ -361,6 +424,12 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	minDistSlider := newLabeledSlider(0, 10, 0.25, func(v float64) string {
 		return fmt.Sprintf("%.2f", v)
 	})
+	syncDistanceSliders = func(rc proximity.RoomConfig) {
+		updating = true
+		maxDistSlider.SetValue(float64(rc.MaxDistance))
+		minDistSlider.SetValue(float64(rc.MinDistance))
+		updating = false
+	}
 	optFalloffExp := lang.LocalizeKey("settings.voice.falloff.exponential", "Exponential")
 	optFalloffLin := lang.LocalizeKey("settings.voice.falloff.linear", "Linear")
 	curveSelect := widget.NewSelect([]string{optFalloffExp, optFalloffLin}, nil)
@@ -576,21 +645,21 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			return
 		}
 		cur.Enabled = b
-		persistAndApply()
+		persistAndApply(false)
 	})
 	autoJoinCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.AutoJoin = b
-		persistAndApply()
+		persistAndApply(false)
 	})
 	stereoEnabledCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.StereoEnabled = b
-		persistAndApply()
+		persistAndApply(false)
 	})
 
 	inputSelect.OnChanged = func(sel string) {
@@ -599,7 +668,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		}
 		id := findDeviceID(inputEntries, sel)
 		cur.InputDeviceID = id
-		persistAndApply()
+		persistAndApply(false)
 		if id == "" && s.state.Core != nil && s.state.Core.DiscordService != nil {
 			ds := s.state.Core.DiscordService
 			ds.SetInputDevice(ds.DefaultAudioDeviceID(), nil)
@@ -614,7 +683,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		}
 		id := findDeviceID(outputEntries, sel)
 		cur.OutputDeviceID = id
-		persistAndApply()
+		persistAndApply(false)
 		if id == "" && s.state.Core != nil && s.state.Core.DiscordService != nil {
 			ds := s.state.Core.DiscordService
 			ds.SetOutputDevice(ds.DefaultAudioDeviceID(), nil)
@@ -631,7 +700,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		}
 		cur.InputVolume = float32(v)
 		tester.SetVolumes(cur.InputVolume, cur.OutputVolume)
-		schedulePersistAndApply()
+		schedulePersistAndApply(false)
 	}
 	outputVolSlider.cb = func(v float64) {
 		if updating {
@@ -639,14 +708,14 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		}
 		cur.OutputVolume = float32(v)
 		tester.SetVolumes(cur.InputVolume, cur.OutputVolume)
-		schedulePersistAndApply()
+		schedulePersistAndApply(false)
 	}
 	noAudioAlertCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.NoAudioAlert = b
-		persistAndApply()
+		persistAndApply(false)
 	})
 
 	inputModeSelect.OnChanged = func(sel string) {
@@ -659,7 +728,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			cur.InputMode = proximity.InputModeVAD
 		}
 		updateInputControlStates()
-		persistAndApply()
+		persistAndApply(false)
 	}
 	vadAutoCheck.SetOnChanged(func(b bool) {
 		if updating {
@@ -667,21 +736,21 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		}
 		cur.VADAuto = b
 		updateInputControlStates()
-		persistAndApply()
+		persistAndApply(false)
 	})
 	vadThreshSlider.cb = func(v float64) {
 		if updating {
 			return
 		}
 		cur.VADThreshold = float32(v)
-		schedulePersistAndApply()
+		schedulePersistAndApply(false)
 	}
 	pttDelaySlider.cb = func(v float64) {
 		if updating {
 			return
 		}
 		cur.PTTReleaseDelayMs = uint32(v)
-		schedulePersistAndApply()
+		schedulePersistAndApply(false)
 	}
 	noiseSelect.OnChanged = func(sel string) {
 		if updating {
@@ -695,21 +764,21 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		default:
 			cur.NoiseMode = discord.NoiseModeWebRTC
 		}
-		persistAndApply()
+		persistAndApply(false)
 	}
 	echoCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.EchoCancellation = b
-		persistAndApply()
+		persistAndApply(false)
 	})
 	agcCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.AGC = b
-		persistAndApply()
+		persistAndApply(false)
 	})
 
 	maxDistSlider.cb = func(v float64) {
@@ -717,14 +786,14 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			return
 		}
 		cur.DefaultRoomConfig.MaxDistance = float32(v)
-		schedulePersistAndApply()
+		schedulePersistAndApply(true)
 	}
 	minDistSlider.cb = func(v float64) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.MinDistance = float32(v)
-		schedulePersistAndApply()
+		schedulePersistAndApply(true)
 	}
 	curveSelect.OnChanged = func(sel string) {
 		if updating {
@@ -735,103 +804,103 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		} else {
 			cur.DefaultRoomConfig.FalloffCurve = proximity.FalloffExponential
 		}
-		persistAndApply()
+		persistAndApply(true)
 	}
 	rolloffSlider.cb = func(v float64) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.RolloffFactor = float32(v)
-		schedulePersistAndApply()
+		schedulePersistAndApply(true)
 	}
 	wallsCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.WallsBlockAudio = b
-		persistAndApply()
+		persistAndApply(true)
 	})
 	wallAttenSlider.cb = func(v float64) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.WallAttenuation = float32(v)
-		schedulePersistAndApply()
+		schedulePersistAndApply(true)
 	}
 	commsCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.DisableVoiceOnComms = b
-		persistAndApply()
+		persistAndApply(true)
 	})
 	muteVentCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.MuteInVent = b
-		persistAndApply()
+		persistAndApply(true)
 	})
 	hearVentCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.HearInVent = b
-		persistAndApply()
+		persistAndApply(true)
 	})
 	camsCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.HearThroughCameras = b
-		persistAndApply()
+		persistAndApply(true)
 	})
 	camVolSlider.cb = func(v float64) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.CameraVolumeScale = float32(v)
-		schedulePersistAndApply()
+		schedulePersistAndApply(true)
 	}
 	ghostsHearCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.GhostsHearLiving = b
-		persistAndApply()
+		persistAndApply(true)
 	})
 	ghostsProxCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.GhostsHearLivingProximity = b
-		persistAndApply()
+		persistAndApply(true)
 	})
 	ghostsVolSlider.cb = func(v float64) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.GhostsHearLivingVolume = float32(v)
-		schedulePersistAndApply()
+		schedulePersistAndApply(true)
 	}
 	introMuteCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.MuteDuringIntro = b
-		persistAndApply()
+		persistAndApply(true)
 	})
 	debugModeCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.DebugMode = b
-		persistAndApply()
+		persistAndApply(true)
 	})
 	resetRulesBtn.OnTapped = func() {
 		cur.DefaultRoomConfig = proximity.DefaultRoomConfig()
 		syncWidgetsToUI()
-		persistAndApply()
+		persistAndApply(true)
 	}
 
 	// Listen for device changes and initial Discord SDK readiness.
@@ -981,7 +1050,20 @@ func buildDeviceEntries(devs []discord.AudioDeviceInfo, defaultLabel, defaultBad
 	entries := make([]voiceDeviceEntry, 0, len(devs)+2)
 	entries = append(entries, voiceDeviceEntry{id: "", label: defaultLabel})
 
-	usedLabels := map[string]int{defaultLabel: 1}
+	usedLabels := map[string]bool{defaultLabel: true}
+	uniqueLabel := func(base string) string {
+		if !usedLabels[base] {
+			usedLabels[base] = true
+			return base
+		}
+		for n := 2; ; n++ {
+			candidate := fmt.Sprintf("%s (#%d)", base, n)
+			if !usedLabels[candidate] {
+				usedLabels[candidate] = true
+				return candidate
+			}
+		}
+	}
 	var systemDefaultID string
 	var foundSaved bool
 
@@ -1002,18 +1084,12 @@ func buildDeviceEntries(devs []discord.AudioDeviceInfo, defaultLabel, defaultBad
 		if dev.IsDefault {
 			base = fmt.Sprintf("%s (%s)", base, defaultBadge)
 		}
-		label := base
-		if cnt := usedLabels[label]; cnt > 0 {
-			label = fmt.Sprintf("%s (#%d)", base, cnt+1)
-		}
-		usedLabels[base]++
-		usedLabels[label] = 1
-		entries = append(entries, voiceDeviceEntry{id: dev.ID, label: label})
+		entries = append(entries, voiceDeviceEntry{id: dev.ID, label: uniqueLabel(base)})
 	}
 
 	if savedID != "" && !foundSaved {
-		label := fmt.Sprintf("%s (%s)", savedID, unavailableSuffix)
-		entries = append(entries, voiceDeviceEntry{id: savedID, label: label})
+		base := fmt.Sprintf("%s (%s)", savedID, unavailableSuffix)
+		entries = append(entries, voiceDeviceEntry{id: savedID, label: uniqueLabel(base)})
 	}
 
 	return entries, systemDefaultID

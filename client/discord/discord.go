@@ -141,6 +141,7 @@ type DiscordService struct {
 	queue   []string
 
 	signInMu             sync.Mutex
+	authGen              uint64
 	signingIn            bool
 	loggedIn             bool
 	clientReady          bool

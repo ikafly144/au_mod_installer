@@ -85,16 +85,55 @@ func (m *PlayerMapper) SetManualOverride(discordUID uint64, clientID int) {
 	m.manualLinks[discordUID] = clientID
 }
 
-// Resolve matches Discord users to the current Among Us player list.
-// Priority: manual override -> ClientID -> PlayerID -> unique case-insensitive name.
+// Resolve matches Discord users to the current Among Us player list and updates lastResolved.
+// Priority: manual override -> local auto-link -> ClientID -> PlayerID -> unique case-insensitive name.
 func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*PlayerState, unlinked []PlayerState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	linked = make(map[uint64]*PlayerState, len(m.members))
+	var resolvedClientIDs map[uint64]int
+	linked, unlinked, resolvedClientIDs = resolveFromState(
+		m.members,
+		m.manualLinks,
+		m.localUID,
+		m.localClientID,
+		m.localPlayerID,
+		m.localName,
+		players,
+	)
+	m.lastResolved = resolvedClientIDs
+	return linked, unlinked
+}
+
+// ResolveReadOnly matches Discord users to players without mutating any mapper state.
+func (m *PlayerMapper) ResolveReadOnly(players []PlayerState, localUID uint64, localClientID, localPlayerID int, localName string) (linked map[uint64]*PlayerState, unlinked []PlayerState) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	linked, unlinked, _ = resolveFromState(
+		m.members,
+		m.manualLinks,
+		localUID,
+		localClientID,
+		localPlayerID,
+		strings.TrimSpace(localName),
+		players,
+	)
+	return linked, unlinked
+}
+
+func resolveFromState(
+	members map[uint64]memberMetaRecord,
+	manualLinks map[uint64]int,
+	localUID uint64,
+	localClientID, localPlayerID int,
+	localName string,
+	players []PlayerState,
+) (linked map[uint64]*PlayerState, unlinked []PlayerState, resolvedClientIDs map[uint64]int) {
+	linked = make(map[uint64]*PlayerState, len(members))
+	resolvedClientIDs = make(map[uint64]int, len(members)+1)
 	if len(players) == 0 {
-		m.lastResolved = make(map[uint64]int)
-		return linked, nil
+		return linked, nil, resolvedClientIDs
 	}
 
 	byClientID := make(map[int]int, len(players))
@@ -120,7 +159,6 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 	}
 
 	claimedIdx := make(map[int]bool, len(players))
-	resolvedClientIDs := make(map[uint64]int, len(m.members)+1)
 
 	claim := func(uid uint64, idx int) {
 		p := &playerCopies[idx]
@@ -132,8 +170,8 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 	}
 
 	// Pass 1: Manual overrides
-	for uid, cid := range m.manualLinks {
-		if _, exists := m.members[uid]; !exists {
+	for uid, cid := range manualLinks {
+		if _, exists := members[uid]; !exists {
 			continue
 		}
 		if idx, ok := byClientID[cid]; ok && !claimedIdx[idx] {
@@ -142,8 +180,8 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 	}
 
 	// Pass 1.5: Local logged-in Discord user auto-link
-	if m.localUID != 0 {
-		if _, already := linked[m.localUID]; !already {
+	if localUID != 0 {
+		if _, already := linked[localUID]; !already {
 			matchedIdx := -1
 			for i := range playerCopies {
 				if claimedIdx[i] {
@@ -154,18 +192,18 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 					break
 				}
 			}
-			if matchedIdx < 0 && m.localClientID > 0 {
-				if idx, ok := byClientID[m.localClientID]; ok && !claimedIdx[idx] {
+			if matchedIdx < 0 && localClientID > 0 {
+				if idx, ok := byClientID[localClientID]; ok && !claimedIdx[idx] {
 					matchedIdx = idx
 				}
 			}
-			if matchedIdx < 0 && m.localPlayerID >= 0 {
-				if idx, ok := byPlayerID[m.localPlayerID]; ok && !claimedIdx[idx] {
+			if matchedIdx < 0 && localPlayerID >= 0 {
+				if idx, ok := byPlayerID[localPlayerID]; ok && !claimedIdx[idx] {
 					matchedIdx = idx
 				}
 			}
-			if matchedIdx < 0 && m.localName != "" {
-				norm := normalizeName(m.localName)
+			if matchedIdx < 0 && localName != "" {
+				norm := normalizeName(localName)
 				if nameCounts[norm] == 1 {
 					if idx, ok := byUniqueName[norm]; ok && !claimedIdx[idx] {
 						matchedIdx = idx
@@ -173,13 +211,13 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 				}
 			}
 			if matchedIdx >= 0 {
-				claim(m.localUID, matchedIdx)
+				claim(localUID, matchedIdx)
 			}
 		}
 	}
 
 	// Pass 2: Exact ClientID match
-	for uid, rec := range m.members {
+	for uid, rec := range members {
 		if _, already := linked[uid]; already || rec.ClientID <= 0 {
 			continue
 		}
@@ -189,7 +227,7 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 	}
 
 	// Pass 3: Exact PlayerID match
-	for uid, rec := range m.members {
+	for uid, rec := range members {
 		if _, already := linked[uid]; already || rec.PlayerID < 0 {
 			continue
 		}
@@ -199,7 +237,7 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 	}
 
 	// Pass 4: Unique case-insensitive name match
-	for uid, rec := range m.members {
+	for uid, rec := range members {
 		if _, already := linked[uid]; already {
 			continue
 		}
@@ -212,8 +250,6 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 		}
 	}
 
-	m.lastResolved = resolvedClientIDs
-
 	for i := range playerCopies {
 		if claimedIdx[i] {
 			continue
@@ -221,7 +257,7 @@ func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*Player
 		unlinked = append(unlinked, playerCopies[i])
 	}
 
-	return linked, unlinked
+	return linked, unlinked, resolvedClientIDs
 }
 
 // DiscordUserByClientID returns the Discord UID last resolved to the given Among Us ClientID.

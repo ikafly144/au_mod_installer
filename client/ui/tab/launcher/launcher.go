@@ -2387,21 +2387,25 @@ func (l *Launcher) runLaunch() {
 			launchDialog.Hide()
 			progressShown = false
 		})
-		l.state.Core.SetRunningDirectJoin(l.state.Core.HasDirectJoinFeature(resolvedVersions))
-		l.state.Core.SetRunningProximityVoice(l.state.Core.HasProximityVoiceFeature(resolvedVersions))
+		directJoinEnabled := l.state.Core.HasDirectJoinFeature(resolvedVersions)
+		proximityVoiceEnabled := l.state.Core.HasProximityVoiceFeature(resolvedVersions)
+		l.state.Core.SetRunningDirectJoin(directJoinEnabled)
+		l.state.Core.SetRunningProximityVoice(proximityVoiceEnabled)
 		l.state.Core.SetLaunchingProfile(targetProfile.ID, false)
 		l.state.Core.SetRunningProfile(targetProfile.ID)
 		fyne.DoAndWait(l.checkLaunchState)
 
-		// Proceed to Launch
-		l.state.Launch(path, l.state.Core.HasDirectJoinFeature(resolvedVersions))
-		l.state.Core.StopLobbyPolling()
-		l.state.Core.SetRunningDirectJoin(false)
-		l.state.Core.SetRunningProximityVoice(false)
-		l.state.Core.SetRunningProximityVoice(false)
-		l.state.Core.SetRunningPlayStartedAt(time.Time{})
-		l.state.Core.ClearRunningProfile(targetProfile.ID)
-		fyne.DoAndWait(l.checkLaunchState)
+		// Proceed to Launch (cleanup runs once launch completes or Epic re-auth is cancelled).
+		l.state.Launch(path, directJoinEnabled, proximityVoiceEnabled, func() {
+			l.state.Core.StopLobbyPolling()
+			l.state.Core.SetRunningDirectJoin(false)
+			l.state.Core.SetRunningProximityVoice(false)
+			l.state.Core.SetRunningPlayStartedAt(time.Time{})
+			l.state.Core.ClearRunningProfile(targetProfile.ID)
+			_ = l.state.CanLaunch.Set(true)
+			_ = l.state.CanInstall.Set(true)
+			fyne.Do(l.checkLaunchState)
+		})
 	}()
 }
 

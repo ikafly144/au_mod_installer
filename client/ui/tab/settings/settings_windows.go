@@ -477,6 +477,9 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 	advRefresh.content = advancedContent
 
 	voicePage, stopVoiceTest := s.newVoiceSettingsPage()
+	if stopVoiceTest != nil {
+		s.state.RegisterVoiceTestStopper(stopVoiceTest)
+	}
 	openSourcePage := s.newOpenSourcePage()
 
 	pageTitles := []string{

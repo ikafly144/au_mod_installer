@@ -21,6 +21,7 @@ func (s *DiscordService) CurrentUserID() (uint64, bool) {
 	loggedIn := s.loggedIn
 	ready := s.clientReady
 	cached := s.cachedUserID
+	gen := s.authGen
 	s.signInMu.Unlock()
 	if !loggedIn {
 		return 0, false
@@ -39,6 +40,10 @@ func (s *DiscordService) CurrentUserID() (uint64, bool) {
 	id := user.Id()
 	if id != 0 {
 		s.signInMu.Lock()
+		if s.authGen != gen || !s.loggedIn {
+			s.signInMu.Unlock()
+			return 0, false
+		}
 		s.cachedUserID = id
 		s.signInMu.Unlock()
 	}

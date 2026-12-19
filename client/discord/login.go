@@ -15,6 +15,9 @@ func (s *DiscordService) Connect() {
 	s.client.SetStatusChangedCallback(func(arg0 discord.ClientStatus, arg1 discord.ClientError, arg2 int32) {
 		var readyCbs []func()
 		if arg0 == discord.ClientStatusReady {
+			s.signInMu.Lock()
+			gen := s.authGen
+			s.signInMu.Unlock()
 			var uid uint64
 			if user, ok := s.client.GetCurrentUserV2(); ok {
 				uid = user.Id()
@@ -25,7 +28,7 @@ func (s *DiscordService) Connect() {
 			s.clientError = arg1
 			s.clientErrorCode = arg2
 			s.clientReady = true
-			if uid != 0 {
+			if uid != 0 && s.authGen == gen && s.loggedIn {
 				s.cachedUserID = uid
 			}
 			if len(s.clientReadyCallbacks) > 0 {
@@ -49,6 +52,7 @@ func (s *DiscordService) Connect() {
 			s.clientErrorCode = arg2
 			s.clientReady = false
 			if arg0 == discord.ClientStatusDisconnected {
+				s.authGen++
 				s.loggedIn = false
 				s.cachedUserID = 0
 			}
@@ -125,6 +129,7 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 		return false
 	}
 	s.resetReady()
+	s.authGen++
 	s.signingIn = true
 	s.signInMu.Unlock()
 
@@ -223,7 +228,9 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 		if !result.Successful() {
 			slog.Warn("Failed to update Discord token", "error", result.ErrorCode())
 			s.signInMu.Lock()
+			s.authGen++
 			s.loggedIn = false
+			s.cachedUserID = 0
 			s.signInMu.Unlock()
 			s.client.Connect()
 			for _, callback := range callbacks {
@@ -232,7 +239,9 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 			return
 		}
 		s.signInMu.Lock()
+		s.authGen++
 		s.loggedIn = true
+		s.cachedUserID = 0
 		s.signInMu.Unlock()
 		slog.Info("Successfully logged in to Discord")
 		s.client.Connect()
@@ -260,6 +269,7 @@ func (s *DiscordService) Logout() {
 		}
 	})
 	s.signInMu.Lock()
+	s.authGen++
 	s.loggedIn = false
 	s.clientReady = false
 	s.cachedUserID = 0

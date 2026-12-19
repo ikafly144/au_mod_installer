@@ -27,6 +27,7 @@ type cachedAudioDevices struct {
 	output  discord.AudioDeviceInfo
 	inVol   float32
 	outVol  float32
+	hasVol  bool
 	fetched time.Time
 }
 
@@ -56,6 +57,7 @@ func ShowVoiceDebugDialog(state *State) {
 		outVol := ds.GetOutputVolume()
 		devCache.inVol = inVol
 		devCache.outVol = outVol
+		devCache.hasVol = true
 		devCache.mu.Unlock()
 
 		ds.GetCurrentInputDevice(func(dev discord.AudioDeviceInfo) {
@@ -212,8 +214,13 @@ func buildVoiceDiagnosticReport(state *State, devCache *cachedAudioDevices) stri
 		devCache.mu.Lock()
 		inDev, outDev := devCache.input, devCache.output
 		inVol, outVol := devCache.inVol, devCache.outVol
+		hasVol := devCache.hasVol
 		devCache.mu.Unlock()
-		fmt.Fprintf(&b, "InputVolume: %.0f%%  OutputVolume: %.0f%%\n", inVol, outVol)
+		if hasVol {
+			fmt.Fprintf(&b, "InputVolume: %.0f%%  OutputVolume: %.0f%%\n", inVol, outVol)
+		} else {
+			b.WriteString("InputVolume: -  OutputVolume: -\n")
+		}
 		fmt.Fprintf(&b, "CurrentInputDevice: %s (id=%s, default=%t)\n", emptyDash(inDev.Name), emptyDash(inDev.ID), inDev.IsDefault)
 		fmt.Fprintf(&b, "CurrentOutputDevice: %s (id=%s, default=%t)\n", emptyDash(outDev.Name), emptyDash(outDev.ID), outDev.IsDefault)
 	}

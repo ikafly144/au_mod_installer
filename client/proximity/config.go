@@ -2,6 +2,7 @@ package proximity
 
 import (
 	"encoding/json/v2"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -40,19 +41,21 @@ func DefaultRoomConfig() RoomConfig {
 }
 
 // Sanitize clamps all RoomConfig fields into safe operational bounds.
+// NaN and Inf values are replaced with DefaultRoomConfig values before clamping.
 func (c RoomConfig) Sanitize() RoomConfig {
-	c.MinDistance = clampFloat32(c.MinDistance, 0.0, 10.0)
-	c.MaxDistance = clampFloat32(c.MaxDistance, 1.0, 25.0)
+	def := DefaultRoomConfig()
+	c.MinDistance = sanitizeFloat32(c.MinDistance, def.MinDistance, 0.0, 10.0)
+	c.MaxDistance = sanitizeFloat32(c.MaxDistance, def.MaxDistance, 1.0, 25.0)
 	if c.MaxDistance <= c.MinDistance+0.25 {
 		c.MaxDistance = c.MinDistance + 0.5
 	}
 	if c.FalloffCurve != FalloffLinear && c.FalloffCurve != FalloffExponential {
 		c.FalloffCurve = FalloffExponential
 	}
-	c.RolloffFactor = clampFloat32(c.RolloffFactor, 0.5, 5.0)
-	c.WallAttenuation = clampFloat32(c.WallAttenuation, 0.0, 1.0)
-	c.CameraVolumeScale = clampFloat32(c.CameraVolumeScale, 0.0, 1.5)
-	c.GhostsHearLivingVolume = clampFloat32(c.GhostsHearLivingVolume, 0.0, 1.5)
+	c.RolloffFactor = sanitizeFloat32(c.RolloffFactor, def.RolloffFactor, 0.5, 5.0)
+	c.WallAttenuation = sanitizeFloat32(c.WallAttenuation, def.WallAttenuation, 0.0, 1.0)
+	c.CameraVolumeScale = sanitizeFloat32(c.CameraVolumeScale, def.CameraVolumeScale, 0.0, 1.5)
+	c.GhostsHearLivingVolume = sanitizeFloat32(c.GhostsHearLivingVolume, def.GhostsHearLivingVolume, 0.0, 1.5)
 	return c
 }
 
@@ -61,7 +64,7 @@ func EncodeLobbyMetadata(cfg RoomConfig, hostDiscordUID uint64) map[string]strin
 	clean := cfg.Sanitize()
 	raw, err := json.Marshal(clean)
 	if err != nil {
-		raw = []byte("{}")
+		raw, _ = json.Marshal(DefaultRoomConfig())
 	}
 	return map[string]string{
 		MetaKeyVersion:    MetaSchemaVersion,
@@ -85,10 +88,37 @@ func EncodeMemberMetadata(clientID, playerID int, playerName string) map[string]
 	return m
 }
 
+// DecodeHostConfigFromMember reads RoomConfig from the verified Among Us host's member metadata.
+// Member metadata is owned per user in Discord Social SDK, preventing non-host overwrites or rollbacks.
+func DecodeHostConfigFromMember(members []LobbyMemberInfo, hostClientID int, mapper *PlayerMapper) (RoomConfig, uint64, bool) {
+	if hostClientID <= 0 || mapper == nil {
+		return DefaultRoomConfig(), 0, false
+	}
+	mappedHostUID, ok := mapper.DiscordUserByClientID(hostClientID)
+	if !ok || mappedHostUID == 0 {
+		return DefaultRoomConfig(), 0, false
+	}
+	for _, mem := range members {
+		if mem.UserID != mappedHostUID {
+			continue
+		}
+		rawCfg := strings.TrimSpace(mem.Metadata[MetaKeyRoomConfig])
+		if rawCfg == "" {
+			break
+		}
+		var parsed RoomConfig
+		if err := json.Unmarshal([]byte(rawCfg), &parsed); err != nil {
+			break
+		}
+		return parsed.Sanitize(), mappedHostUID, true
+	}
+	return DefaultRoomConfig(), mappedHostUID, false
+}
+
 // DecodeAndVerifyHostConfig parses lobby metadata and verifies that prox_host_uid matches the
-// Among Us room host (when hostClientID > 0 and mapped). Returns (cfg, hostUID, verified).
+// Among Us room host. Returns (DefaultRoomConfig(), hostUID, false) whenever host identity cannot be verified.
 func DecodeAndVerifyHostConfig(meta map[string]string, hostClientID int, mapper *PlayerMapper) (RoomConfig, uint64, bool) {
-	if len(meta) == 0 {
+	if len(meta) == 0 || hostClientID <= 0 || mapper == nil {
 		return DefaultRoomConfig(), 0, false
 	}
 	rawCfg := strings.TrimSpace(meta[MetaKeyRoomConfig])
@@ -106,20 +136,22 @@ func DecodeAndVerifyHostConfig(meta map[string]string, hostClientID int, mapper 
 		return DefaultRoomConfig(), 0, false
 	}
 
-	if hostClientID > 0 && mapper != nil {
-		mappedHostUID, ok := mapper.DiscordUserByClientID(hostClientID)
-		if ok && mappedHostUID != hostUID {
-			// Untrusted metadata written by non-host; reject it.
-			return DefaultRoomConfig(), mappedHostUID, false
-		}
-		if ok && mappedHostUID == hostUID {
-			return parsed, hostUID, true
-		}
-		// Host not linked yet; allow fallback until linkage settles, marked unverified.
-		return parsed, hostUID, false
+	mappedHostUID, ok := mapper.DiscordUserByClientID(hostClientID)
+	if !ok {
+		return DefaultRoomConfig(), 0, false
 	}
-
+	if mappedHostUID != hostUID {
+		// Untrusted metadata written by non-host; reject it.
+		return DefaultRoomConfig(), mappedHostUID, false
+	}
 	return parsed, hostUID, true
+}
+
+func sanitizeFloat32(v, fallback, minVal, maxVal float32) float32 {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		v = fallback
+	}
+	return clampFloat32(v, minVal, maxVal)
 }
 
 func clampFloat32(v, minVal, maxVal float32) float32 {
