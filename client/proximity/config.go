@@ -117,38 +117,6 @@ func DecodeHostConfigFromMember(members []LobbyMemberInfo, hostClientID int, map
 	return DefaultRoomConfig(), mappedHostUID, false
 }
 
-// DecodeAndVerifyHostConfig parses lobby metadata and verifies that prox_host_uid matches the
-// Among Us room host. Returns (DefaultRoomConfig(), hostUID, false) whenever host identity cannot be verified.
-func DecodeAndVerifyHostConfig(meta map[string]string, hostClientID int, mapper *PlayerMapper) (RoomConfig, uint64, bool) {
-	if len(meta) == 0 || hostClientID <= 0 || mapper == nil {
-		return DefaultRoomConfig(), 0, false
-	}
-	rawCfg := strings.TrimSpace(meta[MetaKeyRoomConfig])
-	if rawCfg == "" {
-		return DefaultRoomConfig(), 0, false
-	}
-	var parsed RoomConfig
-	if err := json.Unmarshal([]byte(rawCfg), &parsed); err != nil {
-		return DefaultRoomConfig(), 0, false
-	}
-	parsed = parsed.Sanitize()
-
-	hostUID, err := strconv.ParseUint(strings.TrimSpace(meta[MetaKeyHostUID]), 10, 64)
-	if err != nil || hostUID == 0 {
-		return DefaultRoomConfig(), 0, false
-	}
-
-	mappedHostUID, ok := mapper.DiscordUserByClientID(hostClientID)
-	if !ok {
-		return DefaultRoomConfig(), 0, false
-	}
-	if mappedHostUID != hostUID {
-		// Untrusted metadata written by non-host; reject it.
-		return DefaultRoomConfig(), mappedHostUID, false
-	}
-	return parsed, hostUID, true
-}
-
 func sanitizeFloat32(v, fallback, minVal, maxVal float32) float32 {
 	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 		v = fallback

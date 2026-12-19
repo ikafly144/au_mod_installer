@@ -44,6 +44,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	var saveTimer *time.Timer
 	var pendingRoomRules bool
 	var syncDistanceSliders func(proximity.RoomConfig)
+	var syncRoomConfigWidgets func(proximity.RoomConfig)
 
 	persistAndApply := func(roomRulesChanged bool) {
 		saveMu.Lock()
@@ -69,6 +70,9 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			}
 		} else {
 			cur.DefaultRoomConfig = latest.DefaultRoomConfig
+			if syncRoomConfigWidgets != nil {
+				syncRoomConfigWidgets(latest.DefaultRoomConfig)
+			}
 		}
 		cur.Save()
 		s.state.ApplyVoicePreferences(cur)
@@ -575,6 +579,33 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		}
 	}
 
+	syncRoomConfigWidgets = func(rc proximity.RoomConfig) {
+		prevUpdating := updating
+		updating = true
+		rc = rc.Sanitize()
+		maxDistSlider.SetValue(float64(rc.MaxDistance))
+		minDistSlider.SetValue(float64(rc.MinDistance))
+		if rc.FalloffCurve == proximity.FalloffLinear {
+			curveSelect.SetSelected(optFalloffLin)
+		} else {
+			curveSelect.SetSelected(optFalloffExp)
+		}
+		rolloffSlider.SetValue(float64(rc.RolloffFactor))
+		wallsCheck.SetChecked(rc.WallsBlockAudio)
+		wallAttenSlider.SetValue(float64(rc.WallAttenuation))
+		commsCheck.SetChecked(rc.DisableVoiceOnComms)
+		muteVentCheck.SetChecked(rc.MuteInVent)
+		hearVentCheck.SetChecked(rc.HearInVent)
+		camsCheck.SetChecked(rc.HearThroughCameras)
+		camVolSlider.SetValue(float64(rc.CameraVolumeScale))
+		ghostsHearCheck.SetChecked(rc.GhostsHearLiving)
+		ghostsProxCheck.SetChecked(rc.GhostsHearLivingProximity)
+		ghostsVolSlider.SetValue(float64(rc.GhostsHearLivingVolume))
+		introMuteCheck.SetChecked(rc.MuteDuringIntro)
+		debugModeCheck.SetChecked(rc.DebugMode)
+		updating = prevUpdating
+	}
+
 	syncWidgetsToUI := func() {
 		updating = true
 
@@ -606,27 +637,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		echoCheck.SetChecked(cur.EchoCancellation)
 		agcCheck.SetChecked(cur.AGC)
 
-		rc := cur.DefaultRoomConfig.Sanitize()
-		maxDistSlider.SetValue(float64(rc.MaxDistance))
-		minDistSlider.SetValue(float64(rc.MinDistance))
-		if rc.FalloffCurve == proximity.FalloffLinear {
-			curveSelect.SetSelected(optFalloffLin)
-		} else {
-			curveSelect.SetSelected(optFalloffExp)
-		}
-		rolloffSlider.SetValue(float64(rc.RolloffFactor))
-		wallsCheck.SetChecked(rc.WallsBlockAudio)
-		wallAttenSlider.SetValue(float64(rc.WallAttenuation))
-		commsCheck.SetChecked(rc.DisableVoiceOnComms)
-		muteVentCheck.SetChecked(rc.MuteInVent)
-		hearVentCheck.SetChecked(rc.HearInVent)
-		camsCheck.SetChecked(rc.HearThroughCameras)
-		camVolSlider.SetValue(float64(rc.CameraVolumeScale))
-		ghostsHearCheck.SetChecked(rc.GhostsHearLiving)
-		ghostsProxCheck.SetChecked(rc.GhostsHearLivingProximity)
-		ghostsVolSlider.SetValue(float64(rc.GhostsHearLivingVolume))
-		introMuteCheck.SetChecked(rc.MuteDuringIntro)
-		debugModeCheck.SetChecked(rc.DebugMode)
+		syncRoomConfigWidgets(cur.DefaultRoomConfig)
 
 		updating = false
 

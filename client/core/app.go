@@ -55,6 +55,7 @@ type App struct {
 	Proximity      *proximity.Controller
 
 	// Running profile state
+	ipcDispatchMu      sync.Mutex
 	runningProfileMu   sync.Mutex
 	runningProfileID   uuid.UUID
 	launchingProfileID uuid.UUID
@@ -518,9 +519,9 @@ func (a *App) HandleJoinGameDownload(sessionID string, serverBase string) (*prof
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	launcherVer := strings.TrimSpace(rs.Room.LauncherVersion)
+	launcherVer := versioning.NormalizeLauncherVersion(rs.Room.LauncherVersion)
 	if launcherVer == "" {
-		launcherVer = strings.TrimSpace(shared.LauncherVersion)
+		launcherVer = versioning.NormalizeLauncherVersion(shared.LauncherVersion)
 	}
 	joinInfo := &LaunchJoinInfo{
 		LobbyCode:       rs.Room.LobbyCode,

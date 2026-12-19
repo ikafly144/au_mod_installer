@@ -1,8 +1,12 @@
 package uicommon
 
 import (
+	"image/color"
+
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -28,8 +32,62 @@ func NewTappableContainerWithSecondary(content fyne.CanvasObject, tapped func(),
 }
 
 func (c *TappableContainer) CreateRenderer() fyne.WidgetRenderer {
-	return widget.NewSimpleRenderer(c.Content)
+	focusBorder := canvas.NewRectangle(color.Transparent)
+	focusBorder.StrokeColor = theme.Color(theme.ColorNameFocus)
+	focusBorder.StrokeWidth = 2
+	focusBorder.CornerRadius = theme.InputRadiusSize()
+	if !c.focused {
+		focusBorder.Hide()
+	}
+	return &tappableContainerRenderer{
+		container:   c,
+		focusBorder: focusBorder,
+	}
 }
+
+type tappableContainerRenderer struct {
+	container   *TappableContainer
+	focusBorder *canvas.Rectangle
+}
+
+func (r *tappableContainerRenderer) Layout(size fyne.Size) {
+	if r.container.Content != nil {
+		r.container.Content.Move(fyne.NewPos(0, 0))
+		r.container.Content.Resize(size)
+	}
+	r.focusBorder.Move(fyne.NewPos(0, 0))
+	r.focusBorder.Resize(size)
+}
+
+func (r *tappableContainerRenderer) MinSize() fyne.Size {
+	if r.container.Content == nil {
+		return fyne.NewSize(0, 0)
+	}
+	return r.container.Content.MinSize()
+}
+
+func (r *tappableContainerRenderer) Refresh() {
+	r.focusBorder.StrokeColor = theme.Color(theme.ColorNameFocus)
+	r.focusBorder.CornerRadius = theme.InputRadiusSize()
+	if r.container.focused {
+		r.focusBorder.Show()
+	} else {
+		r.focusBorder.Hide()
+	}
+	r.focusBorder.Refresh()
+	if r.container.Content != nil {
+		r.container.Content.Refresh()
+	}
+}
+
+func (r *tappableContainerRenderer) Objects() []fyne.CanvasObject {
+	if r.container.Content == nil {
+		return []fyne.CanvasObject{r.focusBorder}
+	}
+	return []fyne.CanvasObject{r.container.Content, r.focusBorder}
+}
+
+func (r *tappableContainerRenderer) Destroy() {}
 
 func (c *TappableContainer) Tapped(_ *fyne.PointEvent) {
 	if c.OnTapped != nil {

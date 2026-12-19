@@ -24,11 +24,15 @@ func (s *DiscordService) Connect() {
 				user.Drop()
 			}
 			s.signInMu.Lock()
+			if s.authGen != gen || !s.loggedIn {
+				s.signInMu.Unlock()
+				return
+			}
 			s.clientStatus = arg0
 			s.clientError = arg1
 			s.clientErrorCode = arg2
 			s.clientReady = true
-			if uid != 0 && s.authGen == gen && s.loggedIn {
+			if uid != 0 {
 				s.cachedUserID = uid
 			}
 			if len(s.clientReadyCallbacks) > 0 {

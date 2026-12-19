@@ -29,6 +29,7 @@ type profileLaunchLockState struct {
 	GamePID               int    `json:"game_pid,omitzero"`
 	DirectJoinEnabled     bool   `json:"direct_join_enabled,omitzero"`
 	ProximityVoiceEnabled bool   `json:"proximity_voice_enabled,omitzero"`
+	CapabilitiesRecorded  bool   `json:"capabilities_recorded,omitzero"`
 	StartedAtUnixNano     int64  `json:"started_at_unix_nano,omitzero"`
 }
 
@@ -88,6 +89,7 @@ func (l *ProfileLaunchLock) SetGamePID(gamePID int, startedAt time.Time, directJ
 		GamePID:               gamePID,
 		DirectJoinEnabled:     directJoinEnabled,
 		ProximityVoiceEnabled: proximityVoiceEnabled,
+		CapabilitiesRecorded:  true,
 		StartedAtUnixNano:     startedAt.UnixNano(),
 	}
 	if err := writeProfileLockState(l.path, state); err != nil {
@@ -215,6 +217,7 @@ type RunningProfileInfo struct {
 	GamePID               int
 	DirectJoinEnabled     bool
 	ProximityVoiceEnabled bool
+	CapabilitiesRecorded  bool
 	PlayStartedAt         time.Time
 }
 
@@ -267,6 +270,7 @@ func (a *App) LoadRunningProfilesFromLocks() ([]RunningProfileInfo, error) {
 				GamePID:               state.GamePID,
 				DirectJoinEnabled:     state.DirectJoinEnabled,
 				ProximityVoiceEnabled: state.ProximityVoiceEnabled,
+				CapabilitiesRecorded:  state.CapabilitiesRecorded,
 				PlayStartedAt:         playStartedAt,
 			})
 		}

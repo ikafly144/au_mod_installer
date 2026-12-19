@@ -96,27 +96,51 @@ func (m *mockLobbyBackend) CreateOrJoinProximityLobby(secret string, lobbyMeta, 
 	cb(id, nil)
 }
 
+func cloneLobbySnapshot(s *LobbyStateSnapshot) *LobbyStateSnapshot {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.Metadata = maps.Clone(s.Metadata)
+	cp.VoiceParticipants = append([]uint64(nil), s.VoiceParticipants...)
+	cp.CallInfoParticipants = append([]uint64(nil), s.CallInfoParticipants...)
+	cp.VoiceStates = maps.Clone(s.VoiceStates)
+	if s.Members != nil {
+		cp.Members = make([]LobbyMemberInfo, len(s.Members))
+		for i, mem := range s.Members {
+			memCopy := mem
+			memCopy.Metadata = maps.Clone(mem.Metadata)
+			cp.Members[i] = memCopy
+		}
+	}
+	return &cp
+}
+
 func (m *mockLobbyBackend) UpdateProximityLobbyMetadata(lobbyID uint64, secret string, lobbyMeta, memberMeta map[string]string, cb func(err error)) {
 	m.mu.Lock()
 	m.updateCount++
 	err := m.updateErr
 	if err == nil {
+		next := cloneLobbySnapshot(m.snap)
 		if lobbyMeta != nil {
 			m.lastLobby = maps.Clone(lobbyMeta)
-			if m.snap != nil {
-				m.snap.Metadata = maps.Clone(lobbyMeta)
+			if next != nil {
+				next.Metadata = maps.Clone(lobbyMeta)
 			}
 		}
 		if memberMeta != nil {
 			m.lastMember = maps.Clone(memberMeta)
-			if m.snap != nil {
-				for i := range m.snap.Members {
-					if m.snap.Members[i].UserID == m.uid {
-						m.snap.Members[i].Metadata = maps.Clone(memberMeta)
+			if next != nil {
+				for i := range next.Members {
+					if next.Members[i].UserID == m.uid {
+						next.Members[i].Metadata = maps.Clone(memberMeta)
 						break
 					}
 				}
 			}
+		}
+		if next != nil {
+			m.snap = next
 		}
 	}
 	m.mu.Unlock()
@@ -162,7 +186,7 @@ func (m *mockLobbyBackend) GetProximityLobbySnapshot(lobbyID uint64) (*LobbyStat
 	if m.snap == nil || m.snap.LobbyID != lobbyID {
 		return nil, false
 	}
-	return m.snap, true
+	return cloneLobbySnapshot(m.snap), true
 }
 
 func (m *mockLobbyBackend) AddLobbyChangedCallback(cb func(lobbyID uint64)) int { return 1 }
@@ -302,6 +326,9 @@ func TestControllerLifecycleAndStereoToggle(t *testing.T) {
 	assert.Greater(t, target.Pan, float32(0))
 	assert.InDelta(t, 1.0, target.MuffleFactor, 0.01)
 
+	// Stop background loop before direct evaluateStep assertions to avoid ordering races.
+	stopControllerLoop(ctrl)
+
 	// Disabling stereo panning zeroes Pan without restarting the call, while preserving gain & wall muffling.
 	ctrl.SetStereoEnabled(false)
 	assert.False(t, ctrl.SnapshotViewState().StereoEnabled)
@@ -371,22 +398,50 @@ func TestControllerDebugModeHostGated(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return ctrl.SnapshotViewState().LobbyID == 610
 	}, 2*time.Second, 30*time.Millisecond)
+	stopControllerLoop(ctrl)
+
 	ctrl.evaluateStep(time.Now())
 	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
 
-	// Verified host metadata enabling DebugMode propagates to guest.
+	// Shared lobby metadata alone must NOT be trusted to enable DebugMode.
 	hostCfg := DefaultRoomConfig()
 	hostCfg.DebugMode = true
 	lobby.mu.Lock()
-	lobby.snap.Metadata = EncodeLobbyMetadata(hostCfg, 200)
+	next := cloneLobbySnapshot(lobby.snap)
+	next.Metadata = EncodeLobbyMetadata(hostCfg, 200)
+	lobby.snap = next
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Verified host member metadata enabling DebugMode propagates to guest.
+	lobby.mu.Lock()
+	next = cloneLobbySnapshot(lobby.snap)
+	next.Metadata = nil
+	for i := range next.Members {
+		if next.Members[i].UserID == 200 {
+			meta := EncodeLobbyMetadata(hostCfg, 200)
+			meta[MemberMetaClientID] = "2"
+			next.Members[i].Metadata = meta
+		}
+	}
+	lobby.snap = next
 	lobby.mu.Unlock()
 	ctrl.evaluateStep(time.Now())
 	assert.True(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
 
-	// Verified host metadata disabling DebugMode hides it again.
+	// Verified host member metadata disabling DebugMode hides it again.
 	hostCfg.DebugMode = false
 	lobby.mu.Lock()
-	lobby.snap.Metadata = EncodeLobbyMetadata(hostCfg, 200)
+	next = cloneLobbySnapshot(lobby.snap)
+	for i := range next.Members {
+		if next.Members[i].UserID == 200 {
+			meta := EncodeLobbyMetadata(hostCfg, 200)
+			meta[MemberMetaClientID] = "2"
+			next.Members[i].Metadata = meta
+		}
+	}
+	lobby.snap = next
 	lobby.mu.Unlock()
 	ctrl.evaluateStep(time.Now())
 	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
@@ -396,19 +451,17 @@ func TestControllerDebugModeHostGated(t *testing.T) {
 	hostSnap := *guestSnap
 	hostSnap.HostClientID = 1
 	ctrl.OnGameSnapshot(&hostSnap)
-	require.Eventually(t, func() bool {
-		return ctrl.SnapshotViewState().LobbyID == 610
-	}, 2*time.Second, 30*time.Millisecond)
+	ctrl.reconcileMembership(time.Now().Add(joinSettleDelay+time.Second), true)
+	assert.Equal(t, uint64(610), ctrl.SnapshotViewState().LobbyID)
 	ctrl.evaluateStep(time.Now())
 	hostLocalCfg := DefaultRoomConfig()
 	hostLocalCfg.DebugMode = true
 	ctrl.SetDefaultHostConfig(hostLocalCfg)
 	assert.True(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
-	require.Eventually(t, func() bool {
-		lobby.mu.Lock()
-		defer lobby.mu.Unlock()
-		return lobby.updateCount >= 1
-	}, 3*time.Second, 50*time.Millisecond)
+	ctrl.reconcileMembership(time.Now().Add(hostConfigDebounce+time.Second), false)
+	lobby.mu.Lock()
+	assert.GreaterOrEqual(t, lobby.updateCount, 1)
+	lobby.mu.Unlock()
 }
 
 func TestControllerVoiceErrorDisconnectReconnectRecovery(t *testing.T) {
@@ -1392,9 +1445,146 @@ func TestControllerLeaveRetriesOnFailure(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		lobby.mu.Lock()
-		defer lobby.mu.Unlock()
-		return lobby.leaveCount == 2 && lobby.lastLeftLobby == 612
+		done := lobby.leaveCount == 2 && lobby.lastLeftLobby == 612
+		lobby.mu.Unlock()
+		return done && ctrl.SnapshotViewState().LastError == ""
 	}, 3*time.Second, 50*time.Millisecond)
+}
+
+type callbackCaptureLobbyBackend struct {
+	mockLobbyBackend
+	pendingJoinCbs   []func(lobbyID uint64, err error)
+	pendingUpdateCbs []func(err error)
+}
+
+func (m *callbackCaptureLobbyBackend) CreateOrJoinProximityLobby(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
+	m.mu.Lock()
+	m.joinCount++
+	m.lastSecret = secret
+	m.pendingJoinCbs = append(m.pendingJoinCbs, cb)
+	m.mu.Unlock()
+}
+
+func (m *callbackCaptureLobbyBackend) UpdateProximityLobbyMetadata(lobbyID uint64, secret string, lobbyMeta, memberMeta map[string]string, cb func(err error)) {
+	m.mu.Lock()
+	m.updateCount++
+	m.pendingUpdateCbs = append(m.pendingUpdateCbs, cb)
+	m.mu.Unlock()
+}
+
+func TestControllerStaleJoinAttemptIgnored(t *testing.T) {
+	lobby := &callbackCaptureLobbyBackend{mockLobbyBackend: mockLobbyBackend{loggedIn: true, uid: 100}}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "ATT001", "1.1.1.1", 22023, "", 0, "Joined", true)
+	t0 := time.Now()
+	ctrl.reconcileMembership(t0, true)
+	// Expire first attempt and start a retry.
+	ctrl.reconcileMembership(t0.Add(joiningTimeout+time.Second), true)
+
+	lobby.mu.Lock()
+	require.Len(t, lobby.pendingJoinCbs, 2)
+	cb1 := lobby.pendingJoinCbs[0]
+	cb2 := lobby.pendingJoinCbs[1]
+	lobby.mu.Unlock()
+
+	// Stale first failure must not clear retry joiningSecret or set LastError.
+	cb1(0, errors.New("stale join failure"))
+	vs := ctrl.SnapshotViewState()
+	assert.True(t, vs.Joining)
+	assert.Empty(t, vs.LastError)
+
+	// Second attempt succeeds with lobby 902.
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{LobbyID: 902, Members: []LobbyMemberInfo{{UserID: 100}}}
+	lobby.mu.Unlock()
+	cb2(902, nil)
+	assert.Equal(t, uint64(902), ctrl.SnapshotViewState().LobbyID)
+}
+
+func TestControllerManualJoinRebuildsAfterRepeatedCallFailures(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 801}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected, startErr: errors.New("boom")}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetAutoJoin(false)
+	ctrl.OnLegacyLobbyInfo(true, "MAN001", "1.1.1.1", 22023, "", 0, "Joined", true)
+	ctrl.ManualJoin()
+	t0 := time.Now()
+	ctrl.reconcileMembership(t0, true)
+	assert.Equal(t, uint64(801), ctrl.SnapshotViewState().LobbyID)
+
+	for i := 1; i <= maxConsecutiveCallFails; i++ {
+		ctrl.reconcileMembership(t0.Add(time.Duration(i)*time.Minute), false)
+	}
+	lobby.mu.Lock()
+	assert.GreaterOrEqual(t, lobby.leaveCount, 1)
+	lobby.nextLobbyID = 802
+	lobby.mu.Unlock()
+
+	voice.mu.Lock()
+	voice.startErr = nil
+	voice.mu.Unlock()
+
+	// Without calling ManualJoin again, autoJoin=false still rebuilds the manually approved room.
+	ctrl.reconcileMembership(t0.Add(10*time.Minute), false)
+	assert.Equal(t, uint64(802), ctrl.SnapshotViewState().LobbyID)
+	// Next reconcile step starts the voice call on the rebuilt lobby.
+	ctrl.reconcileMembership(t0.Add(10*time.Minute), false)
+	assert.Equal(t, CallStatusConnected, ctrl.SnapshotViewState().CallStatus)
+}
+
+func TestControllerStaleMetadataCallbackIgnoredAfterLeave(t *testing.T) {
+	lobby := &callbackCaptureLobbyBackend{mockLobbyBackend: mockLobbyBackend{loggedIn: true, uid: 100}}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "MET001", "1.1.1.1", 22023, "", 0, "Joined", true)
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{LobbyID: 910, Members: []LobbyMemberInfo{{UserID: 100}}}
+	lobby.mu.Unlock()
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 910
+	ctrl.isLocalHost = true
+	ctrl.currentSecret = ComputeLobbySecret("", 0, "1.1.1.1", 22023, "MET001")
+	ctrl.mu.Unlock()
+
+	cfg := DefaultRoomConfig()
+	cfg.MaxDistance = 9.0
+	ctrl.SetDefaultHostConfig(cfg)
+	ctrl.reconcileMembership(time.Now().Add(hostConfigDebounce+time.Second), false)
+
+	lobby.mu.Lock()
+	cbs := append(([]func(err error))(nil), lobby.pendingUpdateCbs...)
+	lobby.mu.Unlock()
+	require.Len(t, cbs, 1)
+	updateCb := cbs[0]
+
+	ctrl.ManualLeave()
+	updateCb(errors.New("stale metadata failure"))
+	assert.Empty(t, ctrl.SnapshotViewState().LastError)
+}
+
+func TestControllerPendingForceDoesNotOverrideManualLeave(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 920}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.OnLegacyLobbyInfo(true, "FRC001", "1.1.1.1", 22023, "", 0, "Joined", true)
+	ctrl.ManualLeave()
+	ctrl.reconcileMembership(time.Now(), true)
+	lobby.mu.Lock()
+	assert.Equal(t, 0, lobby.joinCount)
+	lobby.mu.Unlock()
 }
 
 func TestControllerLauncherVersionMismatchWarning(t *testing.T) {

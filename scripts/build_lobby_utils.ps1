@@ -28,6 +28,13 @@ $gameLibsVersion = $gameLibsRef.Version.Trim()
 
 if ([string]::IsNullOrWhiteSpace($LibsDir)) {
     $LibsDir = Join-Path ([System.IO.Path]::GetTempPath()) "lobby-utils-libs"
+} else {
+    $LibsDir = [System.IO.Path]::GetFullPath($LibsDir)
+}
+$destFull = if ([System.IO.Path]::IsPathRooted($OutputPath)) {
+    [System.IO.Path]::GetFullPath($OutputPath)
+} else {
+    [System.IO.Path]::GetFullPath((Join-Path $repoRoot $OutputPath))
 }
 
 $env:DOTNET_NOLOGO = "true"
@@ -51,9 +58,18 @@ if ((Test-Path $stampPath) -and (Test-Path $coreDir) -and (Test-Path $interopDir
 
 Push-Location $submoduleDir
 try {
-    dotnet restore $slnPath --nologo
-    if ($LASTEXITCODE -ne 0) {
-        throw "dotnet restore failed with exit code $LASTEXITCODE"
+    $prevAmongUs = $env:AmongUs
+    $prevAmongUsBuild = $env:AmongUsBuild
+    Remove-Item Env:AmongUs -ErrorAction SilentlyContinue
+    Remove-Item Env:AmongUsBuild -ErrorAction SilentlyContinue
+    try {
+        dotnet restore $slnPath --nologo
+        if ($LASTEXITCODE -ne 0) {
+            throw "dotnet restore failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        if ($null -ne $prevAmongUs) { $env:AmongUs = $prevAmongUs }
+        if ($null -ne $prevAmongUsBuild) { $env:AmongUsBuild = $prevAmongUsBuild }
     }
 
     if ($needInterop) {
@@ -134,11 +150,6 @@ if (-not (Test-Path $builtDll)) {
     throw "Built LobbyUtils.dll not found: $builtDll"
 }
 
-$destFull = if ([System.IO.Path]::IsPathRooted($OutputPath)) {
-    $OutputPath
-} else {
-    Join-Path $repoRoot $OutputPath
-}
 $destDir = Split-Path -Path $destFull -Parent
 if (-not (Test-Path $destDir)) {
     New-Item -ItemType Directory -Path $destDir -Force | Out-Null

@@ -34,6 +34,7 @@ type VoiceManager struct {
 	mu                  sync.Mutex
 	activeCall          *discord.Call
 	activeLobbyID       uint64
+	startingLobbyID     uint64
 	callGen             uint64
 	endingDone          chan struct{}
 	status              proximity.VoiceCallStatus
@@ -117,6 +118,7 @@ func (v *VoiceManager) StartCall(lobbyID uint64) error {
 	startGen := v.callGen
 	v.activeCall = nil
 	v.activeLobbyID = 0
+	v.startingLobbyID = lobbyID
 	v.speakingUsers = make(map[uint64]bool)
 	v.appliedTargets = make(map[uint64]appliedTargetState)
 	var oldDone chan struct{}
@@ -198,6 +200,7 @@ func (v *VoiceManager) StartCall(lobbyID uint64) error {
 		err := fmt.Errorf("%w: failed to start call for lobby %d", ErrVoiceCallFailed, lobbyID)
 		v.mu.Lock()
 		if v.callGen == startGen {
+			v.startingLobbyID = 0
 			v.lastErrorText = err.Error()
 		}
 		v.mu.Unlock()
@@ -310,6 +313,7 @@ func (v *VoiceManager) StartCall(lobbyID uint64) error {
 	*callPtr = call
 	v.activeCall = callPtr
 	v.activeLobbyID = lobbyID
+	v.startingLobbyID = 0
 	v.rawStatus = callPtr.GetStatus()
 	v.status = mapCallStatus(v.rawStatus)
 	v.lastCallError = discord.CallErrorNone
@@ -344,24 +348,36 @@ func (v *VoiceManager) EndCall(lobbyID uint64) error {
 	v.mu.Lock()
 	if lobbyID == 0 {
 		lobbyID = v.activeLobbyID
+		if lobbyID == 0 {
+			lobbyID = v.startingLobbyID
+		}
 	}
-	v.callGen++
+	matchesActive := lobbyID == 0 || v.activeLobbyID == lobbyID || v.startingLobbyID == lobbyID
 	var call *discord.Call
-	if v.activeLobbyID == lobbyID || lobbyID == 0 {
+	var done chan struct{}
+	if matchesActive {
+		v.callGen++
 		call = v.activeCall
 		v.activeCall = nil
 		v.activeLobbyID = 0
+		v.startingLobbyID = 0
 		v.rawStatus = discord.CallStatusDisconnected
 		v.status = proximity.CallStatusDisconnected
 		v.speakingUsers = make(map[uint64]bool)
 		v.appliedTargets = make(map[uint64]appliedTargetState)
-	}
-	var done chan struct{}
-	if v.client != nil && lobbyID != 0 {
-		done = make(chan struct{})
-		v.endingDone = done
+		if v.client != nil && lobbyID != 0 {
+			done = make(chan struct{})
+			v.endingDone = done
+		}
 	}
 	v.mu.Unlock()
+
+	if !matchesActive {
+		if lobbyID != 0 {
+			v.endSDKCallAsync(lobbyID, nil, nil)
+		}
+		return nil
+	}
 
 	empty := make(map[uint64]proximity.ParticipantAudioTarget)
 	v.dspTargets.Store(&empty)
@@ -379,6 +395,7 @@ func (v *VoiceManager) EndAllCalls() {
 	call := v.activeCall
 	v.activeCall = nil
 	v.activeLobbyID = 0
+	v.startingLobbyID = 0
 	v.rawStatus = discord.CallStatusDisconnected
 	v.status = proximity.CallStatusDisconnected
 	v.speakingUsers = make(map[uint64]bool)

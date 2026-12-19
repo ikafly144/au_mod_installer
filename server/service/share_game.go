@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -41,12 +40,22 @@ type ipRateState struct {
 	Count       int
 }
 
+type shareGameDedupeKey struct {
+	IP              string
+	AupackSHA256    [sha256.Size]byte
+	LobbyCode       string
+	MatchMakerIP    string
+	MatchMakerPort  uint16
+	GameVersion     string
+	LauncherVersion string
+}
+
 type shareGameManager struct {
 	mu             sync.Mutex
 	sessions       map[string]*sharedGameSession
 	sessionByIP    map[string]string
 	rateByIP       map[string]*ipRateState
-	dedupeByIPRoom map[string]*sharedGameSession
+	dedupeByIPRoom map[shareGameDedupeKey]*sharedGameSession
 }
 
 func newShareGameManager() *shareGameManager {
@@ -54,7 +63,7 @@ func newShareGameManager() *shareGameManager {
 		sessions:       make(map[string]*sharedGameSession),
 		sessionByIP:    make(map[string]string),
 		rateByIP:       make(map[string]*ipRateState),
-		dedupeByIPRoom: make(map[string]*sharedGameSession),
+		dedupeByIPRoom: make(map[shareGameDedupeKey]*sharedGameSession),
 	}
 }
 
@@ -232,9 +241,16 @@ func (m *shareGameManager) deleteSessionLocked(sessionID string) {
 	}
 }
 
-func dedupeRoomKey(ip string, aupack []byte, room restcommon.RoomInfo) string {
-	sum := sha256.Sum256(aupack)
-	return fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s", ip, hex.EncodeToString(sum[:]), room.LobbyCode, room.MatchMakerIp, room.MatchMakerPort, room.GameVersion, room.LauncherVersion)
+func dedupeRoomKey(ip string, aupack []byte, room restcommon.RoomInfo) shareGameDedupeKey {
+	return shareGameDedupeKey{
+		IP:              ip,
+		AupackSHA256:    sha256.Sum256(aupack),
+		LobbyCode:       room.LobbyCode,
+		MatchMakerIP:    room.MatchMakerIp,
+		MatchMakerPort:  room.MatchMakerPort,
+		GameVersion:     room.GameVersion,
+		LauncherVersion: room.LauncherVersion,
+	}
 }
 
 func randomURLToken(size int) (string, error) {

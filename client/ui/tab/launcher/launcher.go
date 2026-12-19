@@ -562,8 +562,27 @@ func (l *Launcher) restoreRunningProfiles() {
 			slog.Warn("Skipping running profile lock because profile was not found", "profile_id", info.ProfileID, "game_pid", info.GamePID)
 			continue
 		}
-		directJoinEnabled := info.DirectJoinEnabled || l.state.Core.ProfileHasDirectJoin(prof, prof.Versions())
-		proximityEnabled := info.ProximityVoiceEnabled || l.state.Core.ProfileHasProximityVoice(prof, prof.Versions())
+		directJoinEnabled := info.DirectJoinEnabled
+		proximityEnabled := info.ProximityVoiceEnabled
+		if !info.CapabilitiesRecorded {
+			hasLegacyLobbyUtils := false
+			for _, v := range prof.Versions() {
+				if v.ModID == modmgr.ModIDLobbyUtils {
+					hasLegacyLobbyUtils = true
+					break
+				}
+			}
+			if !hasLegacyLobbyUtils && l.state.Core.ConfigDir != "" {
+				pluginPath := filepath.Join(l.state.Core.ConfigDir, "profiles", info.ProfileID.String(), filepath.FromSlash(lobbyutils.PluginRelPath))
+				if stat, statErr := os.Stat(pluginPath); statErr == nil && !stat.IsDir() {
+					hasLegacyLobbyUtils = true
+				}
+			}
+			if hasLegacyLobbyUtils {
+				directJoinEnabled = true
+				proximityEnabled = true
+			}
+		}
 		slog.Info("Restoring running profile from lock file", "profile_id", info.ProfileID, "game_pid", info.GamePID, "direct_join", directJoinEnabled, "proximity_voice", proximityEnabled, "play_started_at", info.PlayStartedAt)
 		l.state.Core.SetRunningDirectJoin(directJoinEnabled)
 		l.state.Core.SetRunningProximityVoice(proximityEnabled)
@@ -1722,7 +1741,7 @@ func (l *Launcher) handleGameLink(joinURI *core.JoinGameLink) {
 			}
 
 			runningProfileID, runningPID := l.state.Core.CurrentRunningProfileAndPID()
-			if runningProfile, ok := l.state.Core.ProfileManager.Get(runningProfileID); ok && runningPID > 0 && runningProfile.MatchesShared(*shared) && l.state.Core.ProfileHasDirectJoin(runningProfile, runningProfile.Versions()) {
+			if runningProfile, ok := l.state.Core.ProfileManager.Get(runningProfileID); ok && runningPID > 0 && runningProfile.MatchesShared(*shared) && l.state.Core.IsDirectJoinEnabledForRunningProfile() {
 				if !l.trySendDirectJoin(runningPID, *joinInfo) {
 					return
 				}
@@ -2324,17 +2343,20 @@ func (l *Launcher) runLaunch() {
 	l.state.ClearError()
 	path, err := l.state.SelectedGamePath.Get()
 	if err != nil || path == "" {
+		_ = l.state.TakePendingJoinInfo()
 		l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.error.no_path", "Game path is not specified.")))
 		return
 	}
 
 	if l.selectedProfileID == uuid.Nil() {
+		_ = l.state.TakePendingJoinInfo()
 		l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.error.no_profile", "Please select a profile to launch.")))
 		return
 	}
 
 	binaryType, err := aumgr.GetBinaryType(path)
 	if err != nil {
+		_ = l.state.TakePendingJoinInfo()
 		dialog.ShowError(err, l.state.Window)
 		return
 	}
@@ -2348,10 +2370,12 @@ func (l *Launcher) runLaunch() {
 		}
 	}
 	if targetProfile.ID == uuid.Nil() {
+		_ = l.state.TakePendingJoinInfo()
 		l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.error.no_profile", "Please select a profile to launch.")))
 		return
 	}
 	if l.state.Core.IsAnyProfileBusy() {
+		_ = l.state.TakePendingJoinInfo()
 		l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("error.game_already_running", "Already running.")))
 		return
 	}
@@ -2382,6 +2406,7 @@ func (l *Launcher) runLaunch() {
 				l.checkLaunchState()
 			})
 			if launchErr != nil {
+				_ = l.state.TakePendingJoinInfo()
 				l.state.SetError(launchErr)
 				uicommon.Alert(
 					lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
@@ -3024,13 +3049,15 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 		},
 	)
 	applyLatestBtn.Hide()
+	initialLobbyUtils := currentProfile.IsLobbyUtilsEnabled()
+	currentProfile.SetLobbyUtilsEnabled(initialLobbyUtils)
 	lobbyUtilsCheck := widget.NewCheck(
 		lang.LocalizeKey("profile.lobby_utils.enabled", "Enable Launcher Features"),
 		func(b bool) {
 			currentProfile.SetLobbyUtilsEnabled(b)
 		},
 	)
-	lobbyUtilsCheck.SetChecked(currentProfile.IsLobbyUtilsEnabled())
+	lobbyUtilsCheck.SetChecked(initialLobbyUtils)
 
 	refreshModList = func() {
 		versions := currentProfile.Versions()

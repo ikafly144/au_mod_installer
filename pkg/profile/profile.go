@@ -144,12 +144,18 @@ func (p *Profile) MatchesSharedModVersions(shared SharedProfile) bool {
 	return localCount == sharedCount
 }
 
-// MatchesShared checks if the profile ID and mod versions match the shared profile.
+// MatchesShared checks if the profile ID, mod versions, and explicit LobbyUtils toggle match the shared profile.
 func (p *Profile) MatchesShared(shared SharedProfile) bool {
 	if p == nil || p.ID != shared.ID {
 		return false
 	}
-	return p.MatchesSharedModVersions(shared)
+	if !p.MatchesSharedModVersions(shared) {
+		return false
+	}
+	if shared.LobbyUtils != nil && p.IsLobbyUtilsEnabled() != *shared.LobbyUtils {
+		return false
+	}
+	return true
 }
 
 func (p *Profile) PlayDuration() time.Duration {

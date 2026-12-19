@@ -10,6 +10,15 @@ CONFIG="${LOBBY_UTILS_CONFIG:-Release}"
 OUT_PATH="${1:-$REPO_ROOT/client/bundled/lobbyutils/LobbyUtils.dll}"
 LIBS_DIR="${LOBBY_UTILS_LIBS_DIR:-$SUBMODULE_DIR/.amongus-libs}"
 
+resolve_abs_path() {
+    case "$1" in
+        /*) printf '%s' "$1" ;;
+        *) printf '%s/%s' "$PWD" "$1" ;;
+    esac
+}
+OUT_PATH=$(resolve_abs_path "$OUT_PATH")
+LIBS_DIR=$(resolve_abs_path "$LIBS_DIR")
+
 if [ ! -f "$CSPROJ" ]; then
     echo "error: LobbyUtils.csproj not found: $CSPROJ" >&2
     exit 1
@@ -47,7 +56,7 @@ if [ -d "$CORE_DIR" ] && [ -d "$INTEROP_DIR" ]; then
 fi
 
 cd "$SUBMODULE_DIR"
-dotnet restore "$SLN" --nologo
+env -u AmongUs -u AmongUsBuild dotnet restore "$SLN" --nologo
 
 if [ "$NEED_INTEROP" -eq 1 ]; then
     echo "Generating lobby-utils interop libs for AmongUs.GameLibs.Steam $GAME_LIBS_VERSION..."

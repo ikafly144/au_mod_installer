@@ -204,6 +204,30 @@ func TestProfile_MatchesShared(t *testing.T) {
 		}
 		assert.True(t, pWithLegacy.MatchesShared(sharedWithoutLegacy))
 	})
+
+	t.Run("compares explicit LobbyUtils toggle", func(t *testing.T) {
+		tr := true
+		fa := false
+		localOff := p.Clone()
+		localOff.SetLobbyUtilsEnabled(false)
+		sharedOn := SharedProfile{
+			ID:          id,
+			ModVersions: map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
+			LobbyUtils:  &tr,
+		}
+		sharedOff := SharedProfile{
+			ID:          id,
+			ModVersions: map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
+			LobbyUtils:  &fa,
+		}
+		sharedNil := SharedProfile{
+			ID:          id,
+			ModVersions: map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
+		}
+		assert.False(t, localOff.MatchesShared(sharedOn))
+		assert.True(t, localOff.MatchesShared(sharedOff))
+		assert.True(t, localOff.MatchesShared(sharedNil))
+	})
 }
 
 func TestProfile_LobbyUtilsToggleAndNormalize(t *testing.T) {

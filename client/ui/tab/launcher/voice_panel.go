@@ -1131,6 +1131,7 @@ func (vp *voicePanel) showManualLinkDialog(part proximity.ParticipantView, unlin
 type voiceDialogSlider struct {
 	slider *widget.Slider
 	row    *fyne.Container
+	dirty  bool
 }
 
 func newVoiceDialogSlider(minVal, maxVal, step, value float64, format func(float64) string) *voiceDialogSlider {
@@ -1140,13 +1141,15 @@ func newVoiceDialogSlider(minVal, maxVal, step, value float64, format func(float
 	valLbl := widget.NewLabel(format(value))
 	valLbl.Alignment = fyne.TextAlignTrailing
 	valLbl.TextStyle = fyne.TextStyle{Monospace: true}
+	ds := &voiceDialogSlider{slider: sl}
 	sl.OnChanged = func(v float64) {
+		ds.dirty = true
 		valLbl.SetText(format(v))
 	}
 	sizer := canvas.NewRectangle(color.Transparent)
 	sizer.SetMinSize(fyne.NewSize(84, 0))
-	row := container.NewBorder(nil, nil, nil, container.NewStack(sizer, valLbl), sl)
-	return &voiceDialogSlider{slider: sl, row: row}
+	ds.row = container.NewBorder(nil, nil, nil, container.NewStack(sizer, valLbl), sl)
+	return ds
 }
 
 func newVoiceDialogField(title string, ctrl fyne.CanvasObject) fyne.CanvasObject {
@@ -1256,24 +1259,36 @@ func (vp *voicePanel) showRoomConfigDialog() {
 				return
 			}
 			next := cfg
-			next.MaxDistance = float32(maxDistSlider.slider.Value)
-			next.MinDistance = float32(minDistSlider.slider.Value)
+			if maxDistSlider.dirty {
+				next.MaxDistance = float32(maxDistSlider.slider.Value)
+			}
+			if minDistSlider.dirty {
+				next.MinDistance = float32(minDistSlider.slider.Value)
+			}
 			if curveSelect.Selected == optFalloffLin {
 				next.FalloffCurve = proximity.FalloffLinear
 			} else {
 				next.FalloffCurve = proximity.FalloffExponential
 			}
-			next.RolloffFactor = float32(rolloffSlider.slider.Value)
+			if rolloffSlider.dirty {
+				next.RolloffFactor = float32(rolloffSlider.slider.Value)
+			}
 			next.WallsBlockAudio = wallsCheck.Checked
-			next.WallAttenuation = float32(wallAttenSlider.slider.Value)
+			if wallAttenSlider.dirty {
+				next.WallAttenuation = float32(wallAttenSlider.slider.Value)
+			}
 			next.DisableVoiceOnComms = commsCheck.Checked
 			next.MuteInVent = muteVentCheck.Checked
 			next.HearInVent = hearVentCheck.Checked
 			next.HearThroughCameras = camsCheck.Checked
-			next.CameraVolumeScale = float32(camVolSlider.slider.Value)
+			if camVolSlider.dirty {
+				next.CameraVolumeScale = float32(camVolSlider.slider.Value)
+			}
 			next.GhostsHearLiving = ghostsHearCheck.Checked
 			next.GhostsHearLivingProximity = ghostsProxCheck.Checked
-			next.GhostsHearLivingVolume = float32(ghostsVolSlider.slider.Value)
+			if ghostsVolSlider.dirty {
+				next.GhostsHearLivingVolume = float32(ghostsVolSlider.slider.Value)
+			}
 			next.MuteDuringIntro = introMuteCheck.Checked
 			next.DebugMode = debugModeCheck.Checked
 			next = next.Sanitize()

@@ -56,32 +56,6 @@ func TestConfigEncodeDecodeAndTamperRejection(t *testing.T) {
 	cfg.MaxDistance = 8.5
 	cfg.WallsBlockAudio = false
 
-	// Valid host metadata
-	meta := EncodeLobbyMetadata(cfg, 1001)
-	decoded, hostUID, verified := DecodeAndVerifyHostConfig(meta, 10, mapper)
-	assert.True(t, verified)
-	assert.Equal(t, uint64(1001), hostUID)
-	assert.InDelta(t, 8.5, decoded.MaxDistance, 0.001)
-	assert.False(t, decoded.WallsBlockAudio)
-
-	// Tampered metadata claiming non-host UID 2002 is host
-	tampered := EncodeLobbyMetadata(cfg, 2002)
-	decodedTampered, resolvedHost, verifiedTampered := DecodeAndVerifyHostConfig(tampered, 10, mapper)
-	assert.False(t, verifiedTampered)
-	assert.Equal(t, uint64(1001), resolvedHost)
-	assert.Equal(t, DefaultRoomConfig(), decodedTampered, "tampered non-host metadata must fall back to defaults")
-
-	// Unmapped host or invalid hostClientID must return defaults and verified=false
-	decodedNoHost, hostUIDZero, okNoHost := DecodeAndVerifyHostConfig(meta, 0, mapper)
-	assert.False(t, okNoHost)
-	assert.Equal(t, uint64(0), hostUIDZero)
-	assert.Equal(t, DefaultRoomConfig(), decodedNoHost)
-
-	decodedUnmapped, hostUIDUnmapped, okUnmapped := DecodeAndVerifyHostConfig(meta, 999, mapper)
-	assert.False(t, okUnmapped)
-	assert.Equal(t, uint64(0), hostUIDUnmapped)
-	assert.Equal(t, DefaultRoomConfig(), decodedUnmapped)
-
 	// DecodeHostConfigFromMember verifies host member metadata and rejects non-host metadata
 	nonHostMembers := []LobbyMemberInfo{
 		{UserID: 1001, Metadata: map[string]string{MemberMetaClientID: "10"}},
@@ -93,6 +67,17 @@ func TestConfigEncodeDecodeAndTamperRejection(t *testing.T) {
 	assert.Equal(t, uint64(1001), resolvedMemHost)
 	assert.Equal(t, DefaultRoomConfig(), decMemNoHost)
 
+	// Unmapped host or invalid hostClientID must return defaults and verified=false
+	decodedNoHost, hostUIDZero, okNoHost := DecodeHostConfigFromMember(nonHostMembers, 0, mapper)
+	assert.False(t, okNoHost)
+	assert.Equal(t, uint64(0), hostUIDZero)
+	assert.Equal(t, DefaultRoomConfig(), decodedNoHost)
+
+	decodedUnmapped, hostUIDUnmapped, okUnmapped := DecodeHostConfigFromMember(nonHostMembers, 999, mapper)
+	assert.False(t, okUnmapped)
+	assert.Equal(t, uint64(0), hostUIDUnmapped)
+	assert.Equal(t, DefaultRoomConfig(), decodedUnmapped)
+
 	hostMembers := []LobbyMemberInfo{
 		{UserID: 1001, Metadata: EncodeLobbyMetadata(cfg, 1001)},
 		{UserID: 2002, Metadata: map[string]string{MemberMetaClientID: "20"}},
@@ -103,6 +88,19 @@ func TestConfigEncodeDecodeAndTamperRejection(t *testing.T) {
 	assert.Equal(t, uint64(1001), resolvedMemHostOK)
 	assert.InDelta(t, 8.5, decMemHost.MaxDistance, 0.001)
 	assert.False(t, decMemHost.WallsBlockAudio)
+
+	// Duplicate self-reported ClientID claims must be rejected as ambiguous.
+	spoofMembers := []LobbyMemberInfo{
+		{UserID: 1001, Metadata: map[string]string{MemberMetaClientID: "10"}},
+		{UserID: 2002, Metadata: EncodeLobbyMetadata(cfg, 2002)},
+	}
+	spoofMembers[1].Metadata[MemberMetaClientID] = "10"
+	mapper.ResetResolved()
+	mapper.SyncMembers(spoofMembers)
+	decSpoof, resolvedSpoof, okSpoof := DecodeHostConfigFromMember(spoofMembers, 10, mapper)
+	assert.False(t, okSpoof)
+	assert.Equal(t, uint64(0), resolvedSpoof)
+	assert.Equal(t, DefaultRoomConfig(), decSpoof)
 
 	// NaN / +/-Inf sanitization falls back to DefaultRoomConfig values
 	nanDef := DefaultRoomConfig()

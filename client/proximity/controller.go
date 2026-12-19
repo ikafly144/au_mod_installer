@@ -29,6 +29,7 @@ const (
 	callStartGraceDelay     = 3 * time.Second
 	maxConsecutiveCallFails = 3
 	missingLobbySnapTimeout = 3 * time.Second
+	legacyFallbackGrace     = 3 * time.Second
 )
 
 // Controller coordinates Among Us game state, Discord lobby synchronization,
@@ -48,20 +49,24 @@ type Controller struct {
 	defaultCfg      RoomConfig
 
 	// Game / IPC state
-	ipcConnected   bool
-	v2SessionSeen  bool
-	lastSnapshot   *GameSnapshot
-	lastSnapshotAt time.Time
-	legacyRoom     *legacyRoomInfo
+	ipcConnected    bool
+	v2SessionSeen   bool
+	lastSnapshot    *GameSnapshot
+	lastSnapshotAt  time.Time
+	legacyRoom      *legacyRoomInfo
+	legacyRoomSince time.Time
 
 	// Active Discord lobby / call state
 	sessionGen               uint64
+	joinAttemptID            uint64
 	currentSecret            string
 	joiningSecret            string
 	joiningStartedAt         time.Time
 	activeLobbyID            uint64
 	manualDisconnected       bool
 	manualDisconnectedSecret string
+	manualJoinSecret         string
+	manualJoinPending        bool
 	callStartedLobbyID       uint64
 	callStartedAt            time.Time
 	callRetryAt              time.Time
@@ -78,8 +83,10 @@ type Controller struct {
 	pendingHostCfg      *RoomConfig
 	hostCfgGen          uint64
 	hostUpdateInFlight  bool
+	hostUpdateGen       uint64
 	rateLimitUntil      time.Time
 	lastError           string
+	lastLeaveErrLobbyID uint64
 	noAudioInputWarning bool
 	pttActive           bool
 
@@ -444,6 +451,7 @@ func (c *Controller) OnGameSnapshot(snap *GameSnapshot) {
 	c.ipcConnected = true
 	c.v2SessionSeen = true
 	c.legacyRoom = nil
+	c.legacyRoomSince = time.Time{}
 	if snap != nil {
 		cp := *snap
 		cp.Players = append([]PlayerState(nil), snap.Players...)
@@ -479,6 +487,7 @@ func (c *Controller) OnLegacyLobbyInfo(connected bool, lobbyCode, serverIP strin
 		c.mu.Unlock()
 		return
 	}
+	prevLegacy := c.legacyRoom
 	c.legacyRoom = &legacyRoomInfo{
 		Connected:      connected,
 		LobbyCode:      lobbyCode,
@@ -494,9 +503,21 @@ func (c *Controller) OnLegacyLobbyInfo(connected bool, lobbyCode, serverIP strin
 		if c.roomDetectedAt.IsZero() {
 			c.roomDetectedAt = now
 		}
-	} else if c.disconnectedAt.IsZero() {
-		c.disconnectedAt = now
-		c.roomDetectedAt = time.Time{}
+		if prevLegacy == nil || !prevLegacy.Connected ||
+			prevLegacy.LobbyCode != lobbyCode ||
+			prevLegacy.ServerIP != serverIP ||
+			prevLegacy.ServerPort != serverPort ||
+			prevLegacy.MatchMakerIP != matchMakerIP ||
+			prevLegacy.MatchMakerPort != matchMakerPort ||
+			c.legacyRoomSince.IsZero() {
+			c.legacyRoomSince = now
+		}
+	} else {
+		c.legacyRoomSince = time.Time{}
+		if c.disconnectedAt.IsZero() {
+			c.disconnectedAt = now
+			c.roomDetectedAt = time.Time{}
+		}
 	}
 	c.mu.Unlock()
 }
@@ -508,8 +529,11 @@ func (c *Controller) OnGameExited() {
 	c.v2SessionSeen = false
 	c.lastSnapshot = nil
 	c.legacyRoom = nil
+	c.legacyRoomSince = time.Time{}
 	c.manualDisconnected = false
 	c.manualDisconnectedSecret = ""
+	c.manualJoinSecret = ""
+	c.manualJoinPending = false
 	c.pendingHostCfg = nil
 	c.hostConfigDirtyAt = time.Time{}
 	c.hostUpdateInFlight = false
@@ -520,6 +544,7 @@ func (c *Controller) OnGameExited() {
 	c.resetGhostVisibilityLocked()
 	c.mu.Unlock()
 
+	c.mapper.ResetResolved()
 	c.leaveActiveLobbyAndCall()
 	c.notifyUI(true)
 }
@@ -543,6 +568,7 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 		return
 	}
 	c.sessionGen++
+	c.joinAttemptID++
 	c.activeLobbyID = 0
 	c.callStartedLobbyID = 0
 	c.callStartedAt = time.Time{}
@@ -557,6 +583,7 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 	c.prevTargets = make(map[uint64]ParticipantAudioTarget)
 	c.mu.Unlock()
 
+	c.mapper.ResetResolved()
 	if c.voice != nil {
 		go func() {
 			_ = c.voice.EndCall(lobbyID)
@@ -568,13 +595,23 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 
 // ManualJoin manually joins (or rejoins) the Discord proximity lobby/call for the current room.
 func (c *Controller) ManualJoin() {
+	now := time.Now()
 	c.mu.Lock()
 	c.manualDisconnected = false
 	c.manualDisconnectedSecret = ""
+	if c.lobby != nil {
+		secret, _, _, _, _ := c.desiredRoomSessionLocked(now)
+		c.manualJoinSecret = secret
+		c.manualJoinPending = secret == ""
+	} else {
+		c.manualJoinSecret = ""
+		c.manualJoinPending = false
+	}
 	c.rateLimitUntil = time.Time{}
 	c.callRetryAt = time.Time{}
 	c.callFailCount = 0
 	c.lastError = ""
+	c.lastLeaveErrLobbyID = 0
 	c.missingSnapSince = time.Time{}
 	c.mu.Unlock()
 	c.wakeRunLoop(true)
@@ -592,7 +629,10 @@ func (c *Controller) ManualLeave() {
 	}
 	c.manualDisconnected = true
 	c.manualDisconnectedSecret = secret
+	c.manualJoinSecret = ""
+	c.manualJoinPending = false
 	c.lastError = ""
+	c.lastLeaveErrLobbyID = 0
 	c.callRetryAt = time.Time{}
 	c.callFailCount = 0
 	c.mu.Unlock()
@@ -642,9 +682,11 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 
 	c.mu.Lock()
 	if c.joiningSecret != "" && !c.joiningStartedAt.IsZero() && now.Sub(c.joiningStartedAt) >= joiningTimeout {
+		c.joinAttemptID++
 		c.joiningSecret = ""
 		c.joiningStartedAt = time.Time{}
 		c.lastError = "lobby join timed out"
+		c.lastLeaveErrLobbyID = 0
 	}
 	enabled := c.enabled
 	autoJoin := c.autoJoin
@@ -653,6 +695,11 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	loggedIn := c.lobby.IsLoggedIn()
 	clientReady := c.lobby.IsClientReady()
 	secret, lobbyMeta, memberMeta, isHost, hasReadyIDs := c.desiredRoomSessionLocked(now)
+	if c.manualJoinPending && secret != "" {
+		c.manualJoinSecret = secret
+		c.manualJoinPending = false
+	}
+	manualJoinSecret := c.manualJoinSecret
 	activeLobbyID := c.activeLobbyID
 	currentSecret := c.currentSecret
 	joiningSecret := c.joiningSecret
@@ -694,19 +741,26 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	// Switched to a different Among Us lobby: reset manualDisconnected and leave previous lobby.
 	if (currentSecret != "" && currentSecret != secret) || (manualDisc && manualDiscSecret != "" && manualDiscSecret != secret) {
 		c.mu.Lock()
+		c.joinAttemptID++
 		c.manualDisconnected = false
 		c.manualDisconnectedSecret = ""
+		if c.manualJoinSecret != secret {
+			c.manualJoinSecret = ""
+			c.manualJoinPending = false
+		}
 		c.lastSentMemberMeta = nil
 		c.lastSentHostCfg = nil
 		c.mu.Unlock()
+		c.mapper.ResetResolved()
 		if activeLobbyID != 0 {
 			c.leaveActiveLobbyAndCall()
 		}
 		manualDisc = false
+		manualJoinSecret = ""
 		activeLobbyID = 0
 	}
 
-	if manualDisc && !force {
+	if manualDisc {
 		return
 	}
 
@@ -716,7 +770,8 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 
 	// Need to join a lobby.
 	if activeLobbyID == 0 {
-		if !autoJoin && !force {
+		manualApproved := manualJoinSecret != "" && manualJoinSecret == secret
+		if !autoJoin && !force && !manualApproved {
 			return
 		}
 		if joiningSecret == secret {
@@ -737,10 +792,17 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			c.mu.Unlock()
 			return
 		}
+		if c.manualDisconnected {
+			c.mu.Unlock()
+			return
+		}
+		c.joinAttemptID++
+		attemptID := c.joinAttemptID
 		c.joiningSecret = secret
 		c.joiningStartedAt = now
 		c.currentSecret = secret
 		c.lastError = ""
+		c.lastLeaveErrLobbyID = 0
 		joinGen := c.sessionGen
 		c.mu.Unlock()
 
@@ -751,12 +813,21 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 
 		c.lobby.CreateOrJoinProximityLobby(secret, sentLobbyMeta, memberMeta, func(lobbyID uint64, err error) {
 			c.mu.Lock()
+			if c.joinAttemptID != attemptID {
+				shouldLeave := err == nil && lobbyID != 0 && c.activeLobbyID != lobbyID
+				c.mu.Unlock()
+				if shouldLeave {
+					c.leaveLobbyWithRetry(lobbyID, 2)
+				}
+				return
+			}
 			if c.joiningSecret == secret {
 				c.joiningSecret = ""
 				c.joiningStartedAt = time.Time{}
 			}
 			if err != nil {
 				c.lastError = err.Error()
+				c.lastLeaveErrLobbyID = 0
 				if errors.Is(err, ErrRateLimited) {
 					c.rateLimitUntil = time.Now().Add(rateLimitBackoff)
 				}
@@ -870,6 +941,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			if err := c.voice.StartCall(activeLobbyID); err != nil {
 				c.mu.Lock()
 				c.lastError = err.Error()
+				c.lastLeaveErrLobbyID = 0
 				c.callFailCount++
 				failCount := c.callFailCount
 				c.callRetryAt = now.Add(callRetryBackoff(failCount))
@@ -888,6 +960,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 					c.callStartedAt = time.Now()
 					c.callRetryAt = time.Time{}
 					c.lastError = ""
+					c.lastLeaveErrLobbyID = 0
 				}
 				c.mu.Unlock()
 			}
@@ -934,22 +1007,37 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			updLobbyMeta = cachedLobbyMeta
 		}
 		c.mu.Lock()
+		metaGen := c.sessionGen
+		if c.activeLobbyID != activeLobbyID || c.currentSecret != secret || c.manualDisconnected || !c.enabled {
+			c.mu.Unlock()
+			return
+		}
 		if needMemberUpdate {
 			c.memberMetaDirtyAt = time.Time{}
 		}
 		if needHostUpdate {
+			if c.hostUpdateInFlight {
+				c.mu.Unlock()
+				return
+			}
 			c.hostUpdateInFlight = true
+			c.hostUpdateGen = metaGen
 			sendHostGen = hostCfgGen
 		}
 		c.mu.Unlock()
 
 		c.lobby.UpdateProximityLobbyMetadata(activeLobbyID, secret, updLobbyMeta, updMemberMeta, func(err error) {
 			c.mu.Lock()
-			if needHostUpdate {
+			if needHostUpdate && c.hostUpdateGen == metaGen {
 				c.hostUpdateInFlight = false
+			}
+			if c.sessionGen != metaGen || c.activeLobbyID != activeLobbyID || c.manualDisconnected {
+				c.mu.Unlock()
+				return
 			}
 			if err != nil {
 				c.lastError = err.Error()
+				c.lastLeaveErrLobbyID = 0
 				if errors.Is(err, ErrRateLimited) {
 					c.rateLimitUntil = time.Now().Add(rateLimitBackoff)
 				}
@@ -1112,12 +1200,24 @@ func (c *Controller) leaveLobbyWithRetry(lobbyID uint64, retriesLeft int) {
 	}
 	c.lobby.LeaveProximityLobby(lobbyID, func(err error) {
 		if err == nil {
+			c.mu.Lock()
+			cleared := false
+			if c.lastLeaveErrLobbyID == lobbyID {
+				c.lastError = ""
+				c.lastLeaveErrLobbyID = 0
+				cleared = true
+			}
+			c.mu.Unlock()
+			if cleared {
+				c.notifyUI(true)
+			}
 			return
 		}
 		c.mu.Lock()
 		stillDifferent := c.activeLobbyID != lobbyID
 		if stillDifferent {
 			c.lastError = err.Error()
+			c.lastLeaveErrLobbyID = lobbyID
 		}
 		ctx := c.ctx
 		c.mu.Unlock()
@@ -1140,6 +1240,7 @@ func (c *Controller) leaveActiveLobbyAndCall() {
 	lobbyID := c.activeLobbyID
 	callLobbyID := c.callStartedLobbyID
 	c.sessionGen++
+	c.joinAttemptID++
 	c.activeLobbyID = 0
 	c.callStartedLobbyID = 0
 	c.callStartedAt = time.Time{}
@@ -1151,12 +1252,14 @@ func (c *Controller) leaveActiveLobbyAndCall() {
 	c.joiningStartedAt = time.Time{}
 	c.lastSentMemberMeta = nil
 	c.lastSentHostCfg = nil
+	c.hostUpdateInFlight = false
 	c.cachedSnapshot = nil
 	c.hostLauncherVersion = ""
 	c.launcherVersionMismatch = false
 	c.prevTargets = make(map[uint64]ParticipantAudioTarget)
 	c.mu.Unlock()
 
+	c.mapper.ResetResolved()
 	endCallLobbyID := callLobbyID
 	if endCallLobbyID == 0 {
 		endCallLobbyID = lobbyID
@@ -1235,6 +1338,7 @@ func (c *Controller) evaluateStep(now time.Time) {
 	snapAt := c.lastSnapshotAt
 	ipcConn := c.ipcConnected
 	v2Seen := c.v2SessionSeen
+	legacySince := c.legacyRoomSince
 	defaultCfg := c.defaultCfg
 	stereoEnabled := c.stereoEnabled
 	localLauncherVer := c.launcherVersion
@@ -1284,10 +1388,6 @@ func (c *Controller) evaluateStep(now time.Time) {
 		activeCfg = parsedCfg
 		hostUID = resolvedUID
 		hostVerified = true
-	} else if parsedCfg, resolvedUID, verified := DecodeAndVerifyHostConfig(lobbySnap.Metadata, hostClientID, c.mapper); verified {
-		activeCfg = parsedCfg
-		hostUID = resolvedUID
-		hostVerified = true
 	}
 
 	var hostLauncherVer string
@@ -1331,7 +1431,8 @@ func (c *Controller) evaluateStep(now time.Time) {
 		}
 	}
 
-	targets := evaluate(evalSnap, localUID, voiceParticipants, c.mapper, activeCfg, prefs, prev, !v2Seen)
+	allowLegacyFallback := !v2Seen && !legacySince.IsZero() && now.Sub(legacySince) >= legacyFallbackGrace
+	targets := evaluate(evalSnap, localUID, voiceParticipants, c.mapper, activeCfg, prefs, prev, allowLegacyFallback)
 	if !stereoEnabled {
 		for uid, target := range targets {
 			if target.Pan != 0 {

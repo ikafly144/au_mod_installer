@@ -436,6 +436,34 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 		}
 	}
 
+	type bundledBackup struct {
+		osRel    string
+		existed  bool
+		prevData []byte
+	}
+	var backups []bundledBackup
+	rollback := func() {
+		for i := len(backups) - 1; i >= 0; i-- {
+			b := backups[i]
+			if !b.existed {
+				if rmErr := profileRoot.Remove(b.osRel); rmErr != nil && !os.IsNotExist(rmErr) {
+					slog.Warn("Failed to roll back bundled file", "path", b.osRel, "error", rmErr)
+				}
+				if dir := filepath.Dir(b.osRel); dir != "." && dir != string(filepath.Separator) {
+					_ = removeEmptyDirs(profileRoot, dir)
+				}
+				continue
+			}
+			f, openErr := profileRoot.OpenFile(b.osRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+			if openErr != nil {
+				slog.Warn("Failed to reopen bundled file for rollback", "path", b.osRel, "error", openErr)
+				continue
+			}
+			_, _ = f.Write(b.prevData)
+			_ = f.Close()
+		}
+	}
+
 	var nextMeta map[string]string
 	if len(desired) > 0 {
 		if _, err := os.Stat(filepath.Join(profileDir, "winhttp.dll")); os.IsNotExist(err) {
@@ -446,22 +474,40 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 			osRel := filepath.FromSlash(key)
 			curHash, exists, err := fileSHA256Hex(profileRoot, osRel)
 			if err != nil {
+				rollback()
 				return fmt.Errorf("failed to hash existing bundled file %s: %w", key, err)
 			}
 			if !exists || curHash != bf.SHA256 {
+				var prevData []byte
+				if exists {
+					prevData, err = profileRoot.ReadFile(osRel)
+					if err != nil {
+						rollback()
+						return fmt.Errorf("failed to back up existing bundled file %s: %w", key, err)
+					}
+				}
 				if err := profileRoot.MkdirAll(filepath.Dir(osRel), 0755); err != nil {
+					rollback()
 					return fmt.Errorf("failed to create directory for bundled file %s: %w", key, err)
 				}
 				dst, err := profileRoot.OpenFile(osRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 				if err != nil {
+					rollback()
 					return fmt.Errorf("failed to write bundled file %s: %w", key, err)
 				}
 				_, writeErr := dst.Write(bf.Data)
 				closeErr := dst.Close()
+				backups = append(backups, bundledBackup{
+					osRel:    osRel,
+					existed:  exists,
+					prevData: prevData,
+				})
 				if writeErr != nil {
+					rollback()
 					return fmt.Errorf("failed to write bundled file %s: %w", key, writeErr)
 				}
 				if closeErr != nil {
+					rollback()
 					return fmt.Errorf("failed to close bundled file %s: %w", key, closeErr)
 				}
 				shortHash := bf.SHA256[:min(12, len(bf.SHA256))]
@@ -472,8 +518,11 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 	}
 
 	if !maps.Equal(meta.BundledFiles, nextMeta) {
+		prevBundled := maps.Clone(meta.BundledFiles)
 		meta.BundledFiles = nextMeta
 		if err := saveProfileMetadata(profileDir, meta); err != nil {
+			meta.BundledFiles = prevBundled
+			rollback()
 			return fmt.Errorf("failed to save profile metadata after bundled sync: %w", err)
 		}
 	}

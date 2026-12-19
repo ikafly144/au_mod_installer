@@ -169,25 +169,32 @@ func (a *App) PrepareLaunch(gamePath string, profileID uuid.UUID) (string, func(
 		return "", nil, err
 	}
 
+	cleanup := func() error {
+		return cleanupMicrosoftLoaderFiles(gamePath)
+	}
 	if _, err := os.Stat(filepath.Join(profileDir, "winhttp.dll")); os.IsNotExist(err) {
-		return "", func() error { return nil }, nil
+		if err := cleanupMicrosoftLoaderFiles(gamePath); err != nil {
+			return "", nil, err
+		}
+		return "", cleanup, nil
 	}
 
-	cleanup := func() error {
-		if aumgr.DetectLauncherType(gamePath) == aumgr.LauncherMicrosoft {
-			// Remove winhttp.dll and doorstop_config.ini
-			winHttpPath := filepath.Join(gamePath, "winhttp.dll")
-			if err := os.Remove(winHttpPath); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("failed to remove winhttp.dll: %w", err)
-			}
-			configPath := filepath.Join(gamePath, "doorstop_config.ini")
-			if err := os.Remove(configPath); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("failed to remove doorstop_config.ini: %w", err)
-			}
-		}
+	return profileDir, cleanup, nil
+}
+
+func cleanupMicrosoftLoaderFiles(gamePath string) error {
+	if aumgr.DetectLauncherType(gamePath) != aumgr.LauncherMicrosoft {
 		return nil
 	}
-	return profileDir, cleanup, nil
+	winHttpPath := filepath.Join(gamePath, "winhttp.dll")
+	if err := os.Remove(winHttpPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove winhttp.dll: %w", err)
+	}
+	configPath := filepath.Join(gamePath, "doorstop_config.ini")
+	if err := os.Remove(configPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove doorstop_config.ini: %w", err)
+	}
+	return nil
 }
 
 // SyncProfile forces a re-sync of the profile directory by clearing it and re-installing mods.

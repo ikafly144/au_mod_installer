@@ -581,10 +581,10 @@ func (t *Tester) PlayTestTone(ctx context.Context, outputDeviceID string, output
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	t.stopTestTone()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	t.stopTestTone()
 
 	volScale := outputVolPct / 100.0
 	pcm := GenerateTestChimePCM16(SampleRate, volScale)

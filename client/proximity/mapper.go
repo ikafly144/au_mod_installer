@@ -85,6 +85,13 @@ func (m *PlayerMapper) SetManualOverride(discordUID uint64, clientID int) {
 	m.manualLinks[discordUID] = clientID
 }
 
+// ResetResolved clears cached player-to-Discord linkages when leaving or switching rooms.
+func (m *PlayerMapper) ResetResolved() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastResolved = nil
+}
+
 // Resolve matches Discord users to the current Among Us player list and updates lastResolved.
 // Priority: manual override -> local auto-link -> ClientID -> PlayerID -> unique case-insensitive name.
 func (m *PlayerMapper) Resolve(players []PlayerState) (linked map[uint64]*PlayerState, unlinked []PlayerState) {
@@ -216,9 +223,16 @@ func resolveFromState(
 		}
 	}
 
-	// Pass 2: Exact ClientID match
+	// Pass 2: Exact ClientID match (skip ambiguous duplicate claims across members)
+	clientIDClaims := make(map[int]int, len(members))
 	for uid, rec := range members {
 		if _, already := linked[uid]; already || rec.ClientID <= 0 {
+			continue
+		}
+		clientIDClaims[rec.ClientID]++
+	}
+	for uid, rec := range members {
+		if _, already := linked[uid]; already || rec.ClientID <= 0 || clientIDClaims[rec.ClientID] != 1 {
 			continue
 		}
 		if idx, ok := byClientID[rec.ClientID]; ok && !claimedIdx[idx] {
@@ -260,22 +274,44 @@ func resolveFromState(
 	return linked, unlinked, resolvedClientIDs
 }
 
-// DiscordUserByClientID returns the Discord UID last resolved to the given Among Us ClientID.
+// DiscordUserByClientID returns the Discord UID reliably resolved to the given Among Us ClientID.
+// Duplicate self-reported ClientID claims across members are rejected as ambiguous.
 func (m *PlayerMapper) DiscordUserByClientID(clientID int) (uint64, bool) {
 	if clientID <= 0 {
 		return 0, false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for uid, cid := range m.lastResolved {
+	for uid, cid := range m.manualLinks {
 		if cid == clientID {
-			return uid, true
+			if _, exists := m.members[uid]; exists {
+				return uid, true
+			}
 		}
 	}
+	if m.localUID != 0 && m.localClientID == clientID {
+		return m.localUID, true
+	}
+	var matchedUID uint64
+	claimCount := 0
 	for uid, rec := range m.members {
 		if rec.ClientID == clientID {
-			return uid, true
+			matchedUID = uid
+			claimCount++
 		}
+	}
+	if claimCount > 1 {
+		return 0, false
+	}
+	for uid, cid := range m.lastResolved {
+		if cid == clientID {
+			if _, exists := m.members[uid]; exists {
+				return uid, true
+			}
+		}
+	}
+	if claimCount == 1 {
+		return matchedUID, true
 	}
 	return 0, false
 }
