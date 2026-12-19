@@ -2982,37 +2982,14 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 		container.NewGridWithRows(2, selectIconBtn, removeIconBtn),
 	)
 
-	modList := widget.NewList(
-		func() int { return len(currentProfile.Versions()) },
-		func() fyne.CanvasObject {
-			thumb := l.newModThumbnailCanvas("", 64, 6)
-			thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-			thumbBg.CornerRadius = 6
-			thumbArea := container.NewStack(thumbBg, container.NewCenter(thumb))
-
-			label := widget.NewLabel("Mod Name")
-			label.Wrapping = fyne.TextWrapWord
-			badge := widget.NewLabel("")
-			badge.Hide()
-			textArea := container.NewVBox(label, badge)
-			updateBtn := widget.NewButtonWithIcon("", theme.DownloadIcon(), nil)
-			updateBtn.Hide()
-			deleteBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), nil)
-			buttonsArea := container.NewHBox(updateBtn, deleteBtn)
-			content := container.New(layout.NewBorderLayout(nil, nil, thumbArea, buttonsArea),
-				thumbArea,
-				buttonsArea,
-				container.NewPadded(textArea),
-			)
-			return container.NewPadded(content)
-		},
-		func(id widget.ListItemID, item fyne.CanvasObject) {
-			// This will be overridden by UpdateItem below
-		},
-	)
-
+	modListBox := container.NewVBox()
+	var modThumbs map[string]*canvas.Image
 	updatesAvailable := make(map[string]string) // ModID -> LatestVersionID
 	var applyLatestBtn *widget.Button
+	var content *fyne.Container
+	var scroll *container.Scroll
+	var refreshModList func()
+
 	applyLatestBtn = widget.NewButtonWithIcon(
 		lang.LocalizeKey("profile.apply_latest", "Apply Latest Version"),
 		theme.DownloadIcon(),
@@ -3020,111 +2997,109 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 			if len(updatesAvailable) == 0 {
 				return
 			}
+			updated := false
 			for modID, latestID := range updatesAvailable {
 				version, fetchErr := l.state.Rest.GetModVersion(modID, latestID)
 				if fetchErr != nil {
+					if updated {
+						refreshModList()
+					}
 					dialog.ShowError(errors.New(lang.LocalizeKey("profile.error.failed_to_fetch_latest_version", "Failed to fetch latest version for {{.ModID}}:{{.VersionID}}: {{.Error}}", map[string]any{"ModID": modID, "VersionID": latestID, "Error": fetchErr.Error()})), l.state.Window)
 					return
 				}
 				currentProfile.AddModVersion(*version)
 				delete(updatesAvailable, modID)
+				updated = true
 			}
 			applyLatestBtn.Hide()
-			modList.Refresh()
+			refreshModList()
 		},
 	)
 	applyLatestBtn.Hide()
 	lobbyUtilsCheck := widget.NewCheck(
-		lang.LocalizeKey("profile.lobby_utils.enabled", "Enable Launcher Features (Proximity Voice & Direct Join)"),
+		lang.LocalizeKey("profile.lobby_utils.enabled", "Enable Launcher Features"),
 		func(b bool) {
 			currentProfile.SetLobbyUtilsEnabled(b)
 		},
 	)
 	lobbyUtilsCheck.SetChecked(currentProfile.IsLobbyUtilsEnabled())
-	lobbyUtilsHint := widget.NewLabel(
-		lang.LocalizeKey("profile.lobby_utils.hint", "Automatically applies bundled LobbyUtils. Even on a vanilla profile without mods, enabling this automatically installs BepInEx."),
-	)
-	lobbyUtilsHint.Wrapping = fyne.TextWrapWord
-	lobbyUtilsHint.Importance = widget.LowImportance
 
-	go func() {
-		installed := make(map[string]string)
-		for _, v := range currentProfile.Versions() {
-			if v.ModID == modmgr.ModIDLobbyUtils {
-				continue
+	refreshModList = func() {
+		versions := currentProfile.Versions()
+		modThumbs = make(map[string]*canvas.Image, len(versions))
+		objects := make([]fyne.CanvasObject, 0, len(versions)*2)
+		for i, v := range versions {
+			if i > 0 {
+				objects = append(objects, widget.NewSeparator())
 			}
-			installed[v.ModID] = v.VersionID
-		}
-		updates, err := l.state.Rest.CheckForUpdates(installed)
-		if err == nil {
-			for modID, latest := range updates {
-				updatesAvailable[modID] = latest.VersionID
-			}
-			fyne.Do(func() {
-				if len(updatesAvailable) > 0 {
-					applyLatestBtn.Show()
-				} else {
-					applyLatestBtn.Hide()
+			modID := v.ModID
+			thumb := l.newModThumbnailCanvas(modID, 64, 6)
+			modThumbs[modID] = thumb
+			l.ensureModThumbnailLoaded(modID, func() {
+				if currentThumb, ok := modThumbs[modID]; ok {
+					l.refreshModThumbnailCanvas(currentThumb, modID, 64)
 				}
-				modList.Refresh()
 			})
-		}
-	}()
+			thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
+			thumbBg.CornerRadius = 6
+			thumbArea := container.NewStack(thumbBg, container.NewCenter(thumb))
 
-	// Hook up update item to ensure closure correctness
-	modList.UpdateItem = func(id widget.ListItemID, item fyne.CanvasObject) {
-		if id >= len(currentProfile.Versions()) {
-			return
-		}
-		v := currentProfile.Versions()[id]
-		c := item.(*fyne.Container).Objects[0].(*fyne.Container)
-		thumbArea := c.Objects[0].(*fyne.Container)
-		thumb := thumbArea.Objects[1].(*fyne.Container).Objects[0].(*canvas.Image)
-		textArea := c.Objects[2].(*fyne.Container).Objects[0].(*fyne.Container)
-		label := textArea.Objects[0].(*widget.Label)
-		badge := textArea.Objects[1].(*widget.Label)
-		buttonsArea := c.Objects[1].(*fyne.Container)
-		updateBtn := buttonsArea.Objects[0].(*widget.Button)
-		delBtn := buttonsArea.Objects[1].(*widget.Button)
+			label := widget.NewLabel(v.ModID + " (" + v.VersionID + ")")
+			label.Wrapping = fyne.TextWrapOff
+			label.Truncation = fyne.TextTruncateEllipsis
+			textObjs := []fyne.CanvasObject{label}
+			buttonObjs := make([]fyne.CanvasObject, 0, 2)
 
-		l.refreshModThumbnailCanvas(thumb, v.ModID, 64)
-		l.ensureModThumbnailLoaded(v.ModID, modList.Refresh)
-		label.SetText(v.ModID + " (" + v.VersionID + ")")
-		label.Wrapping = fyne.TextWrapOff
-		label.Truncation = fyne.TextTruncateEllipsis
+			if latestID, ok := updatesAvailable[modID]; ok {
+				badge := widget.NewLabel(lang.LocalizeKey("repository.update_available", "Update Available") + " (" + latestID + ")")
+				badge.Importance = widget.WarningImportance
+				badge.Wrapping = fyne.TextWrapOff
+				badge.Truncation = fyne.TextTruncateEllipsis
+				textObjs = append(textObjs, badge)
 
-		if latestID, ok := updatesAvailable[v.ModID]; ok {
-			badge.SetText(lang.LocalizeKey("repository.update_available", "Update Available") + " (" + latestID + ")")
-			badge.Importance = widget.WarningImportance
-			badge.Show()
-			updateBtn.Show()
-			updateBtn.OnTapped = func() {
-				modID := v.ModID
 				latestVersionID := latestID
-				version, fetchErr := l.state.Rest.GetModVersion(modID, latestVersionID)
-				if fetchErr != nil {
-					dialog.ShowError(errors.New(lang.LocalizeKey("profile.error.failed_to_fetch_latest_version", "Failed to fetch latest version for {{.ModID}}:{{.VersionID}}: {{.Error}}", map[string]any{"ModID": modID, "VersionID": latestVersionID, "Error": fetchErr.Error()})), l.state.Window)
-					return
-				}
-				currentProfile.AddModVersion(*version)
+				updateBtn := widget.NewButtonWithIcon("", theme.DownloadIcon(), func() {
+					version, fetchErr := l.state.Rest.GetModVersion(modID, latestVersionID)
+					if fetchErr != nil {
+						dialog.ShowError(errors.New(lang.LocalizeKey("profile.error.failed_to_fetch_latest_version", "Failed to fetch latest version for {{.ModID}}:{{.VersionID}}: {{.Error}}", map[string]any{"ModID": modID, "VersionID": latestVersionID, "Error": fetchErr.Error()})), l.state.Window)
+						return
+					}
+					currentProfile.AddModVersion(*version)
+					delete(updatesAvailable, modID)
+					if len(updatesAvailable) == 0 {
+						applyLatestBtn.Hide()
+					}
+					refreshModList()
+				})
+				buttonObjs = append(buttonObjs, updateBtn)
+			}
+
+			deleteBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+				currentProfile.RemoveModVersion(modID)
 				delete(updatesAvailable, modID)
 				if len(updatesAvailable) == 0 {
 					applyLatestBtn.Hide()
 				}
-				modList.Refresh()
-			}
-		} else {
-			badge.Hide()
-			updateBtn.Hide()
-		}
+				refreshModList()
+			})
+			buttonObjs = append(buttonObjs, deleteBtn)
 
-		delBtn.OnTapped = func() {
-			currentProfile.RemoveModVersion(v.ModID)
-			delete(updatesAvailable, v.ModID)
-			if len(updatesAvailable) == 0 {
-				applyLatestBtn.Hide()
-			}
-			modList.Refresh()
+			textArea := container.NewVBox(textObjs...)
+			buttonsArea := container.NewHBox(buttonObjs...)
+			row := container.New(layout.NewBorderLayout(nil, nil, thumbArea, buttonsArea),
+				thumbArea,
+				buttonsArea,
+				container.NewPadded(textArea),
+			)
+			objects = append(objects, container.NewPadded(row))
+		}
+		modListBox.Objects = objects
+		modListBox.Refresh()
+		if content != nil {
+			content.Refresh()
+		}
+		if scroll != nil {
+			scroll.Refresh()
 		}
 	}
 
@@ -3133,7 +3108,7 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 			for _, m := range addedMods {
 				currentProfile.AddModVersion(m)
 			}
-			modList.Refresh()
+			refreshModList()
 		})
 	})
 
@@ -3189,41 +3164,67 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 			d.Dismiss()
 		})
 
-	content := container.NewBorder(
-		container.NewVBox(
+	content = container.NewVBox(
+		container.NewBorder(
+			nil,
+			nil,
+			iconArea,
+			nil,
 			container.NewBorder(
 				nil,
-				nil,
-				iconArea,
-				nil,
-				container.NewBorder(
-					nil,
-					statsCard,
-					nil,
-					nil,
-					nameForm,
-				),
-			),
-			widget.NewSeparator(),
-			container.NewVBox(
-				lobbyUtilsCheck,
-				lobbyUtilsHint,
-			),
-			widget.NewSeparator(),
-			container.NewBorder(
+				statsCard,
 				nil,
 				nil,
-				widget.NewLabel(lang.LocalizeKey("profile.mods", "Mods")),
-				applyLatestBtn,
+				nameForm,
 			),
 		),
-		addModBtn, nil, nil,
-		modList,
+		widget.NewSeparator(),
+		lobbyUtilsCheck,
+		widget.NewSeparator(),
+		container.NewBorder(
+			nil,
+			nil,
+			widget.NewLabel(lang.LocalizeKey("profile.mods", "Mods")),
+			applyLatestBtn,
+		),
+		modListBox,
+		addModBtn,
 	)
+	scroll = container.NewVScroll(container.NewPadded(content))
+	refreshModList()
+
+	installed := make(map[string]string)
+	for _, v := range currentProfile.Versions() {
+		if v.ModID == modmgr.ModIDLobbyUtils {
+			continue
+		}
+		installed[v.ModID] = v.VersionID
+	}
+	if len(installed) > 0 && l.state.Rest != nil {
+		go func(installed map[string]string) {
+			updates, err := l.state.Rest.CheckForUpdates(installed)
+			if err != nil {
+				return
+			}
+			fyne.Do(func() {
+				for modID, latest := range updates {
+					if currentVer, ok := currentProfile.ModVersions[modID]; ok && currentVer.VersionID == installed[modID] {
+						updatesAvailable[modID] = latest.VersionID
+					}
+				}
+				if len(updatesAvailable) > 0 {
+					applyLatestBtn.Show()
+				} else {
+					applyLatestBtn.Hide()
+				}
+				refreshModList()
+			})
+		}(installed)
+	}
 
 	d = dialog.NewCustomWithoutButtons(
 		lang.LocalizeKey("profile.edit_title", "Edit Profile"),
-		container.NewVScroll(content),
+		scroll,
 		l.state.Window,
 	)
 	d.SetButtons([]fyne.CanvasObject{
