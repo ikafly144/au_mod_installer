@@ -335,6 +335,11 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 				a.Proximity.SetNoAudioInputWarning(!inputDetected)
 			}
 		})
+		activityService.AddLogoutCallback(func() {
+			if a.Proximity != nil {
+				a.Proximity.OnDiscordLoggedOut()
+			}
+		})
 	}
 
 	return a, nil

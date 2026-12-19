@@ -24,22 +24,24 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 		deviceChangeCallbacks:        make(map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)),
 		noAudioInputCallbacks:        make(map[int]func(bool)),
 		clientReadyCallbacks:         make(map[int]func()),
+		logoutCallbacks:              make(map[int]func()),
+		blockListChangedCallbacks:    make(map[int]func()),
 	}
 	ds.voice = newVoiceManager(client)
 	ds.resetReady()
 
-	client.SetRelationshipGroupsUpdatedCallback(func(userId uint64) {
-		ds.relationshipsMu.Lock()
-		friends, err := ds.GetFriends()
-		if err != nil {
-			slog.Warn("Failed to get friends during relationship update", "error", err)
-			ds.relationshipsMu.Unlock()
-			return
-		}
-		for _, callback := range ds.relationShipChangedCallbacks {
-			callback(friends)
-		}
-		ds.relationshipsMu.Unlock()
+	notifyRelChanged := func() {
+		ds.notifyRelationshipsChanged()
+		ds.notifyBlockListChanged()
+	}
+	client.SetRelationshipGroupsUpdatedCallback(func(_ uint64) {
+		notifyRelChanged()
+	})
+	client.SetRelationshipCreatedCallback(func(_ uint64, _ bool) {
+		notifyRelChanged()
+	})
+	client.SetRelationshipDeletedCallback(func(_ uint64, _ bool) {
+		notifyRelChanged()
 	})
 	client.SetActivityInviteCreatedCallback(func(invite *discord.ActivityInvite) {
 		ds.activityInviteMu.Lock()
@@ -151,10 +153,16 @@ type DiscordService struct {
 	clientErrorCode      int32
 	clientReadyCallbacks map[int]func()
 	nextClientReadyCbID  int
+	logoutCallbacks      map[int]func()
+	nextLogoutCbID       int
 
 	relationShipChangedCallbacks map[int]func([]discord.UserHandle)
 	nextRelationshipCallbackID   int
 	relationshipsMu              sync.Mutex
+
+	blockListMu               sync.RWMutex
+	blockListChangedCallbacks map[int]func()
+	nextBlockListCbID         int
 
 	activityInviteCallbacks      map[int]func(*discord.ActivityInvite)
 	nextActivityInviteCallbackID int
@@ -238,6 +246,49 @@ func (s *DiscordService) RemoveClientReadyCallback(id int) {
 	s.signInMu.Lock()
 	defer s.signInMu.Unlock()
 	delete(s.clientReadyCallbacks, id)
+}
+
+func (s *DiscordService) AddLogoutCallback(cb func()) int {
+	if cb == nil {
+		return 0
+	}
+	s.signInMu.Lock()
+	defer s.signInMu.Unlock()
+	s.nextLogoutCbID++
+	id := s.nextLogoutCbID
+	s.logoutCallbacks[id] = cb
+	return id
+}
+
+func (s *DiscordService) RemoveLogoutCallback(id int) {
+	if id == 0 {
+		return
+	}
+	s.signInMu.Lock()
+	defer s.signInMu.Unlock()
+	delete(s.logoutCallbacks, id)
+}
+
+func (s *DiscordService) OpenConnectedGamesSettings(cb func(error)) {
+	if s.client == nil || !s.IsLoggedIn() {
+		if cb != nil {
+			cb(ErrNotLoggedIn)
+		}
+		return
+	}
+	s.client.OpenConnectedGamesSettingsInDiscord(func(res *discord.ClientResult) {
+		if res == nil || !res.Successful() {
+			err := clientResultError("open connected games settings", res)
+			slog.Warn("Failed to open Discord Social Experience settings", "error", err)
+			if cb != nil {
+				cb(err)
+			}
+			return
+		}
+		if cb != nil {
+			cb(nil)
+		}
+	})
 }
 
 func (s *DiscordService) Voice() *VoiceManager {

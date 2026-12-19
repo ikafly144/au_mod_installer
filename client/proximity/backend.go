@@ -159,3 +159,12 @@ type VoiceBackend interface {
 	AddCallStateChangedCallback(cb func()) int
 	RemoveCallStateChangedCallback(id int)
 }
+
+// BlockListProvider is an optional interface implemented by LobbyBackend
+// implementations that expose the local user's Discord block list for
+// bi-directional voice muting.
+type BlockListProvider interface {
+	BlockedUserIDs() []uint64
+	AddBlockListChangedCallback(cb func()) int
+	RemoveBlockListChangedCallback(id int)
+}

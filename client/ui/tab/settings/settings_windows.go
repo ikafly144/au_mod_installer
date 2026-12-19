@@ -56,9 +56,11 @@ type Settings struct {
 	epicLoginButton  *widget.Button
 	epicLogoutButton *widget.Button
 
-	discordAccountLabel *widget.Label
-	discordLoginButton  *widget.Button
-	discordLogoutButton *widget.Button
+	discordAccountLabel         *widget.Label
+	discordLoginButton          *uicommon.DiscordBlurpleButton
+	discordLogoutButton         *widget.Button
+	discordSocialSection        *fyne.Container
+	discordSocialSettingsButton *widget.Button
 
 	displayScaleValues  map[string]float32
 	scaleControlSyncing bool
@@ -219,10 +221,34 @@ func NewSettings(state *uicommon.State) *Settings {
 
 	s.epicLoginButton = widget.NewButton(lang.LocalizeKey("settings.epic_login", "Login"), s.showEpicLoginDialog)
 	s.epicLogoutButton = widget.NewButton(lang.LocalizeKey("settings.epic_logout", "Logout"), s.epicLogout)
-	s.discordLoginButton = widget.NewButton(lang.LocalizeKey("settings.discord_login", "Login"), s.discordLogin)
+	s.discordLoginButton = uicommon.NewDiscordBlurpleButton(lang.LocalizeKey("settings.discord_login", "Sign in with Discord"), func() {
+		uicommon.StartDiscordAccountLinking(s.state, s.refreshDiscordAccountInfo)
+	})
 	s.discordLoginButton.Disable()
-	s.discordLogoutButton = widget.NewButton(lang.LocalizeKey("settings.discord_logout", "Logout"), s.discordLogout)
+	s.discordLogoutButton = widget.NewButton(lang.LocalizeKey("settings.discord_logout", "Logout"), func() {
+		uicommon.ConfirmDiscordLogout(s.state, s.refreshDiscordAccountInfo)
+	})
 	s.discordLogoutButton.Hide()
+	s.discordSocialSettingsButton = widget.NewButtonWithIcon(
+		lang.LocalizeKey("settings.discord_social_experience.title", "Discord Social Experience"),
+		theme.SettingsIcon(),
+		s.openDiscordSocialSettings,
+	)
+	discordSocialDesc := widget.NewLabel(lang.LocalizeKey("settings.discord_social_experience.description", "Manage global privacy and communication settings for Discord Social SDK in Discord."))
+	discordSocialDesc.Wrapping = fyne.TextWrapWord
+	discordSocialDesc.Importance = widget.LowImportance
+	s.discordSocialSection = container.NewVBox(
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle(lang.LocalizeKey("settings.discord_social_experience.title", "Discord Social Experience"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		discordSocialDesc,
+		container.NewHBox(s.discordSocialSettingsButton),
+	)
+	s.discordSocialSection.Hide()
+	if s.state != nil && s.state.Core != nil && s.state.Core.DiscordService != nil {
+		ds := s.state.Core.DiscordService
+		ds.AddClientReadyCallback(s.refreshDiscordAccountInfo)
+		ds.AddLogoutCallback(s.refreshDiscordAccountInfo)
+	}
 
 	s.ClearCacheButton = widget.NewButtonWithIcon(lang.LocalizeKey("settings.clear_cache", "Clear Mod Cache"), theme.DeleteIcon(), s.clearCache)
 
@@ -434,6 +460,7 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 			container.NewVBox(
 				s.discordAccountLabel,
 				container.NewHBox(s.discordLoginButton, s.discordLogoutButton),
+				s.discordSocialSection,
 			),
 		),
 		widget.NewCard(
@@ -583,6 +610,7 @@ func (s *Settings) refreshDiscordAccountInfo() {
 			s.discordAccountLabel.SetText(lang.LocalizeKey("settings.discord_unavailable", "Discord is unavailable."))
 			s.discordLoginButton.Hide()
 			s.discordLogoutButton.Hide()
+			s.discordSocialSection.Hide()
 		})
 		return
 	}
@@ -595,11 +623,13 @@ func (s *Settings) refreshDiscordAccountInfo() {
 				s.discordLoginButton.Disable()
 				s.discordLoginButton.Show()
 				s.discordLogoutButton.Hide()
+				s.discordSocialSection.Hide()
 			} else {
 				s.discordAccountLabel.SetText(lang.LocalizeKey("settings.discord_connecting", "Connecting to Discord..."))
 				s.discordLoginButton.Disable()
 				s.discordLoginButton.Show()
 				s.discordLogoutButton.Hide()
+				s.discordSocialSection.Hide()
 			}
 		})
 		go func() {
@@ -615,6 +645,7 @@ func (s *Settings) refreshDiscordAccountInfo() {
 			s.discordLoginButton.Enable()
 			s.discordLoginButton.Show()
 			s.discordLogoutButton.Hide()
+			s.discordSocialSection.Hide()
 			return
 		}
 
@@ -633,77 +664,27 @@ func (s *Settings) refreshDiscordAccountInfo() {
 				"Name": displayName,
 				"ID":   user.Id(),
 			}))
+			user.Drop()
 		}
 		s.discordLoginButton.Hide()
 		s.discordLogoutButton.Show()
+		s.discordSocialSection.Show()
 	})
 }
 
-func (s *Settings) discordLogin() {
+func (s *Settings) openDiscordSocialSettings() {
 	if s.state.Core == nil || s.state.Core.DiscordService == nil {
 		s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_unavailable", "Discord is unavailable.")))
 		return
 	}
-
-	ds := s.state.Core.DiscordService
-	var loginDialog *dialog.CustomDialog
-	cancelled := false
-	if ds.StartSignIn(func(success bool) {
-		fyne.Do(func() {
-			if loginDialog != nil {
-				loginDialog.Hide()
-			}
-			if success {
-				s.refreshDiscordAccountInfo()
-				s.state.ApplyVoicePreferences(uicommon.LoadVoicePreferences())
-				s.state.ShowInfoDialog(
-					lang.LocalizeKey("settings.login_success", "Login Successful"),
-					lang.LocalizeKey("settings.login_success_message", "You have been logged in successfully."),
-				)
-			} else if !cancelled {
-				s.refreshDiscordAccountInfo()
-				s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_login_failed", "Failed to log in to Discord.")))
-			}
-		})
-	}) {
-		progress := widget.NewProgressBarInfinite()
-		discordWaitingLabel := widget.NewLabel(lang.LocalizeKey("settings.discord_login_waiting", "Please complete the Discord login in your browser."))
-		discordWaitingLabel.Wrapping = fyne.TextWrapWord
-		content := container.NewVBox(
-			discordWaitingLabel,
-			progress,
-		)
-		loginDialog = dialog.NewCustom(
-			lang.LocalizeKey("settings.discord_login_in_progress_title", "Login in progress"),
-			lang.LocalizeKey("common.cancel", "Cancel"),
-			content,
-			s.state.Window,
-		)
-		loginDialog.SetOnClosed(func() {
-			if ds.IsSigningIn() {
-				cancelled = true
-				ds.AbortSignIn()
-				s.refreshDiscordAccountInfo()
-			}
-		})
-		loginDialog.Resize(fyne.NewSize(420, 160))
-		loginDialog.Show()
-	} else {
-		s.state.ShowInfoDialog(
-			lang.LocalizeKey("settings.discord_login_in_progress_title", "Login In Progress"),
-			lang.LocalizeKey("settings.discord_login_in_progress_message", "Discord login is already in progress."),
-		)
-	}
-}
-
-func (s *Settings) discordLogout() {
-	if s.state.Core == nil || s.state.Core.DiscordService == nil {
-		s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_unavailable", "Discord is unavailable.")))
-		return
-	}
-
-	s.state.Core.DiscordService.Logout()
-	go s.refreshDiscordAccountInfo()
+	s.state.Core.DiscordService.OpenConnectedGamesSettings(func(err error) {
+		if err != nil {
+			slog.Warn("Failed to open Discord Social Experience settings", "error", err)
+			fyne.Do(func() {
+				s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_social_experience.open_failed", "Failed to open Discord Social Experience settings.")))
+			})
+		}
+	})
 }
 
 func (s *Settings) deleteAmongUsData() {

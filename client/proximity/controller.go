@@ -97,6 +97,7 @@ type Controller struct {
 	isLocalHost             bool
 	hostLauncherVersion     string
 	launcherVersionMismatch bool
+	blockedByLocal          map[uint64]bool
 	cachedSnapshot          *LobbyStateSnapshot
 
 	// Spoiler-safe ghost reveal tracking
@@ -112,6 +113,7 @@ type Controller struct {
 
 	lobbyCbID        int
 	lobbyDeletedCbID int
+	blockListCbID    int
 	voiceCbID        int
 	reconcileCh      chan struct{}
 	forceReconcile   bool
@@ -166,6 +168,17 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 			}
 		})
 		c.lobbyDeletedCbID = lobby.AddLobbyDeletedCallback(c.onLobbyDeleted)
+		if bp, ok := lobby.(BlockListProvider); ok {
+			c.blockListCbID = bp.AddBlockListChangedCallback(func() {
+				c.mu.Lock()
+				if c.activeLobbyID != 0 {
+					c.memberMetaDirtyAt = time.Now().Add(-memberMetaDebounce)
+				}
+				c.mu.Unlock()
+				c.wakeRunLoop(false)
+				c.notifyUI(true)
+			})
+		}
 	}
 	if voice != nil {
 		c.voiceCbID = voice.AddCallStateChangedCallback(func() {
@@ -195,6 +208,9 @@ func (c *Controller) Close() {
 	}
 	if c.lobby != nil && c.lobbyDeletedCbID != 0 {
 		c.lobby.RemoveLobbyDeletedCallback(c.lobbyDeletedCbID)
+	}
+	if bp, ok := c.lobby.(BlockListProvider); ok && c.blockListCbID != 0 {
+		bp.RemoveBlockListChangedCallback(c.blockListCbID)
 	}
 	if c.voice != nil && c.voiceCbID != 0 {
 		c.voice.RemoveCallStateChangedCallback(c.voiceCbID)
@@ -549,6 +565,21 @@ func (c *Controller) OnGameExited() {
 	c.notifyUI(true)
 }
 
+// OnDiscordLoggedOut tears down any active Discord lobby/call immediately upon account unlink.
+func (c *Controller) OnDiscordLoggedOut() {
+	c.mu.Lock()
+	c.manualDisconnected = false
+	c.manualDisconnectedSecret = ""
+	c.manualJoinSecret = ""
+	c.manualJoinPending = false
+	c.blockedByLocal = nil
+	c.lastError = ""
+	c.lastLeaveErrLobbyID = 0
+	c.mu.Unlock()
+	c.leaveActiveLobbyAndCall()
+	c.notifyUI(true)
+}
+
 func (c *Controller) wakeRunLoop(force bool) {
 	if force {
 		c.mu.Lock()
@@ -715,10 +746,18 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	defaultCfg := c.defaultCfg
 	launcherVer := c.launcherVersion
 	var cachedLobbyMeta map[string]string
+	cachedSnap := c.cachedSnapshot
 	if c.cachedSnapshot != nil && len(c.cachedSnapshot.Metadata) > 0 {
 		cachedLobbyMeta = maps.Clone(c.cachedSnapshot.Metadata)
 	}
 	c.mu.Unlock()
+
+	if muteListVal := c.localMuteListValue(cachedSnap); muteListVal != "" {
+		if memberMeta == nil {
+			memberMeta = make(map[string]string, 1)
+		}
+		memberMeta[MemberMetaMuteList] = muteListVal
+	}
 
 	if !enabled || !loggedIn {
 		if activeLobbyID != 0 {
@@ -967,8 +1006,8 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 		}
 	}
 
-	// Ensure member metadata dirty timer is armed if local identity appeared or changed after join.
-	if !memberIdentityMetaEqual(lastSentMemberMeta, memberMeta) && memberMetaDirtyAt.IsZero() {
+	// Ensure member metadata dirty timer is armed if local identity or block list changed after join.
+	if !memberSyncMetaEqual(lastSentMemberMeta, memberMeta) && memberMetaDirtyAt.IsZero() {
 		if lastSentMemberMeta[MemberMetaClientID] == "" && memberMeta[MemberMetaClientID] != "" {
 			memberMetaDirtyAt = now.Add(-memberMetaDebounce)
 		} else {
@@ -984,7 +1023,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	// Debounced metadata sync if local player identity settled or host changed room rules.
 	// Host RoomConfig is written to BOTH lobbyMeta and the host's memberMeta so non-host
 	// CreateOrJoinLobbyWithMetadata calls can never clear or roll back the host's rules.
-	needMemberUpdate := !memberMetaDirtyAt.IsZero() && now.Sub(memberMetaDirtyAt) >= memberMetaDebounce && !memberIdentityMetaEqual(lastSentMemberMeta, memberMeta)
+	needMemberUpdate := !memberMetaDirtyAt.IsZero() && now.Sub(memberMetaDirtyAt) >= memberMetaDebounce && !memberSyncMetaEqual(lastSentMemberMeta, memberMeta)
 	needHostUpdate := isHost && !hostUpdateInFlight && pendingHostCfg != nil && !hostConfigDirtyAt.IsZero() && now.Sub(hostConfigDirtyAt) >= hostConfigDebounce
 
 	if needMemberUpdate || needHostUpdate {
@@ -1152,6 +1191,26 @@ func memberIdentityMetaEqual(a, b map[string]string) bool {
 		a[MemberMetaPlayerID] == b[MemberMetaPlayerID] &&
 		a[MemberMetaPlayerName] == b[MemberMetaPlayerName] &&
 		a[MemberMetaLauncherVersion] == b[MemberMetaLauncherVersion]
+}
+
+func memberSyncMetaEqual(a, b map[string]string) bool {
+	return memberIdentityMetaEqual(a, b) &&
+		a[MemberMetaMuteList] == b[MemberMetaMuteList]
+}
+
+func (c *Controller) localMuteListValue(lobbySnap *LobbyStateSnapshot) string {
+	bp, ok := c.lobby.(BlockListProvider)
+	if !ok {
+		return ""
+	}
+	var memberIDs []uint64
+	if lobbySnap != nil {
+		memberIDs = make([]uint64, 0, len(lobbySnap.Members))
+		for _, mem := range lobbySnap.Members {
+			memberIDs = append(memberIDs, mem.UserID)
+		}
+	}
+	return EncodeMuteList(bp.BlockedUserIDs(), memberIDs, maxMuteListBytes)
 }
 
 func localHintFromSnapshot(snap *GameSnapshot) (clientID, playerID int, name string) {
@@ -1431,8 +1490,34 @@ func (c *Controller) evaluateStep(now time.Time) {
 		}
 	}
 
+	var blockedByLocal map[uint64]bool
+	if bp, ok := c.lobby.(BlockListProvider); ok {
+		if ids := bp.BlockedUserIDs(); len(ids) > 0 {
+			blockedByLocal = make(map[uint64]bool, len(ids))
+			for _, id := range ids {
+				if id != 0 {
+					blockedByLocal[id] = true
+				}
+			}
+		}
+	}
+	var blockedByRemote map[uint64]bool
+	if localUID != 0 {
+		for _, mem := range lobbySnap.Members {
+			if mem.UserID == 0 || mem.UserID == localUID {
+				continue
+			}
+			if list := ParseMuteList(mem.Metadata[MemberMetaMuteList]); list[localUID] {
+				if blockedByRemote == nil {
+					blockedByRemote = make(map[uint64]bool)
+				}
+				blockedByRemote[mem.UserID] = true
+			}
+		}
+	}
+
 	allowLegacyFallback := !v2Seen && !legacySince.IsZero() && now.Sub(legacySince) >= legacyFallbackGrace
-	targets := evaluate(evalSnap, localUID, voiceParticipants, c.mapper, activeCfg, prefs, prev, allowLegacyFallback)
+	targets := evaluate(evalSnap, localUID, voiceParticipants, c.mapper, activeCfg, prefs, prev, allowLegacyFallback, blockedByLocal, blockedByRemote)
 	if !stereoEnabled {
 		for uid, target := range targets {
 			if target.Pan != 0 {
@@ -1453,6 +1538,7 @@ func (c *Controller) evaluateStep(now time.Time) {
 	c.isLocalHost = isLocalHost
 	c.hostLauncherVersion = hostLauncherVer
 	c.launcherVersionMismatch = launcherVerMismatch
+	c.blockedByLocal = blockedByLocal
 	c.cachedSnapshot = lobbySnap
 	c.mu.Unlock()
 
@@ -1510,6 +1596,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	pttActive := c.pttActive
 	lobbySnap := c.cachedSnapshot
 	targets := maps.Clone(c.prevTargets)
+	blockedByLocal := maps.Clone(c.blockedByLocal)
 	revealedDead := maps.Clone(c.revealedDeadPlayers)
 	inGameHost := c.isLocalHostLocked(now)
 	prefs := UserAudioPrefs{
@@ -1688,31 +1775,33 @@ func (c *Controller) SnapshotViewState() ViewState {
 			isRemoteDeaf = vs.SelfDeafened
 		}
 		isLocalMuted := !isSelf && prefs.LocalMuted[uid]
+		isBlockedByLocal := !isSelf && blockedByLocal[uid]
 		isSpeaking := false
 		if speaking[uid] {
 			if isSelf {
 				isSpeaking = !vs.SelfMuted && !vs.SelfDeafened
 			} else {
-				isSpeaking = !vs.SelfDeafened && !isLocalMuted && hasTarget && !t.Muted && t.Gain > 0.0005
+				isSpeaking = !vs.SelfDeafened && !isLocalMuted && !isBlockedByLocal && hasTarget && !t.Muted && t.Gain > 0.0005
 			}
 		}
 		vs.Participants = append(vs.Participants, ParticipantView{
-			UserID:         uid,
-			DisplayName:    name,
-			AvatarURL:      avatarURL,
-			IsSelf:         isSelf,
-			IsLinked:       isLinked,
-			InGameName:     inGameName,
-			ColorID:        colorID,
-			BodyColorHex:   bodyColorHex,
-			ShadowColorHex: shadowColorHex,
-			DisplayAsGhost: displayAsGhost,
-			IsSpeaking:     isSpeaking,
-			IsVoiceActive:  isVoiceActive,
-			IsRemoteMuted:  isRemoteMuted,
-			IsRemoteDeaf:   isRemoteDeaf,
-			IsLocalMuted:   isLocalMuted,
-			UserVolumePct:  volPct,
+			UserID:           uid,
+			DisplayName:      name,
+			AvatarURL:        avatarURL,
+			IsSelf:           isSelf,
+			IsLinked:         isLinked,
+			InGameName:       inGameName,
+			ColorID:          colorID,
+			BodyColorHex:     bodyColorHex,
+			ShadowColorHex:   shadowColorHex,
+			DisplayAsGhost:   displayAsGhost,
+			IsSpeaking:       isSpeaking,
+			IsVoiceActive:    isVoiceActive,
+			IsRemoteMuted:    isRemoteMuted,
+			IsRemoteDeaf:     isRemoteDeaf,
+			IsLocalMuted:     isLocalMuted,
+			IsBlockedByLocal: isBlockedByLocal,
+			UserVolumePct:    volPct,
 		})
 	}
 

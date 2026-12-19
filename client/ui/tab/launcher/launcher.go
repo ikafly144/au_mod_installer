@@ -4,8 +4,6 @@ package launcher
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
@@ -18,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -107,16 +104,6 @@ type Launcher struct {
 	canLaunchListener binding.DataListener
 
 	content *fyne.Container
-}
-
-type discordFriend struct {
-	id             uint64
-	name           string
-	avatarURL      string
-	status         discordsdk.StatusType
-	playingModOfUs bool
-	canJoin        bool
-	inSameSession  bool
 }
 
 var _ uicommon.Tab = (*Launcher)(nil)
@@ -889,23 +876,25 @@ func (l *Launcher) canSendDiscordInvite() bool {
 	return active
 }
 
-var discordModOfUsStatusColor = color.NRGBA{R: 145, G: 70, B: 255, A: 255}
+var (
+	discordStatusOnlineColor  = color.NRGBA{R: 0x23, G: 0xA5, B: 0x5A, A: 0xFF}
+	discordStatusIdleColor    = color.NRGBA{R: 0xF0, G: 0xB2, B: 0x32, A: 0xFF}
+	discordStatusDndColor     = color.NRGBA{R: 0xF2, G: 0x3F, B: 0x43, A: 0xFF}
+	discordStatusOfflineColor = color.NRGBA{R: 0x80, G: 0x84, B: 0x8E, A: 0xFF}
+)
 
-func discordStatusColor(status discordsdk.StatusType, isPlayingModOfUs bool) color.Color {
-	if isPlayingModOfUs {
-		return discordModOfUsStatusColor
-	}
+func discordStatusColor(status discordsdk.StatusType) color.Color {
 	switch status {
 	case discordsdk.StatusTypeOnline:
-		return theme.Color(theme.ColorNameSuccess)
+		return discordStatusOnlineColor
 	case discordsdk.StatusTypeIdle, discordsdk.StatusTypeStreaming:
-		return theme.Color(theme.ColorNameWarning)
+		return discordStatusIdleColor
 	case discordsdk.StatusTypeDnd:
-		return theme.Color(theme.ColorNameError)
+		return discordStatusDndColor
 	case discordsdk.StatusTypeOffline, discordsdk.StatusTypeInvisible:
-		return theme.Color(theme.ColorNameDisabled)
+		return discordStatusOfflineColor
 	default:
-		return theme.Color(theme.ColorNameDisabled)
+		return discordStatusOfflineColor
 	}
 }
 
@@ -947,36 +936,7 @@ func (l *Launcher) showDiscordFriendsDialog() {
 		return
 	}
 	if !ds.IsLoggedIn() {
-		var loginDialog *dialog.CustomDialog
-		cancelled := false
-		if ds.StartSignIn(func(success bool) {
-			fyne.Do(func() {
-				if loginDialog != nil {
-					loginDialog.Hide()
-				}
-				if success {
-					go func() {
-						l.state.Core.DiscordService.WaitReady()
-						fyne.Do(l.showDiscordFriendsDialog)
-					}()
-				} else if !cancelled {
-					l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_login_failed", "Failed to log in to Discord.")))
-				}
-			})
-		}) {
-			loginDialog = l.newDiscordLoginProgressDialog(func() {
-				if ds.IsSigningIn() {
-					cancelled = true
-					ds.AbortSignIn()
-				}
-			})
-			loginDialog.Show()
-		} else {
-			l.state.ShowInfoDialog(
-				lang.LocalizeKey("settings.discord_login_in_progress_title", "Login In Progress"),
-				lang.LocalizeKey("settings.discord_login_in_progress_message", "Discord login is already in progress."),
-			)
-		}
+		uicommon.StartDiscordAccountLinking(l.state, l.showDiscordFriendsDialog)
 		return
 	}
 
@@ -998,20 +958,37 @@ func (l *Launcher) showDiscordFriendsDialog() {
 		return
 	}
 
-	contentBox := container.NewVBox()
-	scroll := container.NewVScroll(contentBox)
-	emptyLabel := widget.NewLabel(lang.LocalizeKey("launcher.discord_friends.empty", "No friends found."))
-	emptyLabel.Alignment = fyne.TextAlignCenter
-	emptyLabel.Hide()
+	const friendAvatarSize = float32(44)
+	const friendStatusSize = float32(13)
 
+	var d *dialog.CustomDialog
+	var refreshSeq uint64
+	var dialogClosed bool
+
+	friendsBox := container.NewVBox()
+	friendsScroll := container.NewVScroll(friendsBox)
+	friendsEmpty := widget.NewLabel(lang.LocalizeKey("launcher.discord_friends.empty", "No friends found."))
+	friendsEmpty.Alignment = fyne.TextAlignCenter
+	friendsEmpty.Hide()
 	loading := widget.NewProgressBarInfinite()
 	loading.Hide()
 
-	const friendAvatarSize = float32(48)
-	const friendStatusSize = float32(14)
+	requestsBox := container.NewVBox()
+	requestsScroll := container.NewVScroll(requestsBox)
+	requestsEmpty := widget.NewLabel(lang.LocalizeKey("launcher.discord_friends.requests_empty", "No pending friend requests."))
+	requestsEmpty.Alignment = fyne.TextAlignCenter
+	requestsEmpty.Hide()
 
-	var searchSeq uint64
-	buildFriendItem := func(friend discordFriend) fyne.CanvasObject {
+	blockedBox := container.NewVBox()
+	blockedScroll := container.NewVScroll(blockedBox)
+	blockedEmpty := widget.NewLabel(lang.LocalizeKey("launcher.discord_friends.blocked_empty", "No blocked users."))
+	blockedEmpty.Alignment = fyne.TextAlignCenter
+	blockedEmpty.Hide()
+
+	searchBar := widget.NewEntry()
+	searchBar.SetPlaceHolder(lang.LocalizeKey("launcher.discord_friends.search_placeholder", "Search by name..."))
+
+	buildAvatar := func(entry discord.RelationshipEntry) fyne.CanvasObject {
 		avatarBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
 		avatarBg.CornerRadius = 6
 		avatarBg.SetMinSize(fyne.NewSquareSize(friendAvatarSize))
@@ -1019,27 +996,55 @@ func (l *Launcher) showDiscordFriendsDialog() {
 		avatar.CornerRadius = 8
 		avatar.SetMinSize(fyne.NewSquareSize(friendAvatarSize))
 		avatar.FillMode = canvas.ImageFillContain
-		status := canvas.NewCircle(discordStatusColor(friend.status, friend.playingModOfUs))
+		status := canvas.NewCircle(discordStatusColor(entry.Status))
 		status.StrokeColor = theme.Color(theme.ColorNameBackground)
 		status.StrokeWidth = 2
-		avatarContainer := container.New(&discordFriendAvatarLayout{
+		l.refreshDiscordFriendAvatarCanvas(avatar, entry.UserID, int(friendAvatarSize))
+		l.ensureDiscordFriendAvatarLoaded(entry.UserID, entry.AvatarURL, func() {
+			l.refreshDiscordFriendAvatarCanvas(avatar, entry.UserID, int(friendAvatarSize))
+		})
+		return container.New(&discordFriendAvatarLayout{
 			statusSize: friendStatusSize,
 			inset:      2,
 		}, avatarBg, avatar, status)
+	}
 
-		l.refreshDiscordFriendAvatarCanvas(avatar, friend.id, int(friendAvatarSize))
-		l.ensureDiscordFriendAvatarLoaded(friend.id, friend.avatarURL, func() {
-			l.refreshDiscordFriendAvatarCanvas(avatar, friend.id, int(friendAvatarSize))
-		})
+	buildSectionHeader := func(title string, count int) fyne.CanvasObject {
+		lbl := widget.NewLabelWithStyle(fmt.Sprintf("%s (%d)", title, count), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		lbl.Importance = widget.LowImportance
+		return container.NewVBox(widget.NewSeparator(), lbl)
+	}
 
-		name := widget.NewLabelWithStyle(friend.name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-		name.SizeName = theme.SizeNameSubHeadingText
+	wrapCard := func(content fyne.CanvasObject) fyne.CanvasObject {
+		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
+		bg.StrokeColor = theme.Color(theme.ColorNameButton)
+		bg.StrokeWidth = 1
+		bg.CornerRadius = theme.InputRadiusSize()
+		return container.NewStack(bg, container.NewPadded(content))
+	}
+
+	var refreshAll func()
+
+	buildFriendItem := func(entry discord.RelationshipEntry, showDiscordBadge bool) fyne.CanvasObject {
+		avatarContainer := buildAvatar(entry)
+		name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 		name.Wrapping = fyne.TextWrapOff
 		name.Truncation = fyne.TextTruncateEllipsis
+		var nameRow fyne.CanvasObject = name
+		if showDiscordBadge {
+			nameRow = container.NewBorder(nil, nil, nil, uicommon.NewDiscordBadgeIcon(16), name)
+		}
+		textItems := []fyne.CanvasObject{nameRow}
+		if entry.PlayingModOfUs && entry.ActivityDetails != "" {
+			details := widget.NewLabel(entry.ActivityDetails)
+			details.Wrapping = fyne.TextWrapOff
+			details.Truncation = fyne.TextTruncateEllipsis
+			details.Importance = widget.LowImportance
+			textItems = append(textItems, details)
+		}
 
 		var actionButtons []fyne.CanvasObject
-
-		if friend.inSameSession {
+		if entry.InSameSession {
 			inSameSessionButton := widget.NewButtonWithIcon(
 				lang.LocalizeKey("launcher.discord_friends.in_same_session", "In Same Room"),
 				theme.ConfirmIcon(),
@@ -1047,16 +1052,16 @@ func (l *Launcher) showDiscordFriendsDialog() {
 			)
 			inSameSessionButton.Disable()
 			actionButtons = append(actionButtons, inSameSessionButton)
-		} else if friend.canJoin {
+		} else if entry.CanJoin {
 			joinButton := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.join", "Join"), theme.LoginIcon(), nil)
 			joinButton.Importance = widget.HighImportance
-			friendID := friend.id
-			friendName := friend.name
+			friendID := entry.UserID
+			friendName := entry.DisplayName
 			joinButton.OnTapped = func() {
-				l.state.Core.DiscordService.SendActivityJoinRequest(friendID, func(err error) {
+				ds.SendActivityJoinRequest(friendID, func(err error) {
 					fyne.Do(func() {
 						if err != nil {
-							l.state.ShowErrorDialog(fmt.Errorf("%s: %w", lang.LocalizeKey("launcher.discord_friends.join_request_failed_title", "Failed to Send Join Request"), err))
+							l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.join_request_failed_title", "Failed to Send Join Request")))
 						} else {
 							l.state.ShowInfoDialog(
 								lang.LocalizeKey("launcher.discord_friends.join_request_sent_title", "Join Request Sent"),
@@ -1071,7 +1076,7 @@ func (l *Launcher) showDiscordFriendsDialog() {
 
 		inviteButton := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.invite", "Invite"), theme.MailSendIcon(), nil)
 		inviteButton.Importance = widget.LowImportance
-		if l.canSendDiscordInvite() && !friend.inSameSession {
+		if l.canSendDiscordInvite() && !entry.InSameSession {
 			inviteButton.Enable()
 		} else {
 			inviteButton.Disable()
@@ -1084,218 +1089,288 @@ func (l *Launcher) showDiscordFriendsDialog() {
 				)
 				return
 			}
-			l.state.Core.DiscordService.SendInvite(friend.id, l.state.Core.GetSharedRoom().URL)
+			friendName := entry.DisplayName
+			ds.SendInviteWithCallback(entry.UserID, l.state.Core.GetSharedRoom().URL, func(err error) {
+				fyne.Do(func() {
+					if err != nil {
+						l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.invite_failed", "Failed to send invite.")))
+					} else {
+						uicommon.Notify(
+							lang.LocalizeKey("launcher.discord_friends.invite_sent_title", "Invite Sent"),
+							lang.LocalizeKey("launcher.discord_friends.invite_sent_message", "Sent room invite to {{.Name}}.", map[string]any{"Name": friendName}),
+						)
+					}
+				})
+			})
 		}
 		actionButtons = append(actionButtons, inviteButton)
 
+		var moreBtn *widget.Button
+		moreBtn = widget.NewButtonWithIcon("", theme.MoreVerticalIcon(), func() {
+			friendID := entry.UserID
+			friendName := entry.DisplayName
+			removeItem := fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.remove", "Remove Friend"), func() {
+				dialog.ShowConfirm(
+					lang.LocalizeKey("launcher.discord_friends.remove_confirm_title", "Remove Friend"),
+					lang.LocalizeKey("launcher.discord_friends.remove_confirm_message", "Remove {{.Name}} from your friends list?", map[string]any{"Name": friendName}),
+					func(confirm bool) {
+						if !confirm {
+							return
+						}
+						ds.RemoveFriend(friendID, func(err error) {
+							fyne.Do(func() {
+								if err != nil {
+									l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.remove_failed", "Failed to remove friend.")))
+									return
+								}
+								refreshAll()
+							})
+						})
+					},
+					l.state.Window,
+				)
+			})
+			blockItem := fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.block", "Block"), func() {
+				dialog.ShowConfirm(
+					lang.LocalizeKey("launcher.discord_friends.block_confirm_title", "Block User"),
+					lang.LocalizeKey("launcher.discord_friends.block_confirm_message", "Block {{.Name}}? This removes any friendship and mutes each other in voice chat.", map[string]any{"Name": friendName}),
+					func(confirm bool) {
+						if !confirm {
+							return
+						}
+						ds.BlockUser(friendID, func(err error) {
+							fyne.Do(func() {
+								if err != nil {
+									l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.block_failed", "Failed to block user.")))
+									return
+								}
+								refreshAll()
+							})
+						})
+					},
+					l.state.Window,
+				)
+			})
+			menu := fyne.NewMenu("", removeItem, blockItem)
+			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(moreBtn)
+			pos.Y += moreBtn.Size().Height
+			widget.ShowPopUpMenuAtPosition(menu, l.state.Window.Canvas(), pos)
+		})
+		moreBtn.Importance = widget.LowImportance
+		actionButtons = append(actionButtons, moreBtn)
+
 		rightContainer := container.NewHBox(actionButtons...)
-		itemContent := container.NewBorder(nil, nil, avatarContainer, rightContainer, container.NewPadded(container.NewVBox(name)))
-
-		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.StrokeColor = theme.Color(theme.ColorNameButton)
-		bg.StrokeWidth = 1
-		bg.CornerRadius = theme.InputRadiusSize()
-
-		return container.NewStack(bg, container.NewPadded(itemContent))
+		itemContent := container.NewBorder(nil, nil, avatarContainer, rightContainer, container.NewPadded(container.NewVBox(textItems...)))
+		return wrapCard(itemContent)
 	}
 
-	var allFriends []discordFriend
-	var displayedCount int
-	const pageSize = 20
-	var loadMoreBtn *widget.Button
+	buildRequestItem := func(entry discord.RelationshipEntry, incoming bool) fyne.CanvasObject {
+		avatarContainer := buildAvatar(entry)
+		name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		name.Wrapping = fyne.TextWrapOff
+		name.Truncation = fyne.TextTruncateEllipsis
 
-	loadMore := func() {
-		if displayedCount >= len(allFriends) {
-			if loadMoreBtn != nil {
-				loadMoreBtn.Hide()
+		var actions []fyne.CanvasObject
+		uid := entry.UserID
+		if incoming {
+			acceptBtn := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.action.accept", "Accept"), theme.ConfirmIcon(), func() {
+				ds.AcceptFriendRequest(uid, func(err error) {
+					fyne.Do(func() {
+						if err != nil {
+							l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
+							return
+						}
+						refreshAll()
+					})
+				})
+			})
+			acceptBtn.Importance = widget.HighImportance
+			rejectBtn := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.action.reject", "Reject"), theme.CancelIcon(), func() {
+				ds.RejectFriendRequest(uid, func(err error) {
+					fyne.Do(func() {
+						if err != nil {
+							l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
+							return
+						}
+						refreshAll()
+					})
+				})
+			})
+			actions = append(actions, acceptBtn, rejectBtn)
+		} else {
+			cancelBtn := widget.NewButton(lang.LocalizeKey("common.cancel", "Cancel"), func() {
+				ds.CancelFriendRequest(uid, func(err error) {
+					fyne.Do(func() {
+						if err != nil {
+							l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
+							return
+						}
+						refreshAll()
+					})
+				})
+			})
+			actions = append(actions, cancelBtn)
+		}
+		return wrapCard(container.NewBorder(nil, nil, avatarContainer, container.NewHBox(actions...), container.NewPadded(name)))
+	}
+
+	buildBlockedItem := func(entry discord.RelationshipEntry) fyne.CanvasObject {
+		avatarContainer := buildAvatar(entry)
+		name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		name.Wrapping = fyne.TextWrapOff
+		name.Truncation = fyne.TextTruncateEllipsis
+		uid := entry.UserID
+		friendName := entry.DisplayName
+		unblockBtn := widget.NewButton(lang.LocalizeKey("launcher.discord_friends.action.unblock", "Unblock"), func() {
+			dialog.ShowConfirm(
+				lang.LocalizeKey("launcher.discord_friends.unblock_confirm_title", "Unblock User"),
+				lang.LocalizeKey("launcher.discord_friends.unblock_confirm_message", "Unblock {{.Name}}?", map[string]any{"Name": friendName}),
+				func(confirm bool) {
+					if !confirm {
+						return
+					}
+					ds.UnblockUser(uid, func(err error) {
+						fyne.Do(func() {
+							if err != nil {
+								l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.unblock_failed", "Failed to unblock user.")))
+								return
+							}
+							refreshAll()
+						})
+					})
+				},
+				l.state.Window,
+			)
+		})
+		return wrapCard(container.NewBorder(nil, nil, avatarContainer, unblockBtn, container.NewPadded(name)))
+	}
+
+	sortEntries := func(entries []discord.RelationshipEntry) {
+		sort.Slice(entries, func(i, j int) bool {
+			pI := discordStatusPriority(entries[i].Status, entries[i].PlayingModOfUs, entries[i].CanJoin, entries[i].InSameSession)
+			pJ := discordStatusPriority(entries[j].Status, entries[j].PlayingModOfUs, entries[j].CanJoin, entries[j].InSameSession)
+			if pI != pJ {
+				return pI < pJ
 			}
+			return strings.ToLower(entries[i].DisplayName) < strings.ToLower(entries[j].DisplayName)
+		})
+	}
+
+	refreshAll = func() {
+		if dialogClosed {
 			return
 		}
-		end := min(displayedCount+pageSize, len(allFriends))
-		for i := displayedCount; i < end; i++ {
-			contentBox.Add(buildFriendItem(allFriends[i]))
-		}
-		displayedCount = end
-
-		if loadMoreBtn != nil {
-			contentBox.Remove(loadMoreBtn)
-			if displayedCount < len(allFriends) {
-				contentBox.Add(loadMoreBtn)
-				loadMoreBtn.Show()
-			} else {
-				loadMoreBtn.Hide()
-			}
-		}
-		contentBox.Refresh()
-	}
-
-	loadMoreBtn = widget.NewButton(lang.LocalizeKey("repository.load_next", "Load More..."), loadMore)
-	loadMoreBtn.Hide()
-
-	updateList := func(query string) {
-		searchSeq++
-		mySeq := searchSeq
+		refreshSeq++
+		mySeq := refreshSeq
+		query := strings.ToLower(strings.TrimSpace(searchBar.Text))
 		loading.Show()
 		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					slog.Error("Panic in discord friends updateList", "recover", r)
-					fyne.Do(func() {
-						if mySeq == searchSeq {
-							loading.Hide()
-						}
-					})
-				}
-			}()
-
-			var userHandles []discordsdk.UserHandle
-			query = strings.TrimSpace(query)
-			if query == "" {
-				friends, err := l.state.Core.DiscordService.GetFriends()
-				if err != nil {
-					fyne.Do(func() {
-						if mySeq != searchSeq {
-							return
-						}
-						l.state.ShowErrorDialog(err)
-						loading.Hide()
-					})
-					return
-				}
-				userHandles = friends
-			} else {
-				searchResult, err := l.state.Core.DiscordService.SearchFriends(query)
-				if err != nil {
-					fyne.Do(func() {
-						if mySeq != searchSeq {
-							return
-						}
-						l.state.ShowErrorDialog(err)
-						loading.Hide()
-					})
-					return
-				}
-				userHandles = searchResult
-			}
-
-			client := l.state.Core.DiscordService.Client()
-			var clientAppID uint64
-			if client != nil {
-				clientAppID = client.GetApplicationId()
-			}
-
 			myLobby := l.state.Core.GetLobbyInfo()
 			var myLobbyHash string
 			if myLobby != nil && myLobby.IsConnected && myLobby.LobbyCode != "" {
-				hashBytes := sha256.Sum256([]byte(myLobby.MatchMakerIp + ":" + strconv.Itoa(myLobby.MatchMakerPort) + "@" + myLobby.LobbyCode))
-				myLobbyHash = hex.EncodeToString(hashBytes[:])
+				myLobbyHash = discord.ComputeLobbyHashHex(myLobby.MatchMakerIp, myLobby.MatchMakerPort, myLobby.LobbyCode)
 			}
-			mySharedRoom := l.state.Core.GetSharedRoom()
-			myShareURL := strings.TrimSpace(mySharedRoom.URL)
-
-			newFriends := make([]discordFriend, 0, len(userHandles))
-			for _, user := range userHandles {
-				name := strings.TrimSpace(user.DisplayName())
-				if name == "" {
-					if globalName, ok := user.GlobalName(); ok {
-						name = strings.TrimSpace(globalName)
-					}
-				}
-				if name == "" {
-					name = strings.TrimSpace(user.Username())
-				}
-				if name == "" {
-					name = fmt.Sprintf("User %d", user.Id())
-				}
-				avatarURL := ""
-				if avatarHash, ok := user.Avatar(); ok && strings.TrimSpace(avatarHash) != "" {
-					avatarURL = user.AvatarUrl(discordsdk.UserHandleAvatarTypeGif, discordsdk.UserHandleAvatarTypePng)
-				} else {
-					avatarURL = fmt.Sprintf("https://cdn.discordapp.com/embed/avatars/%d.png", (user.Id()>>22)%6)
-				}
-				isPlayingModOfUs := false
-				canJoin := false
-				inSameSession := false
-				if act, ok := user.GameActivity(); ok {
-					if appID, hasAppID := act.ApplicationId(); hasAppID {
-						if appID == discord.ApplicationID || (clientAppID != 0 && appID == clientAppID) {
-							isPlayingModOfUs = true
-
-							var friendLobbyHash string
-							var friendPartyID string
-							if party, hasParty := act.Party(); hasParty {
-								friendPartyID = strings.TrimSpace(party.Id())
-								if friendPartyID != "" {
-									parts := strings.Split(friendPartyID, "/")
-									friendLobbyHash = parts[len(parts)-1]
-								}
-							}
-
-							var friendJoinSecret string
-							if secrets, hasSec := act.Secrets(); hasSec {
-								friendJoinSecret = strings.TrimSpace(secrets.Join())
-							}
-
-							if myLobbyHash != "" && friendLobbyHash != "" && strings.EqualFold(myLobbyHash, friendLobbyHash) {
-								inSameSession = true
-							} else if myShareURL != "" && friendJoinSecret != "" && myShareURL == friendJoinSecret {
-								inSameSession = true
-							}
-
-							if !inSameSession {
-								if friendJoinSecret != "" {
-									canJoin = true
-								} else if party, hasParty := act.Party(); hasParty && friendPartyID != "" {
-									if party.MaxSize() <= 0 || party.CurrentSize() < party.MaxSize() {
-										canJoin = true
-									}
-								}
-							}
-						}
-					}
-				}
-				newFriends = append(newFriends, discordFriend{
-					id:             user.Id(),
-					name:           name,
-					avatarURL:      avatarURL,
-					status:         user.Status(),
-					playingModOfUs: isPlayingModOfUs,
-					canJoin:        canJoin,
-					inSameSession:  inSameSession,
-				})
-			}
-			sort.Slice(newFriends, func(i, j int) bool {
-				pI := discordStatusPriority(newFriends[i].status, newFriends[i].playingModOfUs, newFriends[i].canJoin, newFriends[i].inSameSession)
-				pJ := discordStatusPriority(newFriends[j].status, newFriends[j].playingModOfUs, newFriends[j].canJoin, newFriends[j].inSameSession)
-				if pI != pJ {
-					return pI < pJ
-				}
-				return strings.ToLower(newFriends[i].name) < strings.ToLower(newFriends[j].name)
-			})
-
+			myShareURL := strings.TrimSpace(l.state.Core.GetSharedRoom().URL)
+			snap, err := ds.GetRelationshipsSnapshot(myLobbyHash, myShareURL)
 			fyne.Do(func() {
-				if mySeq != searchSeq {
+				if dialogClosed || mySeq != refreshSeq {
 					return
 				}
-				contentBox.Objects = nil
-				allFriends = newFriends
-				displayedCount = 0
-				if len(allFriends) == 0 {
-					emptyLabel.Show()
-				} else {
-					emptyLabel.Hide()
-					loadMore()
-				}
-				contentBox.Refresh()
-				scroll.Refresh()
 				loading.Hide()
+				if err != nil {
+					if !errors.Is(err, discord.ErrNotLoggedIn) {
+						l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.load_failed", "Failed to load Discord friends.")))
+					}
+					return
+				}
+
+				// Tab 1: Friends (sectioned per Unified Friends List guidelines)
+				var playing, onlineElsewhere, offline []discord.RelationshipEntry
+				for _, f := range snap.Friends {
+					if query != "" && !strings.Contains(strings.ToLower(f.DisplayName), query) && !strings.Contains(strings.ToLower(f.Username), query) {
+						continue
+					}
+					switch {
+					case f.PlayingModOfUs:
+						playing = append(playing, f)
+					case f.Status != discordsdk.StatusTypeOffline && f.Status != discordsdk.StatusTypeInvisible:
+						onlineElsewhere = append(onlineElsewhere, f)
+					default:
+						offline = append(offline, f)
+					}
+				}
+				sortEntries(playing)
+				sortEntries(onlineElsewhere)
+				sortEntries(offline)
+
+				friendsBox.Objects = nil
+				if len(playing) > 0 {
+					friendsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_playing", "Online — Mod of Us"), len(playing)))
+					for _, e := range playing {
+						friendsBox.Add(buildFriendItem(e, false))
+					}
+				}
+				if len(onlineElsewhere) > 0 {
+					friendsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_elsewhere", "Online — Elsewhere"), len(onlineElsewhere)))
+					for _, e := range onlineElsewhere {
+						friendsBox.Add(buildFriendItem(e, e.IsDiscordFriend))
+					}
+				}
+				if len(offline) > 0 {
+					friendsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_offline", "Offline"), len(offline)))
+					for _, e := range offline {
+						friendsBox.Add(buildFriendItem(e, false))
+					}
+				}
+				if len(friendsBox.Objects) == 0 {
+					friendsEmpty.Show()
+				} else {
+					friendsEmpty.Hide()
+				}
+				friendsBox.Refresh()
+				friendsScroll.Refresh()
+
+				// Tab 2: Friend Requests
+				requestsBox.Objects = nil
+				if len(snap.Incoming) > 0 {
+					requestsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_incoming", "Incoming Requests"), len(snap.Incoming)))
+					for _, e := range snap.Incoming {
+						requestsBox.Add(buildRequestItem(e, true))
+					}
+				}
+				if len(snap.Outgoing) > 0 {
+					requestsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_outgoing", "Outgoing Requests"), len(snap.Outgoing)))
+					for _, e := range snap.Outgoing {
+						requestsBox.Add(buildRequestItem(e, false))
+					}
+				}
+				if len(requestsBox.Objects) == 0 {
+					requestsEmpty.Show()
+				} else {
+					requestsEmpty.Hide()
+				}
+				requestsBox.Refresh()
+				requestsScroll.Refresh()
+
+				// Tab 3: Blocked Users
+				blockedBox.Objects = nil
+				for _, e := range snap.Blocked {
+					blockedBox.Add(buildBlockedItem(e))
+				}
+				if len(blockedBox.Objects) == 0 {
+					blockedEmpty.Show()
+				} else {
+					blockedEmpty.Hide()
+				}
+				blockedBox.Refresh()
+				blockedScroll.Refresh()
 			})
 		}()
 	}
 
-	searchBar := widget.NewEntry()
-	searchBar.SetPlaceHolder(lang.LocalizeKey("launcher.discord_friends.search_placeholder", "Search by name..."))
-	searchBar.OnChanged = updateList
+	searchBar.OnChanged = func(_ string) {
+		refreshAll()
+	}
 
 	canInvite := l.canSendDiscordInvite()
 	inviteHint := widget.NewLabelWithStyle(
@@ -1308,26 +1383,90 @@ func (l *Launcher) showDiscordFriendsDialog() {
 		inviteHint.Hide()
 	}
 
-	updateList("")
+	addFriendEntry := widget.NewEntry()
+	addFriendEntry.SetPlaceHolder(lang.LocalizeKey("launcher.discord_friends.add_placeholder", "Enter Discord username..."))
+	addFriendBtn := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.action.add", "Send Request"), theme.ContentAddIcon(), func() {
+		username := strings.TrimSpace(addFriendEntry.Text)
+		if username == "" {
+			return
+		}
+		ds.SendFriendRequest(username, func(code int32, err error) {
+			fyne.Do(func() {
+				if err != nil {
+					var msg string
+					switch code {
+					case 80004:
+						msg = lang.LocalizeKey("launcher.discord_friends.error.user_not_found", "No Discord user found with that username.")
+					case 80003:
+						msg = lang.LocalizeKey("launcher.discord_friends.error.self_request", "You cannot send a friend request to yourself.")
+					case 80007:
+						msg = lang.LocalizeKey("launcher.discord_friends.error.already_friends", "You are already friends with this user.")
+					case 30002:
+						msg = lang.LocalizeKey("launcher.discord_friends.error.limit_reached", "Maximum number of friends reached.")
+					case 80002:
+						msg = lang.LocalizeKey("launcher.discord_friends.error.cannot_add", "Cannot send a friend request to this account.")
+					default:
+						// Intentionally generic (covers code 80001 without revealing block status).
+						msg = lang.LocalizeKey("launcher.discord_friends.error.request_failed", "Failed to send friend request.")
+					}
+					l.state.ShowErrorDialog(errors.New(msg))
+					return
+				}
+				addFriendEntry.SetText("")
+				l.state.ShowInfoDialog(
+					lang.LocalizeKey("launcher.discord_friends.request_sent_title", "Friend Request Sent"),
+					lang.LocalizeKey("launcher.discord_friends.request_sent_message", "Sent a friend request to {{.Name}}.", map[string]any{"Name": username}),
+				)
+				refreshAll()
+			})
+		})
+	})
+	addFriendRow := container.NewBorder(nil, nil, nil, addFriendBtn, addFriendEntry)
 
-	content := container.NewBorder(container.NewVBox(inviteHint, searchBar, loading), nil, nil, nil, container.NewStack(scroll, container.NewCenter(emptyLabel)))
-	d := dialog.NewCustom(
+	friendsTab := container.NewBorder(
+		container.NewVBox(inviteHint, searchBar, loading),
+		nil, nil, nil,
+		container.NewStack(friendsScroll, container.NewCenter(friendsEmpty)),
+	)
+	requestsTab := container.NewBorder(
+		container.NewPadded(addFriendRow),
+		nil, nil, nil,
+		container.NewStack(requestsScroll, container.NewCenter(requestsEmpty)),
+	)
+	blockedTab := container.NewStack(blockedScroll, container.NewCenter(blockedEmpty))
+
+	tabs := container.NewAppTabs(
+		container.NewTabItem(lang.LocalizeKey("launcher.discord_friends.tab_friends", "Friends"), friendsTab),
+		container.NewTabItem(lang.LocalizeKey("launcher.discord_friends.tab_requests", "Requests"), requestsTab),
+		container.NewTabItem(lang.LocalizeKey("launcher.discord_friends.tab_blocked", "Blocked"), blockedTab),
+	)
+
+	d = dialog.NewCustom(
 		lang.LocalizeKey("launcher.discord_friends.title", "Discord Friends"),
-		lang.LocalizeKey("common.cancel", "Cancel"),
-		content,
+		lang.LocalizeKey("common.close", "Close"),
+		tabs,
 		l.state.Window,
 	)
 
-	callbackID := ds.AddRelationshipChangedCallback(func(friends []discordsdk.UserHandle) {
+	callbackID := ds.AddRelationshipChangedCallback(func(_ []discordsdk.UserHandle) {
+		fyne.Do(refreshAll)
+	})
+	logoutCbID := ds.AddLogoutCallback(func() {
 		fyne.Do(func() {
-			updateList(searchBar.Text)
+			if !dialogClosed {
+				dialogClosed = true
+				d.Hide()
+			}
 		})
 	})
 	d.SetOnClosed(func() {
+		dialogClosed = true
 		ds.RemoveRelationshipChangedCallback(callbackID)
+		ds.RemoveLogoutCallback(logoutCbID)
 	})
 
-	d.Resize(fyne.NewSize(480, 560))
+	refreshAll()
+	d.Resize(fyne.NewSize(520, 600))
 	d.Show()
 }
 
@@ -2641,23 +2780,6 @@ func (l *Launcher) newProgressDialog(titleKey, titleDefault, messageKey, message
 	)
 	d.Resize(fyne.NewSize(420, 140))
 	return d, progressBar
-}
-
-func (l *Launcher) newDiscordLoginProgressDialog(onClosed func()) *dialog.CustomDialog {
-	progress := widget.NewProgressBarInfinite()
-	content := container.NewVBox(
-		widget.NewLabel(lang.LocalizeKey("settings.discord_login_waiting", "Please complete the Discord login in your browser.")),
-		progress,
-	)
-	d := dialog.NewCustom(
-		lang.LocalizeKey("settings.discord_login_in_progress_title", "Login in progress"),
-		lang.LocalizeKey("common.cancel", "Cancel"),
-		content,
-		l.state.Window,
-	)
-	d.SetOnClosed(onClosed)
-	d.Resize(fyne.NewSize(420, 160))
-	return d
 }
 
 func (l *Launcher) refreshProfiles() {

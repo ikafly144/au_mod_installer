@@ -21,7 +21,7 @@ func Evaluate(
 	prefs UserAudioPrefs,
 	prev map[uint64]ParticipantAudioTarget,
 ) map[uint64]ParticipantAudioTarget {
-	return evaluate(snapshot, localDiscordID, voiceParticipants, mapper, cfg, prefs, prev, true)
+	return evaluate(snapshot, localDiscordID, voiceParticipants, mapper, cfg, prefs, prev, true, nil, nil)
 }
 
 func evaluate(
@@ -33,6 +33,8 @@ func evaluate(
 	prefs UserAudioPrefs,
 	prev map[uint64]ParticipantAudioTarget,
 	allowLegacyFallback bool,
+	blockedByLocal map[uint64]bool,
+	blockedByRemote map[uint64]bool,
 ) map[uint64]ParticipantAudioTarget {
 	cfg = cfg.Sanitize()
 	targets := make(map[uint64]ParticipantAudioTarget, len(voiceParticipants))
@@ -46,6 +48,28 @@ func evaluate(
 
 	for _, uid := range voiceParticipants {
 		if uid == 0 || uid == localDiscordID {
+			continue
+		}
+
+		// 0. Bi-directional block mute always takes highest precedence.
+		if blockedByLocal[uid] {
+			targets[uid] = ParticipantAudioTarget{
+				UserID:   uid,
+				Gain:     0,
+				Muted:    true,
+				Distance: -1,
+				Reason:   "blocked",
+			}
+			continue
+		}
+		if blockedByRemote[uid] {
+			targets[uid] = ParticipantAudioTarget{
+				UserID:   uid,
+				Gain:     0,
+				Muted:    true,
+				Distance: -1,
+				Reason:   "blocked_remote",
+			}
 			continue
 		}
 

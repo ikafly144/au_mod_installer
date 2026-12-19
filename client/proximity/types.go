@@ -131,22 +131,23 @@ type ParticipantAudioTarget struct {
 
 // ParticipantView is a spoiler-free read-only representation of a lobby voice participant for UI rendering.
 type ParticipantView struct {
-	UserID         uint64
-	DisplayName    string
-	AvatarURL      string
-	IsSelf         bool
-	IsLinked       bool
-	InGameName     string
-	ColorID        int
-	BodyColorHex   string
-	ShadowColorHex string
-	DisplayAsGhost bool
-	IsSpeaking     bool
-	IsVoiceActive  bool
-	IsRemoteMuted  bool
-	IsRemoteDeaf   bool
-	IsLocalMuted   bool
-	UserVolumePct  float32
+	UserID           uint64
+	DisplayName      string
+	AvatarURL        string
+	IsSelf           bool
+	IsLinked         bool
+	InGameName       string
+	ColorID          int
+	BodyColorHex     string
+	ShadowColorHex   string
+	DisplayAsGhost   bool
+	IsSpeaking       bool
+	IsVoiceActive    bool
+	IsRemoteMuted    bool
+	IsRemoteDeaf     bool
+	IsLocalMuted     bool
+	IsBlockedByLocal bool
+	UserVolumePct    float32
 }
 
 // ViewState is a read-only snapshot emitted by Controller to UI listeners.

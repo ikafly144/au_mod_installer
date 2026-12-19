@@ -1587,6 +1587,78 @@ func TestControllerPendingForceDoesNotOverrideManualLeave(t *testing.T) {
 	lobby.mu.Unlock()
 }
 
+type blockAwareMockLobby struct {
+	mockLobbyBackend
+	blocked []uint64
+	cb      func()
+}
+
+func (m *blockAwareMockLobby) BlockedUserIDs() []uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]uint64(nil), m.blocked...)
+}
+
+func (m *blockAwareMockLobby) AddBlockListChangedCallback(cb func()) int {
+	m.mu.Lock()
+	m.cb = cb
+	m.mu.Unlock()
+	return 1
+}
+
+func (m *blockAwareMockLobby) RemoveBlockListChangedCallback(id int) {}
+
+func TestControllerBiDirectionalBlockMuting(t *testing.T) {
+	lobby := &blockAwareMockLobby{
+		mockLobbyBackend: mockLobbyBackend{
+			loggedIn: true,
+			uid:      100,
+			snap: &LobbyStateSnapshot{
+				LobbyID:           950,
+				VoiceParticipants: []uint64{100, 200, 300},
+				Members: []LobbyMemberInfo{
+					{UserID: 100, DisplayName: "Self"},
+					{UserID: 200, DisplayName: "BlockedByMe"},
+					{UserID: 300, DisplayName: "BlockedMe", Metadata: map[string]string{MemberMetaMuteList: "100"}},
+				},
+			},
+		},
+		blocked: []uint64{200},
+	}
+	voice := &mockVoiceBackend{
+		status:   CallStatusConnected,
+		speaking: map[uint64]bool{200: true, 300: true},
+	}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 950
+	ctrl.mu.Unlock()
+	ctrl.OnGameSnapshot(&GameSnapshot{Version: 2, Connected: true, LobbyCode: "BLKMUT", Phase: PhaseLobby})
+	ctrl.evaluateStep(time.Now())
+
+	voice.mu.Lock()
+	t200 := voice.lastTargets[200]
+	t300 := voice.lastTargets[300]
+	voice.mu.Unlock()
+	assert.True(t, t200.Muted)
+	assert.Equal(t, "blocked", t200.Reason)
+	assert.True(t, t300.Muted)
+	assert.Equal(t, "blocked_remote", t300.Reason)
+
+	vs := ctrl.SnapshotViewState()
+	byID := make(map[uint64]ParticipantView, len(vs.Participants))
+	for _, p := range vs.Participants {
+		byID[p.UserID] = p
+	}
+	assert.True(t, byID[200].IsBlockedByLocal)
+	assert.False(t, byID[200].IsSpeaking)
+	assert.False(t, byID[300].IsBlockedByLocal, "remote block must not leak to UI")
+	assert.False(t, byID[300].IsSpeaking)
+}
+
 func TestControllerLauncherVersionMismatchWarning(t *testing.T) {
 	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 613}
 	voice := &mockVoiceBackend{status: CallStatusConnected}

@@ -51,25 +51,28 @@ var (
 )
 
 type voiceBarSnapshot struct {
-	initialized    bool
-	visible        bool
-	dotColor       color.NRGBA
-	statusText     string
-	pttVisible     bool
-	warningText    string
-	joinText       string
-	joinImportance widget.Importance
-	joinEnabled    bool
-	muteText       string
-	muteIcon       fyne.Resource
-	muteImportance widget.Importance
-	deafText       string
-	deafIcon       fyne.Resource
-	deafImportance widget.Importance
-	debugInit      bool
-	debugVisible   bool
-	roomConfigText string
-	unlinkedText   string
+	initialized     bool
+	visible         bool
+	dotColor        color.NRGBA
+	statusText      string
+	pttVisible      bool
+	warningText     string
+	loginInit       bool
+	loginBtnVisible bool
+	joinVisible     bool
+	joinText        string
+	joinImportance  widget.Importance
+	joinEnabled     bool
+	muteText        string
+	muteIcon        fyne.Resource
+	muteImportance  widget.Importance
+	deafText        string
+	deafIcon        fyne.Resource
+	deafImportance  widget.Importance
+	debugInit       bool
+	debugVisible    bool
+	roomConfigText  string
+	unlinkedText    string
 }
 
 type participantCard struct {
@@ -177,6 +180,7 @@ type voicePanel struct {
 	statusLabel        *widget.Label
 	warningLabel       *widget.Label
 	pttBadge           *widget.Label
+	discordLoginBtn    *uicommon.DiscordBlurpleButton
 	joinLeaveBtn       *widget.Button
 	muteBtn            *widget.Button
 	deafBtn            *widget.Button
@@ -302,6 +306,11 @@ func (vp *voicePanel) build() {
 	vp.warningLabel.Wrapping = fyne.TextWrapWord
 	vp.warningLabel.Hide()
 
+	vp.discordLoginBtn = uicommon.NewDiscordBlurpleButton(lang.LocalizeKey("settings.discord_login", "Sign in with Discord"), func() {
+		uicommon.StartDiscordAccountLinking(vp.launcher.state, nil)
+	})
+	vp.discordLoginBtn.Hide()
+
 	vp.joinLeaveBtn = widget.NewButton(lang.LocalizeKey("voice.action.join", "Join VC"), vp.onJoinLeave)
 	vp.joinLeaveBtn.Importance = widget.MediumImportance
 
@@ -315,7 +324,7 @@ func (vp *voicePanel) build() {
 	})
 	vp.expandBtn.Importance = widget.LowImportance
 
-	rightBar := container.NewHBox(vp.pttBadge, vp.joinLeaveBtn, vp.muteBtn, vp.deafBtn, vp.expandBtn)
+	rightBar := container.NewHBox(vp.pttBadge, vp.discordLoginBtn, vp.joinLeaveBtn, vp.muteBtn, vp.deafBtn, vp.expandBtn)
 	compactBar := container.NewBorder(nil, nil, dotContainer, rightBar, vp.statusLabel)
 
 	vp.debugBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.debug.button", "Debug"), theme.InfoIcon(), func() {
@@ -490,7 +499,7 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 		}
 	}
 	if vs.LastError != "" && !vs.RateLimited {
-		warns = append(warns, vs.LastError)
+		warns = append(warns, localizeVoiceError(vs.LastError))
 	}
 	warningText := strings.Join(warns, " / ")
 	if vp.barState.warningText != warningText {
@@ -504,12 +513,34 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 	}
 
 	// Buttons
+	showLoginBtn := !vs.DiscordLoggedIn
+	showJoinBtn := vs.DiscordLoggedIn
+	if !vp.barState.loginInit || vp.barState.loginBtnVisible != showLoginBtn || vp.barState.joinVisible != showJoinBtn {
+		if showLoginBtn {
+			vp.discordLoginBtn.Show()
+		} else {
+			vp.discordLoginBtn.Hide()
+		}
+		if showJoinBtn {
+			vp.joinLeaveBtn.Show()
+		} else {
+			vp.joinLeaveBtn.Hide()
+		}
+		vp.barState.loginInit = true
+		vp.barState.loginBtnVisible = showLoginBtn
+		vp.barState.joinVisible = showJoinBtn
+	}
+
 	var joinText string
 	var joinImportance widget.Importance
 	var joinEnabled bool
 	if vs.LobbyID != 0 || vs.Joining || vs.CallStatus != proximity.CallStatusDisconnected {
 		joinText = lang.LocalizeKey("voice.action.leave", "Leave VC")
 		joinImportance = widget.DangerImportance
+		joinEnabled = true
+	} else if vs.InGameRoom && vs.DiscordLoggedIn && vs.LastError != "" {
+		joinText = lang.LocalizeKey("voice.action.retry", "Retry")
+		joinImportance = widget.HighImportance
 		joinEnabled = true
 	} else if vs.InGameRoom && vs.DiscordLoggedIn {
 		joinText = lang.LocalizeKey("voice.action.join", "Join VC")
@@ -1067,6 +1098,15 @@ func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
 		volSlider,
 		localMuteBtn,
 	}
+	if part.IsBlockedByLocal {
+		blockedHint := widget.NewLabel(lang.LocalizeKey("voice.participant_dialog.blocked_hint", "Muted because this user is blocked on Discord."))
+		blockedHint.Wrapping = fyne.TextWrapWord
+		blockedHint.Importance = widget.WarningImportance
+		volSlider.Disable()
+		resetBtn.Disable()
+		localMuteBtn.Disable()
+		bodyItems = append(bodyItems, blockedHint)
+	}
 
 	var d *dialog.CustomDialog
 	if !part.IsLinked && len(vs.UnlinkedPlayers) > 0 {
@@ -1303,6 +1343,20 @@ func (vp *voicePanel) showRoomConfigDialog() {
 		vp.launcher.state.Window,
 	)
 	d.Show()
+}
+
+func localizeVoiceError(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.Contains(lower, "timed out") || strings.Contains(lower, "timeout"):
+		return lang.LocalizeKey("voice.error.timeout", "Voice connection timed out. Please retry.")
+	case strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many"):
+		return lang.LocalizeKey("voice.status.rate_limited", "Proximity VC: Rate limited, retrying later")
+	case strings.Contains(lower, "not logged in"):
+		return lang.LocalizeKey("voice.status.not_logged_in", "Proximity VC: Log in to Discord in Settings")
+	default:
+		return lang.LocalizeKey("voice.error.generic", "Voice connection error occurred. Please retry.")
+	}
 }
 
 func (vp *voicePanel) buildSimulatorBox() *fyne.Container {

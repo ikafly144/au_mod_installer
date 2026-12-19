@@ -494,3 +494,42 @@ func TestProcessPCM16InPlace(t *testing.T) {
 		}
 	})
 }
+
+func TestEncodeAndParseMuteList(t *testing.T) {
+	// Prioritizes IDs present in lobby members, deduplicates, sorts deterministically, and respects byte limit.
+	encoded := EncodeMuteList([]uint64{300, 100, 200, 100, 400}, []uint64{400, 200}, 12)
+	assert.Equal(t, "200,400,100", encoded)
+	parsed := ParseMuteList(encoded)
+	assert.True(t, parsed[200])
+	assert.True(t, parsed[400])
+	assert.True(t, parsed[100])
+	assert.False(t, parsed[300])
+	assert.Empty(t, EncodeMuteList(nil, []uint64{1}, 100))
+	assert.Nil(t, ParseMuteList("  , bad, 0 "))
+}
+
+func TestEvaluateBiDirectionalBlockMuting(t *testing.T) {
+	snap := &GameSnapshot{
+		Version:   2,
+		Connected: true,
+		LobbyCode: "BLK001",
+		Phase:     PhaseLobby,
+	}
+	targets := evaluate(
+		snap,
+		100,
+		[]uint64{100, 200, 300, 400},
+		NewPlayerMapper(),
+		DefaultRoomConfig(),
+		UserAudioPrefs{},
+		nil,
+		true,
+		map[uint64]bool{200: true},
+		map[uint64]bool{300: true},
+	)
+	assert.True(t, targets[200].Muted)
+	assert.Equal(t, "blocked", targets[200].Reason)
+	assert.True(t, targets[300].Muted)
+	assert.Equal(t, "blocked_remote", targets[300].Reason)
+	assert.False(t, targets[400].Muted)
+}

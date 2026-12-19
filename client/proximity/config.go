@@ -3,6 +3,7 @@ package proximity
 import (
 	"encoding/json/v2"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -18,6 +19,9 @@ const (
 	MemberMetaPlayerID        = "au_player_id"
 	MemberMetaPlayerName      = "au_name"
 	MemberMetaLauncherVersion = "launcher_ver"
+	MemberMetaMuteList        = "mute_list"
+
+	maxMuteListBytes = 400
 )
 
 // DefaultRoomConfig returns balanced defaults matching standard Among Us proximity voice expectations.
@@ -115,6 +119,88 @@ func DecodeHostConfigFromMember(members []LobbyMemberInfo, hostClientID int, map
 		return parsed.Sanitize(), mappedHostUID, true
 	}
 	return DefaultRoomConfig(), mappedHostUID, false
+}
+
+// EncodeMuteList formats blocked Discord user IDs as a compact comma-separated
+// metadata string, prioritizing IDs present in lobbyMemberIDs and capping at maxBytes.
+func EncodeMuteList(blocked, lobbyMemberIDs []uint64, maxBytes int) string {
+	if len(blocked) == 0 || maxBytes <= 0 {
+		return ""
+	}
+	inLobby := make(map[uint64]bool, len(lobbyMemberIDs))
+	for _, id := range lobbyMemberIDs {
+		if id != 0 {
+			inLobby[id] = true
+		}
+	}
+	seen := make(map[uint64]bool, len(blocked))
+	prioritized := make([]uint64, 0, len(blocked))
+	others := make([]uint64, 0)
+	for _, id := range blocked {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if inLobby[id] {
+			prioritized = append(prioritized, id)
+		} else {
+			others = append(others, id)
+		}
+	}
+	sort.Slice(prioritized, func(i, j int) bool { return prioritized[i] < prioritized[j] })
+	sort.Slice(others, func(i, j int) bool { return others[i] < others[j] })
+
+	var b strings.Builder
+	appendID := func(id uint64) bool {
+		s := strconv.FormatUint(id, 10)
+		extra := len(s)
+		if b.Len() > 0 {
+			extra++
+		}
+		if b.Len()+extra > maxBytes {
+			return false
+		}
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(s)
+		return true
+	}
+	for _, id := range prioritized {
+		if !appendID(id) {
+			return b.String()
+		}
+	}
+	for _, id := range others {
+		if !appendID(id) {
+			return b.String()
+		}
+	}
+	return b.String()
+}
+
+// ParseMuteList parses a comma-separated mute_list metadata string into a lookup set.
+func ParseMuteList(raw string) map[uint64]bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make(map[uint64]bool, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		id, err := strconv.ParseUint(p, 10, 64)
+		if err == nil && id != 0 {
+			out[id] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func sanitizeFloat32(v, fallback, minVal, maxVal float32) float32 {

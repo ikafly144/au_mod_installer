@@ -106,12 +106,19 @@ func (s *DiscordService) CurrentActivity() (*discord.Activity, bool) {
 }
 
 func (s *DiscordService) SendInvite(userId uint64, inviteUrl string) {
+	s.SendInviteWithCallback(userId, inviteUrl, nil)
+}
+
+func (s *DiscordService) SendInviteWithCallback(userId uint64, inviteUrl string, cb func(error)) {
 	s.activityMu.Lock()
 	activity := s.currentActivity
 	s.activityMu.Unlock()
 
 	if activity == nil {
 		slog.Warn("Cannot send invite, no current activity")
+		if cb != nil {
+			cb(fmt.Errorf("no current activity"))
+		}
 		return
 	}
 
@@ -132,10 +139,17 @@ func (s *DiscordService) SendInvite(userId uint64, inviteUrl string) {
 			"Name": name,
 			"Link": inviteUrl,
 		}), func(result *discord.ClientResult) {
-		if !result.Successful() {
-			slog.Warn("Failed to send Discord invite", "error", result.ErrorCode())
+		if result == nil || !result.Successful() {
+			err := clientResultError("send invite", result)
+			slog.Warn("Failed to send Discord invite", "error", err)
+			if cb != nil {
+				cb(err)
+			}
 		} else {
 			slog.Info("Successfully sent Discord invite")
+			if cb != nil {
+				cb(nil)
+			}
 		}
 	})
 }

@@ -46,6 +46,16 @@ func (s *DiscordService) Connect() {
 			s.readyOnce.Do(func() {
 				close(s.ready)
 			})
+			s.activityMu.Lock()
+			actToResend := s.currentActivity
+			s.activityMu.Unlock()
+			if actToResend != nil {
+				s.SetActivity(actToResend, func(res *discord.ClientResult) {
+					if res != nil && !res.Successful() {
+						slog.Warn("Failed to re-send Rich Presence on reconnect", "error", res.ErrorCode())
+					}
+				})
+			}
 			for _, cb := range readyCbs {
 				go cb()
 			}
@@ -256,28 +266,72 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 }
 
 func (s *DiscordService) Logout() {
-	creds, ok := s.loadCredentials()
-	if !ok {
-		slog.Info("No existing Discord credentials found, skipping logout")
-		return
-	}
+	creds, hasCreds := s.loadCredentials()
 
-	s.client.RevokeToken(creds.ClientID, creds.AccessToken, func(result *discord.ClientResult) {
-		if !result.Successful() {
-			slog.Warn("Failed to revoke Discord token", "error", result.ErrorCode())
-		} else {
-			slog.Info("Successfully revoked Discord token")
-			if err := s.clearCredentials(); err != nil {
-				slog.Error("Failed to clear Discord credentials from storage", "error", err)
-			}
-		}
-	})
 	s.signInMu.Lock()
 	s.authGen++
+	logoutGen := s.authGen
 	s.loggedIn = false
 	s.clientReady = false
 	s.cachedUserID = 0
+	var logoutCbs []func()
+	if len(s.logoutCallbacks) > 0 {
+		logoutCbs = make([]func(), 0, len(s.logoutCallbacks))
+		for _, cb := range s.logoutCallbacks {
+			logoutCbs = append(logoutCbs, cb)
+		}
+	}
 	s.signInMu.Unlock()
+
+	if s.voice != nil {
+		s.voice.EndAllCalls()
+	}
+	s.lobbyMu.RLock()
+	activeLobbyID := s.activeLobbyID
+	s.lobbyMu.RUnlock()
+	if activeLobbyID != 0 {
+		s.LeaveProximityLobby(activeLobbyID, nil)
+	}
+
+	s.activityMu.Lock()
+	s.currentActivity = nil
+	s.idleActivity = nil
+	s.activityMu.Unlock()
+	if s.client != nil {
+		s.client.ClearRichPresence()
+	}
+
+	if err := s.clearCredentials(); err != nil {
+		slog.Error("Failed to clear Discord credentials from storage", "error", err)
+	}
+
+	if hasCreds && s.client != nil {
+		s.client.RevokeToken(creds.ClientID, creds.AccessToken, func(result *discord.ClientResult) {
+			if result == nil || !result.Successful() {
+				var code int32
+				if result != nil {
+					code = result.ErrorCode()
+				}
+				slog.Warn("Failed to revoke Discord token", "error", code)
+			} else {
+				slog.Info("Successfully revoked Discord token")
+			}
+			s.signInMu.Lock()
+			stillLoggedOut := s.authGen == logoutGen && !s.loggedIn
+			s.signInMu.Unlock()
+			if stillLoggedOut {
+				s.client.Disconnect()
+			}
+		})
+	} else if s.client != nil {
+		s.client.Disconnect()
+	}
+
+	s.clearRelationshipsUI()
+	s.notifyBlockListChanged()
+	for _, cb := range logoutCbs {
+		go cb()
+	}
 }
 
 type discordCredentials struct {
