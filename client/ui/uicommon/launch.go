@@ -11,6 +11,7 @@ import (
 	"uuid"
 
 	"github.com/ikafly144/au_mod_installer/client/core"
+	"github.com/ikafly144/au_mod_installer/common/versioning"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 )
 
@@ -101,9 +102,39 @@ func (s *State) Launch(path string, directJoinEnabled bool, proximityVoiceEnable
 			return
 		}
 	}
+	if joinInfo != nil {
+		if matched, normRoom, normLocal := versioning.CheckLauncherVersionMatch(joinInfo.LauncherVersion, s.Version); !matched {
+			var errMsg string
+			if normRoom != "" {
+				errMsg = lang.LocalizeKey(
+					"launcher.error.launcher_version_mismatch",
+					"The room's launcher version ({{.RoomVersion}}) does not match your launcher version ({{.LauncherVersion}}). Please update your launcher to the same version.",
+					map[string]any{
+						"RoomVersion":     normRoom,
+						"LauncherVersion": normLocal,
+					},
+				)
+			} else {
+				errMsg = lang.LocalizeKey(
+					"launcher.error.launcher_version_legacy_host",
+					"Cannot join because the host is using an older launcher version (your version: {{.LauncherVersion}}). Please ask the host to update their launcher.",
+					map[string]any{
+						"LauncherVersion": normLocal,
+					},
+				)
+			}
+			Alert(
+				lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
+				lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": errMsg}),
+			)
+			_ = s.CanLaunch.Set(true)
+			_ = s.CanInstall.Set(true)
+			return
+		}
+	}
 	var launchSucceeded bool
 	if err := s.Core.ExecuteLaunch(path, profileDir, joinInfo, func(pid int) error {
-		if err := profileLock.SetGamePID(pid, startedAt, directJoinEnabled); err != nil {
+		if err := profileLock.SetGamePID(pid, startedAt, directJoinEnabled, proximityVoiceEnabled); err != nil {
 			return err
 		}
 		s.Core.SetRunningPlayStartedAt(startedAt)

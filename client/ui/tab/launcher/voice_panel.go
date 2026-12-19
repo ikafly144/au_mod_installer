@@ -469,6 +469,26 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 	if vs.CallStatus == proximity.CallStatusConnected && vs.InGameRoom && !vs.IPCConnected {
 		warns = append(warns, lang.LocalizeKey("voice.warning.legacy_ipc", "Proximity data unavailable (running lobby-wide voice fallback; update LobbyUtils for distance audio)."))
 	}
+	if vs.CallStatus == proximity.CallStatusConnected && vs.LauncherVersionMismatch {
+		if vs.HostLauncherVersion != "" {
+			warns = append(warns, lang.LocalizeKey(
+				"voice.warning.launcher_version_mismatch",
+				"Host launcher version ({{.HostVersion}}) differs from yours ({{.LocalVersion}}). Update your launcher if issues occur.",
+				map[string]any{
+					"HostVersion":  vs.HostLauncherVersion,
+					"LocalVersion": vs.LocalLauncherVersion,
+				},
+			))
+		} else {
+			warns = append(warns, lang.LocalizeKey(
+				"voice.warning.host_legacy_launcher",
+				"Host is using an older launcher version (yours: {{.LocalVersion}}). Some features may not work properly.",
+				map[string]any{
+					"LocalVersion": vs.LocalLauncherVersion,
+				},
+			))
+		}
+	}
 	if vs.LastError != "" && !vs.RateLimited {
 		warns = append(warns, vs.LastError)
 	}

@@ -42,6 +42,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/discord"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/common/rest"
+	"github.com/ikafly144/au_mod_installer/common/versioning"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 	"github.com/ikafly144/au_mod_installer/pkg/profile"
@@ -560,11 +561,8 @@ func (l *Launcher) restoreRunningProfiles() {
 			slog.Warn("Skipping running profile lock because profile was not found", "profile_id", info.ProfileID, "game_pid", info.GamePID)
 			continue
 		}
-		directJoinEnabled := info.DirectJoinEnabled
-		if !directJoinEnabled && l.state.Core.HasDirectJoinFeature(prof.Versions()) {
-			directJoinEnabled = true
-		}
-		proximityEnabled := l.state.Core.HasProximityVoiceFeature(prof.Versions())
+		directJoinEnabled := info.DirectJoinEnabled || l.state.Core.ProfileHasDirectJoin(prof, prof.Versions())
+		proximityEnabled := info.ProximityVoiceEnabled || l.state.Core.ProfileHasProximityVoice(prof, prof.Versions())
 		slog.Info("Restoring running profile from lock file", "profile_id", info.ProfileID, "game_pid", info.GamePID, "direct_join", directJoinEnabled, "proximity_voice", proximityEnabled, "play_started_at", info.PlayStartedAt)
 		l.state.Core.SetRunningDirectJoin(directJoinEnabled)
 		l.state.Core.SetRunningProximityVoice(proximityEnabled)
@@ -1687,8 +1685,43 @@ func (l *Launcher) handleGameLink(joinURI *core.JoinGameLink) {
 				}
 			}
 
+			var roomLauncherVer string
+			if joinInfo != nil {
+				roomLauncherVer = joinInfo.LauncherVersion
+			}
+			if roomLauncherVer == "" && shared != nil {
+				roomLauncherVer = shared.LauncherVersion
+			}
+			if matched, normRoom, normLocal := versioning.CheckLauncherVersionMatch(roomLauncherVer, l.state.Version); !matched {
+				var errMsg string
+				if normRoom != "" {
+					errMsg = lang.LocalizeKey(
+						"launcher.error.launcher_version_mismatch",
+						"The room's launcher version ({{.RoomVersion}}) does not match your launcher version ({{.LauncherVersion}}). Please update your launcher to the same version.",
+						map[string]any{
+							"RoomVersion":     normRoom,
+							"LauncherVersion": normLocal,
+						},
+					)
+				} else {
+					errMsg = lang.LocalizeKey(
+						"launcher.error.launcher_version_legacy_host",
+						"Cannot join because the host is using an older launcher version (your version: {{.LauncherVersion}}). Please ask the host to update their launcher.",
+						map[string]any{
+							"LauncherVersion": normLocal,
+						},
+					)
+				}
+				uicommon.Alert(
+					lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
+					lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": errMsg}),
+				)
+				l.state.ShowErrorDialog(errors.New(errMsg))
+				return
+			}
+
 			runningProfileID, runningPID := l.state.Core.CurrentRunningProfileAndPID()
-			if runningProfile, ok := l.state.Core.ProfileManager.Get(runningProfileID); ok && runningPID > 0 && runningProfile.MatchesShared(*shared) && l.state.Core.HasDirectJoinFeature(runningProfile.Versions()) {
+			if runningProfile, ok := l.state.Core.ProfileManager.Get(runningProfileID); ok && runningPID > 0 && runningProfile.MatchesShared(*shared) && l.state.Core.ProfileHasDirectJoin(runningProfile, runningProfile.Versions()) {
 				if !l.trySendDirectJoin(runningPID, *joinInfo) {
 					return
 				}
@@ -2357,10 +2390,16 @@ func (l *Launcher) runLaunch() {
 		}()
 
 		// Resolve dependencies
-		resolvedVersions, err := l.state.Core.ResolveDependencies(targetProfile.Versions())
+		resolvedVersions, err := l.state.Core.ResolveDependenciesForProfile(targetProfile)
 		if err != nil {
 			launchErr = errors.New(lang.LocalizeKey("launcher.error.failed_to_resolve_dependencies", "Failed to resolve dependencies: {{.Error}}", map[string]any{"Error": err.Error()}))
 			return
+		}
+		if targetProfile.IsLobbyUtilsEnabled() {
+			if _, err := l.state.Core.ResolveBundledLobbyUtils(); err != nil {
+				launchErr = errors.New(lang.LocalizeKey("profile.error.bundled_lobby_utils_missing", "Bundled LobbyUtils.dll not found: {{.Error}}", map[string]any{"Error": err.Error()}))
+				return
+			}
 		}
 
 		// Download mods to cache
@@ -2387,8 +2426,8 @@ func (l *Launcher) runLaunch() {
 			launchDialog.Hide()
 			progressShown = false
 		})
-		directJoinEnabled := l.state.Core.HasDirectJoinFeature(resolvedVersions)
-		proximityVoiceEnabled := l.state.Core.HasProximityVoiceFeature(resolvedVersions)
+		directJoinEnabled := l.state.Core.ProfileHasDirectJoin(targetProfile, resolvedVersions)
+		proximityVoiceEnabled := l.state.Core.ProfileHasProximityVoice(targetProfile, resolvedVersions)
 		l.state.Core.SetRunningDirectJoin(directJoinEnabled)
 		l.state.Core.SetRunningProximityVoice(proximityVoiceEnabled)
 		l.state.Core.SetLaunchingProfile(targetProfile.ID, false)
@@ -2510,10 +2549,16 @@ func (l *Launcher) syncProfile(prof profile.Profile) {
 		}()
 
 		// Resolve dependencies
-		resolvedVersions, err := l.state.Core.ResolveDependencies(prof.Versions())
+		resolvedVersions, err := l.state.Core.ResolveDependenciesForProfile(prof)
 		if err != nil {
 			syncErr = errors.New(lang.LocalizeKey("launcher.error.failed_to_resolve_dependencies", "Failed to resolve dependencies: {{.Error}}", map[string]any{"Error": err.Error()}))
 			return
+		}
+		if prof.IsLobbyUtilsEnabled() {
+			if _, err := l.state.Core.ResolveBundledLobbyUtils(); err != nil {
+				syncErr = errors.New(lang.LocalizeKey("profile.error.bundled_lobby_utils_missing", "Bundled LobbyUtils.dll not found: {{.Error}}", map[string]any{"Error": err.Error()}))
+				return
+			}
 		}
 
 		// Download mods to cache with force=false (don't clear global cache)
@@ -2782,6 +2827,7 @@ func (l *Launcher) createProfile() {
 		ModVersions: map[string]modmgr.ModVersion{},
 		UpdatedAt:   time.Now(),
 	}
+	prof.SetLobbyUtilsEnabled(true)
 
 	if err := l.state.ProfileManager.Add(prof); err != nil {
 		dialog.ShowError(err, l.state.Window)
@@ -2865,7 +2911,8 @@ func (l *Launcher) showDuplicateDialog(prof profile.Profile) {
 }
 
 func (l *Launcher) openProfileEditor(prof profile.Profile) {
-	currentProfile := prof
+	currentProfile := prof.Clone()
+	currentProfile.NormalizeBundledMods()
 
 	var saveBtn *widget.Button
 	var removeIconBtn *widget.Button
@@ -2987,9 +3034,25 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 		},
 	)
 	applyLatestBtn.Hide()
+	lobbyUtilsCheck := widget.NewCheck(
+		lang.LocalizeKey("profile.lobby_utils.enabled", "Enable Launcher Features (Proximity Voice & Direct Join)"),
+		func(b bool) {
+			currentProfile.SetLobbyUtilsEnabled(b)
+		},
+	)
+	lobbyUtilsCheck.SetChecked(currentProfile.IsLobbyUtilsEnabled())
+	lobbyUtilsHint := widget.NewLabel(
+		lang.LocalizeKey("profile.lobby_utils.hint", "Automatically applies bundled LobbyUtils. Even on a vanilla profile without mods, enabling this automatically installs BepInEx."),
+	)
+	lobbyUtilsHint.Wrapping = fyne.TextWrapWord
+	lobbyUtilsHint.Importance = widget.LowImportance
+
 	go func() {
 		installed := make(map[string]string)
 		for _, v := range currentProfile.Versions() {
+			if v.ModID == modmgr.ModIDLobbyUtils {
+				continue
+			}
 			installed[v.ModID] = v.VersionID
 		}
 		updates, err := l.state.Rest.CheckForUpdates(installed)
@@ -3140,6 +3203,11 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 					nil,
 					nameForm,
 				),
+			),
+			widget.NewSeparator(),
+			container.NewVBox(
+				lobbyUtilsCheck,
+				lobbyUtilsHint,
 			),
 			widget.NewSeparator(),
 			container.NewBorder(
@@ -3376,6 +3444,14 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 			})
 			return
 		}
+		filteredIDs := make([]string, 0, len(modIDs))
+		for _, id := range modIDs {
+			if id == modmgr.ModIDLobbyUtils {
+				continue
+			}
+			filteredIDs = append(filteredIDs, id)
+		}
+		modIDs = filteredIDs
 		fyne.Do(func() {
 			contentBox.Objects = nil
 			for range modIDs {

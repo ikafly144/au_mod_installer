@@ -37,6 +37,7 @@ func TestRouter_ShareGame_AcceptsMultipartFormData(t *testing.T) {
 	require.NoError(t, writer.WriteField("server_ip", "127.0.0.1"))
 	require.NoError(t, writer.WriteField("server_port", "22023"))
 	require.NoError(t, writer.WriteField("game_version", "2024.3.5"))
+	require.NoError(t, writer.WriteField("launcher_version", "v1.6.0"))
 	require.NoError(t, writer.Close())
 
 	req := httptest.NewRequest(http.MethodPost, "/share_game", body)
@@ -62,6 +63,7 @@ func TestRouter_ShareGame_AcceptsMultipartFormData(t *testing.T) {
 	var downloadRs restcommon.JoinGameDownloadResponse
 	require.NoError(t, json.Unmarshal(joinRec.Body.Bytes(), &downloadRs))
 	assert.Equal(t, "2024.3.5", downloadRs.Room.GameVersion)
+	assert.Equal(t, "v1.6.0", downloadRs.Room.LauncherVersion)
 }
 
 func TestRouter_ShareGame_RejectsInvalidServerPort(t *testing.T) {

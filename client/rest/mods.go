@@ -109,6 +109,11 @@ func (c *clientImpl) ShareGame(aupack []byte, room rest.RoomInfo) (*rest.ShareGa
 			return nil, err
 		}
 	}
+	if room.LauncherVersion != "" {
+		if err := writer.WriteField("launcher_version", room.LauncherVersion); err != nil {
+			return nil, err
+		}
+	}
 	if err := writer.Close(); err != nil {
 		return nil, err
 	}

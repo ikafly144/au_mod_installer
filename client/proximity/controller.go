@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ikafly144/au_mod_installer/common/versioning"
 )
 
 const (
@@ -38,11 +40,12 @@ type Controller struct {
 
 	mu sync.Mutex
 
-	enabled       bool
-	autoJoin      bool
-	stereoEnabled bool
-	userPrefs     UserAudioPrefs
-	defaultCfg    RoomConfig
+	enabled         bool
+	autoJoin        bool
+	stereoEnabled   bool
+	launcherVersion string
+	userPrefs       UserAudioPrefs
+	defaultCfg      RoomConfig
 
 	// Game / IPC state
 	ipcConnected   bool
@@ -81,11 +84,13 @@ type Controller struct {
 	pttActive           bool
 
 	// Rule evaluation history
-	prevTargets    map[uint64]ParticipantAudioTarget
-	activeConfig   RoomConfig
-	hostVerified   bool
-	isLocalHost    bool
-	cachedSnapshot *LobbyStateSnapshot
+	prevTargets             map[uint64]ParticipantAudioTarget
+	activeConfig            RoomConfig
+	hostVerified            bool
+	isLocalHost             bool
+	hostLauncherVersion     string
+	launcherVersionMismatch bool
+	cachedSnapshot          *LobbyStateSnapshot
 
 	// Spoiler-safe ghost reveal tracking
 	ghostTrackLobbyCode string
@@ -248,6 +253,27 @@ func (c *Controller) SetStereoEnabled(enabled bool) {
 	}
 	c.stereoEnabled = enabled
 	c.mu.Unlock()
+	c.notifyUI(true)
+}
+
+// SetLauncherVersion sets the local launcher version reported in lobby/member metadata
+// and used to warn when connected to a host running a different launcher version.
+func (c *Controller) SetLauncherVersion(version string) {
+	norm := versioning.NormalizeLauncherVersion(version)
+	c.mu.Lock()
+	if c.launcherVersion == norm {
+		c.mu.Unlock()
+		return
+	}
+	c.launcherVersion = norm
+	active := c.activeLobbyID != 0
+	if active {
+		c.memberMetaDirtyAt = time.Now().Add(-memberMetaDebounce)
+	}
+	c.mu.Unlock()
+	if active {
+		c.wakeRunLoop(false)
+	}
 	c.notifyUI(true)
 }
 
@@ -489,6 +515,8 @@ func (c *Controller) OnGameExited() {
 	c.hostUpdateInFlight = false
 	c.roomDetectedAt = time.Time{}
 	c.disconnectedAt = time.Time{}
+	c.hostLauncherVersion = ""
+	c.launcherVersionMismatch = false
 	c.resetGhostVisibilityLocked()
 	c.mu.Unlock()
 
@@ -524,6 +552,8 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 	c.cachedSnapshot = nil
 	c.lastSentMemberMeta = nil
 	c.lastSentHostCfg = nil
+	c.hostLauncherVersion = ""
+	c.launcherVersionMismatch = false
 	c.prevTargets = make(map[uint64]ParticipantAudioTarget)
 	c.mu.Unlock()
 
@@ -636,6 +666,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	hostUpdateInFlight := c.hostUpdateInFlight
 	lastSentMemberMeta := maps.Clone(c.lastSentMemberMeta)
 	defaultCfg := c.defaultCfg
+	launcherVer := c.launcherVersion
 	var cachedLobbyMeta map[string]string
 	if c.cachedSnapshot != nil && len(c.cachedSnapshot.Metadata) > 0 {
 		cachedLobbyMeta = maps.Clone(c.cachedSnapshot.Metadata)
@@ -751,7 +782,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			c.currentSecret = secret
 			c.lastSentMemberMeta = maps.Clone(memberMeta)
 			if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
-				latestMeta := encodeLocalMemberMeta(c.lastSnapshot)
+				latestMeta := encodeLocalMemberMetaWithVersion(c.lastSnapshot, c.launcherVersion)
 				if !memberIdentityMetaEqual(c.lastSentMemberMeta, latestMeta) {
 					c.memberMetaDirtyAt = time.Now().Add(-memberMetaDebounce)
 				} else {
@@ -894,7 +925,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 				cfgToSend = *pendingHostCfg
 			}
 			if uid, ok := c.lobby.CurrentUserID(); ok {
-				updLobbyMeta = EncodeLobbyMetadata(cfgToSend, uid)
+				updLobbyMeta = attachLobbyLauncherVersion(EncodeLobbyMetadata(cfgToSend, uid), launcherVer)
 				updMemberMeta = mergeHostMetaIntoMemberMeta(updMemberMeta, updLobbyMeta)
 				cfgCopy := cfgToSend
 				updatedHostCfg = &cfgCopy
@@ -955,11 +986,11 @@ func (c *Controller) desiredRoomSessionLocked(now time.Time) (secret string, lob
 		s := c.lastSnapshot
 		secret = ComputeLobbySecret(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
 		isHost = s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
-		memberMeta = encodeLocalMemberMeta(s)
+		memberMeta = encodeLocalMemberMetaWithVersion(s, c.launcherVersion)
 		hasReadyIDs = s.LocalClientID > 0 && s.LocalPlayerID >= 0
 		if isHost && c.lobby.IsClientReady() {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
-				lobbyMeta = EncodeLobbyMetadata(c.defaultCfg, uid)
+				lobbyMeta = attachLobbyLauncherVersion(EncodeLobbyMetadata(c.defaultCfg, uid), c.launcherVersion)
 				memberMeta = mergeHostMetaIntoMemberMeta(memberMeta, lobbyMeta)
 			}
 		}
@@ -970,11 +1001,11 @@ func (c *Controller) desiredRoomSessionLocked(now time.Time) (secret string, lob
 		s := c.lastSnapshot
 		secret = ComputeLobbySecret(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
 		isHost = s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
-		memberMeta = encodeLocalMemberMeta(s)
+		memberMeta = encodeLocalMemberMetaWithVersion(s, c.launcherVersion)
 		hasReadyIDs = s.LocalClientID > 0 && s.LocalPlayerID >= 0
 		if isHost && c.lobby.IsClientReady() {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
-				lobbyMeta = EncodeLobbyMetadata(c.defaultCfg, uid)
+				lobbyMeta = attachLobbyLauncherVersion(EncodeLobbyMetadata(c.defaultCfg, uid), c.launcherVersion)
 				memberMeta = mergeHostMetaIntoMemberMeta(memberMeta, lobbyMeta)
 			}
 		}
@@ -986,9 +1017,12 @@ func (c *Controller) desiredRoomSessionLocked(now time.Time) (secret string, lob
 		secret = ComputeLobbySecret(r.MatchMakerIP, r.MatchMakerPort, r.ServerIP, r.ServerPort, r.LobbyCode)
 		isHost = r.IsHost
 		hasReadyIDs = true
+		if c.launcherVersion != "" {
+			memberMeta = map[string]string{MemberMetaLauncherVersion: c.launcherVersion}
+		}
 		if isHost && c.lobby.IsClientReady() {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
-				lobbyMeta = EncodeLobbyMetadata(c.defaultCfg, uid)
+				lobbyMeta = attachLobbyLauncherVersion(EncodeLobbyMetadata(c.defaultCfg, uid), c.launcherVersion)
 				memberMeta = mergeHostMetaIntoMemberMeta(memberMeta, lobbyMeta)
 			}
 		}
@@ -997,15 +1031,27 @@ func (c *Controller) desiredRoomSessionLocked(now time.Time) (secret string, lob
 	return "", nil, nil, false, false
 }
 
+func attachLobbyLauncherVersion(lobbyMeta map[string]string, launcherVersion string) map[string]string {
+	if launcherVersion == "" {
+		return lobbyMeta
+	}
+	out := maps.Clone(lobbyMeta)
+	if out == nil {
+		out = make(map[string]string, 1)
+	}
+	out[MetaKeyLauncherVersion] = launcherVersion
+	return out
+}
+
 func mergeHostMetaIntoMemberMeta(memberMeta, hostMeta map[string]string) map[string]string {
 	if len(hostMeta) == 0 {
 		return memberMeta
 	}
 	out := maps.Clone(memberMeta)
 	if out == nil {
-		out = make(map[string]string, 3)
+		out = make(map[string]string, 4)
 	}
-	for _, k := range []string{MetaKeyVersion, MetaKeyHostUID, MetaKeyRoomConfig} {
+	for _, k := range []string{MetaKeyVersion, MetaKeyHostUID, MetaKeyRoomConfig, MetaKeyLauncherVersion} {
 		if v, ok := hostMeta[k]; ok && v != "" {
 			out[k] = v
 		}
@@ -1016,7 +1062,8 @@ func mergeHostMetaIntoMemberMeta(memberMeta, hostMeta map[string]string) map[str
 func memberIdentityMetaEqual(a, b map[string]string) bool {
 	return a[MemberMetaClientID] == b[MemberMetaClientID] &&
 		a[MemberMetaPlayerID] == b[MemberMetaPlayerID] &&
-		a[MemberMetaPlayerName] == b[MemberMetaPlayerName]
+		a[MemberMetaPlayerName] == b[MemberMetaPlayerName] &&
+		a[MemberMetaLauncherVersion] == b[MemberMetaLauncherVersion]
 }
 
 func localHintFromSnapshot(snap *GameSnapshot) (clientID, playerID int, name string) {
@@ -1046,6 +1093,17 @@ func encodeLocalMemberMeta(snap *GameSnapshot) map[string]string {
 	}
 	cid, pid, name := localHintFromSnapshot(snap)
 	return EncodeMemberMetadata(cid, pid, name)
+}
+
+func encodeLocalMemberMetaWithVersion(snap *GameSnapshot, launcherVersion string) map[string]string {
+	meta := encodeLocalMemberMeta(snap)
+	if launcherVersion != "" {
+		if meta == nil {
+			meta = make(map[string]string, 1)
+		}
+		meta[MemberMetaLauncherVersion] = launcherVersion
+	}
+	return meta
 }
 
 func (c *Controller) leaveLobbyWithRetry(lobbyID uint64, retriesLeft int) {
@@ -1094,6 +1152,8 @@ func (c *Controller) leaveActiveLobbyAndCall() {
 	c.lastSentMemberMeta = nil
 	c.lastSentHostCfg = nil
 	c.cachedSnapshot = nil
+	c.hostLauncherVersion = ""
+	c.launcherVersionMismatch = false
 	c.prevTargets = make(map[uint64]ParticipantAudioTarget)
 	c.mu.Unlock()
 
@@ -1177,6 +1237,7 @@ func (c *Controller) evaluateStep(now time.Time) {
 	v2Seen := c.v2SessionSeen
 	defaultCfg := c.defaultCfg
 	stereoEnabled := c.stereoEnabled
+	localLauncherVer := c.launcherVersion
 	prefs := UserAudioPrefs{
 		ParticipantVolumes: maps.Clone(c.userPrefs.ParticipantVolumes),
 		LocalMuted:         maps.Clone(c.userPrefs.LocalMuted),
@@ -1215,15 +1276,29 @@ func (c *Controller) evaluateStep(now time.Time) {
 
 	activeCfg := DefaultRoomConfig()
 	hostVerified := false
+	var hostUID uint64
 	if isLocalHost {
 		activeCfg = defaultCfg
 		hostVerified = true
-	} else if parsedCfg, _, verified := DecodeHostConfigFromMember(lobbySnap.Members, hostClientID, c.mapper); verified {
+	} else if parsedCfg, resolvedUID, verified := DecodeHostConfigFromMember(lobbySnap.Members, hostClientID, c.mapper); verified {
 		activeCfg = parsedCfg
+		hostUID = resolvedUID
 		hostVerified = true
-	} else if parsedCfg, _, verified := DecodeAndVerifyHostConfig(lobbySnap.Metadata, hostClientID, c.mapper); verified {
+	} else if parsedCfg, resolvedUID, verified := DecodeAndVerifyHostConfig(lobbySnap.Metadata, hostClientID, c.mapper); verified {
 		activeCfg = parsedCfg
+		hostUID = resolvedUID
 		hostVerified = true
+	}
+
+	var hostLauncherVer string
+	var launcherVerMismatch bool
+	if isLocalHost {
+		hostLauncherVer = localLauncherVer
+	} else if hostVerified {
+		rawHostVer := extractHostLauncherVersion(lobbySnap, hostUID)
+		matched, normHost, _ := versioning.CheckLauncherVersionMatch(rawHostVer, localLauncherVer)
+		hostLauncherVer = normHost
+		launcherVerMismatch = !matched
 	}
 
 	localUID, _ := c.lobby.CurrentUserID()
@@ -1275,10 +1350,33 @@ func (c *Controller) evaluateStep(now time.Time) {
 	c.activeConfig = activeCfg
 	c.hostVerified = hostVerified
 	c.isLocalHost = isLocalHost
+	c.hostLauncherVersion = hostLauncherVer
+	c.launcherVersionMismatch = launcherVerMismatch
 	c.cachedSnapshot = lobbySnap
 	c.mu.Unlock()
 
 	c.voice.ApplyTargets(targets)
+}
+
+func extractHostLauncherVersion(lobbySnap *LobbyStateSnapshot, hostUID uint64) string {
+	if lobbySnap == nil {
+		return ""
+	}
+	if hostUID != 0 {
+		for _, mem := range lobbySnap.Members {
+			if mem.UserID != hostUID {
+				continue
+			}
+			if v := strings.TrimSpace(mem.Metadata[MemberMetaLauncherVersion]); v != "" {
+				return v
+			}
+			if v := strings.TrimSpace(mem.Metadata[MetaKeyLauncherVersion]); v != "" {
+				return v
+			}
+			break
+		}
+	}
+	return strings.TrimSpace(lobbySnap.Metadata[MetaKeyLauncherVersion])
 }
 
 // SnapshotViewState returns a consistent read-only ViewState for UI rendering.
@@ -1300,6 +1398,9 @@ func (c *Controller) SnapshotViewState() ViewState {
 	manualDisconnected := c.manualDisconnected
 	isHost := c.isLocalHost
 	hostVerified := c.hostVerified
+	hostLauncherVer := c.hostLauncherVersion
+	localLauncherVer := c.launcherVersion
+	launcherVerMismatch := c.launcherVersionMismatch
 	defaultCfg := c.defaultCfg
 	activeCfg := c.activeConfig
 	rateLimitUntil := c.rateLimitUntil
@@ -1317,21 +1418,24 @@ func (c *Controller) SnapshotViewState() ViewState {
 	c.mu.Unlock()
 
 	vs := ViewState{
-		Enabled:        enabled,
-		AutoJoin:       autoJoin,
-		StereoEnabled:  stereoEnabled,
-		IPCConnected:   ipcConnected,
-		IPCStale:       ipcConnected && snap != nil && now.Sub(snapAt) > ipcStaleThreshold,
-		LobbyID:        lobbyID,
-		IsHost:         isHost,
-		HostVerified:   hostVerified,
-		ActiveConfig:   activeCfg,
-		RateLimited:    !rateLimitUntil.IsZero() && now.Before(rateLimitUntil),
-		RateLimitUntil: rateLimitUntil,
-		LastError:      lastErr,
-		NoAudioInput:   noAudioInput,
-		PTTActive:      pttActive,
-		Phase:          PhaseMenu,
+		Enabled:                 enabled,
+		AutoJoin:                autoJoin,
+		StereoEnabled:           stereoEnabled,
+		IPCConnected:            ipcConnected,
+		IPCStale:                ipcConnected && snap != nil && now.Sub(snapAt) > ipcStaleThreshold,
+		LobbyID:                 lobbyID,
+		IsHost:                  isHost,
+		HostVerified:            hostVerified,
+		HostLauncherVersion:     hostLauncherVer,
+		LocalLauncherVersion:    localLauncherVer,
+		LauncherVersionMismatch: launcherVerMismatch,
+		ActiveConfig:            activeCfg,
+		RateLimited:             !rateLimitUntil.IsZero() && now.Before(rateLimitUntil),
+		RateLimitUntil:          rateLimitUntil,
+		LastError:               lastErr,
+		NoAudioInput:            noAudioInput,
+		PTTActive:               pttActive,
+		Phase:                   PhaseMenu,
 	}
 
 	if c.lobby != nil {

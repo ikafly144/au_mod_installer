@@ -55,6 +55,7 @@ builds:
     flags:
       - -trimpath
       - -v
+      - -tags=embed_lobby_utils
     binary: Mod of Us
     mod_timestamp: "{{ .CommitTimestamp }}"
     hooks:

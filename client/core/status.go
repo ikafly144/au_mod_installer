@@ -11,6 +11,7 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/client/proximity"
 	commonrest "github.com/ikafly144/au_mod_installer/common/rest"
+	"github.com/ikafly144/au_mod_installer/common/versioning"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 	"github.com/ikafly144/au_mod_installer/pkg/profile"
@@ -272,12 +273,13 @@ func (a *App) CurrentRoomInfo(info *IPCLobbyInfo) (commonrest.RoomInfo, bool) {
 	}
 
 	room := commonrest.RoomInfo{
-		LobbyCode:      strings.TrimSpace(info.LobbyCode),
-		ServerIP:       strings.TrimSpace(info.ServerIP),
-		ServerPort:     uint16(info.ServerPort),
-		MatchMakerIp:   strings.TrimSpace(info.MatchMakerIp),
-		MatchMakerPort: uint16(info.MatchMakerPort),
-		GameVersion:    strings.TrimSpace(gameVersion),
+		LobbyCode:       strings.TrimSpace(info.LobbyCode),
+		ServerIP:        strings.TrimSpace(info.ServerIP),
+		ServerPort:      uint16(info.ServerPort),
+		MatchMakerIp:    strings.TrimSpace(info.MatchMakerIp),
+		MatchMakerPort:  uint16(info.MatchMakerPort),
+		GameVersion:     strings.TrimSpace(gameVersion),
+		LauncherVersion: versioning.NormalizeLauncherVersion(a.Version),
 	}
 	return room, true
 }
@@ -379,4 +381,12 @@ func (a *App) HasProximityVoiceFeature(versions []modmgr.ModVersion) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) ProfileHasDirectJoin(prof profile.Profile, versions []modmgr.ModVersion) bool {
+	return prof.IsLobbyUtilsEnabled() || a.HasDirectJoinFeature(versions)
+}
+
+func (a *App) ProfileHasProximityVoice(prof profile.Profile, versions []modmgr.ModVersion) bool {
+	return prof.IsLobbyUtilsEnabled() || a.HasProximityVoiceFeature(versions)
 }

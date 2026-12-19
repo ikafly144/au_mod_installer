@@ -24,6 +24,9 @@ const (
 )
 
 const (
+	ModIDLobbyUtils = "lobby-utils"
+	ModIDBepInEx    = "bepinex"
+
 	FeatureDirectJoin     = "direct_join"
 	FeatureProximityVoice = "proximity_voice"
 )

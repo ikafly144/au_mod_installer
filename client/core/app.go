@@ -30,7 +30,9 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/proximity"
 	"github.com/ikafly144/au_mod_installer/client/rest"
 	commonrest "github.com/ikafly144/au_mod_installer/common/rest"
+	"github.com/ikafly144/au_mod_installer/common/versioning"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
+	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 	"github.com/ikafly144/au_mod_installer/pkg/profile"
 	"github.com/ikafly144/au_mod_installer/pkg/progress"
 )
@@ -186,7 +188,7 @@ func (a *App) HeartbeatRoomShareAsync() {
 }
 
 func RoomKeyForCache(room commonrest.RoomInfo, profileID uuid.UUID) string {
-	return strings.ToUpper(strings.TrimSpace(room.LobbyCode)) + "|" + strings.TrimSpace(room.ServerIP) + "|" + fmt.Sprint(room.ServerPort) + "|" + strings.TrimSpace(room.GameVersion) + "|" + profileID.String()
+	return strings.ToUpper(strings.TrimSpace(room.LobbyCode)) + "|" + strings.TrimSpace(room.ServerIP) + "|" + fmt.Sprint(room.ServerPort) + "|" + strings.TrimSpace(room.GameVersion) + "|" + strings.TrimSpace(room.LauncherVersion) + "|" + profileID.String()
 }
 
 func (a *App) GetLobbyInfo() *IPCLobbyInfo {
@@ -326,6 +328,7 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 
 	if activityService != nil {
 		a.Proximity = proximity.NewController(activityService, activityService.Voice())
+		a.Proximity.SetLauncherVersion(version)
 		activityService.AddNoAudioInputCallback(func(inputDetected bool) {
 			if a.Proximity != nil {
 				a.Proximity.SetNoAudioInputWarning(!inputDetected)
@@ -413,7 +416,9 @@ func (a *App) ExportProfile(prof profile.Profile) (string, error) {
 	writer := zlib.NewWriter(base64.NewEncoder(base64.RawURLEncoding, builder))
 	defer writer.Close()
 
-	if err := json.MarshalWrite(writer, prof.MakeShared()); err != nil {
+	shared := prof.MakeShared()
+	shared.LauncherVersion = versioning.NormalizeLauncherVersion(a.Version)
+	if err := json.MarshalWrite(writer, shared); err != nil {
 		return "", err
 	}
 	if err := writer.Flush(); err != nil {
@@ -424,7 +429,9 @@ func (a *App) ExportProfile(prof profile.Profile) (string, error) {
 }
 
 func (a *App) ExportProfileArchive(prof profile.Profile, iconPNG []byte) ([]byte, error) {
-	return profile.EncodeSharedArchive(prof.MakeShared(), iconPNG)
+	shared := prof.MakeShared()
+	shared.LauncherVersion = versioning.NormalizeLauncherVersion(a.Version)
+	return profile.EncodeSharedArchive(shared, iconPNG)
 }
 
 func (a *App) DownloadArchiveURLToTempFile(archiveURL string, progressListener progress.Progress) (string, error) {
@@ -511,13 +518,18 @@ func (a *App) HandleJoinGameDownload(sessionID string, serverBase string) (*prof
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	launcherVer := strings.TrimSpace(rs.Room.LauncherVersion)
+	if launcherVer == "" {
+		launcherVer = strings.TrimSpace(shared.LauncherVersion)
+	}
 	joinInfo := &LaunchJoinInfo{
-		LobbyCode:      rs.Room.LobbyCode,
-		ServerIP:       rs.Room.ServerIP,
-		ServerPort:     rs.Room.ServerPort,
-		MatchMakerIp:   rs.Room.MatchMakerIp,
-		MatchMakerPort: rs.Room.MatchMakerPort,
-		GameVersion:    rs.Room.GameVersion,
+		LobbyCode:       rs.Room.LobbyCode,
+		ServerIP:        rs.Room.ServerIP,
+		ServerPort:      rs.Room.ServerPort,
+		MatchMakerIp:    rs.Room.MatchMakerIp,
+		MatchMakerPort:  rs.Room.MatchMakerPort,
+		GameVersion:     rs.Room.GameVersion,
+		LauncherVersion: launcherVer,
 	}
 	return shared, iconPNG, joinInfo, nil
 }
@@ -562,9 +574,18 @@ func (a *App) ImportSharedProfile(shared *profile.SharedProfile, iconPNG []byte)
 		prof.PlayDurationNS = p.PlayDurationNS
 		prof.LastLaunchedAt = p.LastLaunchedAt
 	}
+	if shared.LobbyUtils != nil {
+		prof.SetLobbyUtilsEnabled(*shared.LobbyUtils)
+	}
 
 	// Fetch mod version infos
 	for modID, versionID := range shared.ModVersions {
+		if modID == modmgr.ModIDLobbyUtils {
+			if prof.LobbyUtils == nil {
+				prof.SetLobbyUtilsEnabled(true)
+			}
+			continue
+		}
 		info, err := a.Rest.GetModVersion(modID, versionID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch mod version info for %s:%s: %w", modID, versionID, err)

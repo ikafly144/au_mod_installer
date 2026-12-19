@@ -42,6 +42,26 @@ jobs:
           if ($krispDlls.Count -ne 1) { throw "expected exactly one discord_krisp.dll in mus-libs, found $($krispDlls.Count)" }
           $kefFiles = @(Get-ChildItem -Path mus-libs -File -Filter "*.kef")
           if ($kefFiles.Count -eq 0) { throw "no Krisp .kef model files found in mus-libs" }
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+      - name: Cache lobby-utils NuGet and interop libs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~\.nuget\packages
+            ${{ runner.temp }}\lobby-utils-libs
+          key: ${{ runner.os }}-lobby-utils-libs-${{ hashFiles('lobby-utils/LobbyUtils.csproj', 'lobby-utils/NuGet.Config') }}
+          restore-keys: |
+            ${{ runner.os }}-lobby-utils-libs-
+      - name: Build bundled LobbyUtils.dll
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/build_lobby_utils.ps1 -LibsDir "${{ runner.temp }}\lobby-utils-libs"
+          if (-not (Test-Path "client\bundled\lobbyutils\LobbyUtils.dll")) {
+            throw "Bundled LobbyUtils.dll was not generated"
+          }
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -56,6 +76,9 @@ jobs:
           path: |
             .
             !**/.git/**
+            !lobby-utils/bin/**
+            !lobby-utils/obj/**
+            !lobby-utils/.amongus-libs/**
           if-no-files-found: error
 
   snapshot:

@@ -8,14 +8,16 @@ import (
 )
 
 const (
-	MetaKeyVersion    = "prox_ver"
-	MetaKeyHostUID    = "prox_host_uid"
-	MetaKeyRoomConfig = "prox_cfg"
-	MetaSchemaVersion = "1"
+	MetaKeyVersion         = "prox_ver"
+	MetaKeyHostUID         = "prox_host_uid"
+	MetaKeyRoomConfig      = "prox_cfg"
+	MetaKeyLauncherVersion = "prox_launcher_ver"
+	MetaSchemaVersion      = "1"
 
-	MemberMetaClientID   = "au_client_id"
-	MemberMetaPlayerID   = "au_player_id"
-	MemberMetaPlayerName = "au_name"
+	MemberMetaClientID        = "au_client_id"
+	MemberMetaPlayerID        = "au_player_id"
+	MemberMetaPlayerName      = "au_name"
+	MemberMetaLauncherVersion = "launcher_ver"
 )
 
 // DefaultRoomConfig returns balanced defaults matching standard Among Us proximity voice expectations.

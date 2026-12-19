@@ -151,29 +151,32 @@ type ParticipantView struct {
 
 // ViewState is a read-only snapshot emitted by Controller to UI listeners.
 type ViewState struct {
-	Enabled         bool
-	AutoJoin        bool
-	InGameRoom      bool
-	LobbyCode       string
-	Phase           GamePhase
-	IPCConnected    bool
-	IPCStale        bool
-	DiscordLoggedIn bool
-	LobbyID         uint64
-	Joining         bool
-	CallStatus      VoiceCallStatus
-	StereoEnabled   bool
-	SelfMuted       bool
-	SelfDeafened    bool
-	PTTActive       bool
-	NoAudioInput    bool
-	IsHost          bool
-	HostVerified    bool
-	RateLimited     bool
-	RateLimitUntil  time.Time
-	LastError       string
-	CommsSabotaged  bool
-	ActiveConfig    RoomConfig
-	Participants    []ParticipantView
-	UnlinkedPlayers []PlayerState
+	Enabled                 bool
+	AutoJoin                bool
+	InGameRoom              bool
+	LobbyCode               string
+	Phase                   GamePhase
+	IPCConnected            bool
+	IPCStale                bool
+	DiscordLoggedIn         bool
+	LobbyID                 uint64
+	Joining                 bool
+	CallStatus              VoiceCallStatus
+	StereoEnabled           bool
+	SelfMuted               bool
+	SelfDeafened            bool
+	PTTActive               bool
+	NoAudioInput            bool
+	IsHost                  bool
+	HostVerified            bool
+	HostLauncherVersion     string
+	LocalLauncherVersion    string
+	LauncherVersionMismatch bool
+	RateLimited             bool
+	RateLimitUntil          time.Time
+	LastError               string
+	CommsSabotaged          bool
+	ActiveConfig            RoomConfig
+	Participants            []ParticipantView
+	UnlinkedPlayers         []PlayerState
 }

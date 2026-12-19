@@ -1396,3 +1396,77 @@ func TestControllerLeaveRetriesOnFailure(t *testing.T) {
 		return lobby.leaveCount == 2 && lobby.lastLeftLobby == 612
 	}, 3*time.Second, 50*time.Millisecond)
 }
+
+func TestControllerLauncherVersionMismatchWarning(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 613}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	setHostMeta := func(hostVer string) {
+		hostMeta := EncodeLobbyMetadata(DefaultRoomConfig(), 200)
+		hostMeta[MemberMetaClientID] = "2"
+		if hostVer != "" {
+			hostMeta[MemberMetaLauncherVersion] = hostVer
+		}
+		lobby.mu.Lock()
+		lobby.snap = &LobbyStateSnapshot{
+			LobbyID:           613,
+			VoiceParticipants: []uint64{100, 200},
+			Members: []LobbyMemberInfo{
+				{UserID: 100, DisplayName: "Guest", Metadata: map[string]string{MemberMetaClientID: "1"}},
+				{UserID: 200, DisplayName: "Host", Metadata: hostMeta},
+			},
+		}
+		lobby.mu.Unlock()
+	}
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 613
+	ctrl.mu.Unlock()
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "VER001",
+		HostClientID:  2,
+		LocalClientID: 1,
+		Phase:         PhaseLobby,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Guest", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Host"},
+		},
+	})
+
+	// Matching version -> no warning
+	ctrl.SetLauncherVersion("v1.6.0")
+	setHostMeta("v1.6.0")
+	ctrl.evaluateStep(time.Now())
+	vs := ctrl.SnapshotViewState()
+	assert.False(t, vs.LauncherVersionMismatch)
+	assert.Equal(t, "v1.6.0", vs.HostLauncherVersion)
+	assert.Equal(t, "v1.6.0", vs.LocalLauncherVersion)
+
+	// Mismatched version -> warning set
+	setHostMeta("v1.6.1")
+	ctrl.evaluateStep(time.Now())
+	vs = ctrl.SnapshotViewState()
+	assert.True(t, vs.LauncherVersionMismatch)
+	assert.Equal(t, "v1.6.1", vs.HostLauncherVersion)
+
+	// Legacy host without launcher_ver -> warning set with empty HostLauncherVersion
+	setHostMeta("")
+	ctrl.evaluateStep(time.Now())
+	vs = ctrl.SnapshotViewState()
+	assert.True(t, vs.LauncherVersionMismatch)
+	assert.Empty(t, vs.HostLauncherVersion)
+
+	// Local dev build skips mismatch warning
+	ctrl.SetLauncherVersion("(devel)")
+	setHostMeta("v1.6.1")
+	ctrl.evaluateStep(time.Now())
+	vs = ctrl.SnapshotViewState()
+	assert.False(t, vs.LauncherVersionMismatch)
+	assert.Empty(t, vs.LocalLauncherVersion)
+	assert.Equal(t, "v1.6.1", vs.HostLauncherVersion)
+}

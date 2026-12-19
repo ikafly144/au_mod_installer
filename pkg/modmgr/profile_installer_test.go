@@ -1,0 +1,163 @@
+package modmgr
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ikafly144/au_mod_installer/common/rest/model"
+	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
+)
+
+func testSHA256(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestDownloadMods_EmptySucceeds(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "mods-cache")
+	err := DownloadMods(cacheDir, nil, aumgr.BinaryType64Bit, nil, false)
+	require.NoError(t, err)
+	info, err := os.Stat(cacheDir)
+	require.NoError(t, err)
+	assert.True(t, info.IsDir())
+}
+
+func TestPrepareProfileDirectory_BundledFileLifecycle(t *testing.T) {
+	base := t.TempDir()
+	profileDir := filepath.Join(base, "profile")
+	cacheDir := filepath.Join(base, "cache")
+	require.NoError(t, os.MkdirAll(profileDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(profileDir, "winhttp.dll"), []byte("winhttp"), 0644))
+
+	relPath := "BepInEx/plugins/LobbyUtils.dll"
+	diskPath := filepath.Join(profileDir, filepath.FromSlash(relPath))
+	v1 := []byte("lobby-utils-v1")
+	v2 := []byte("lobby-utils-v2")
+
+	// 1. Initial write
+	err := PrepareProfileDirectory(profileDir, "", cacheDir, nil, aumgr.BinaryType64Bit, "2026.9.29", false, nil, []BundledFile{
+		{RelPath: relPath, Data: v1},
+	})
+	require.NoError(t, err)
+	got, err := os.ReadFile(diskPath)
+	require.NoError(t, err)
+	assert.Equal(t, v1, got)
+	meta, err := GetProfileMetadata(profileDir)
+	require.NoError(t, err)
+	require.NotNil(t, meta)
+	assert.Equal(t, testSHA256(v1), meta.BundledFiles[relPath])
+
+	// 2. Same SHA256 skips rewriting
+	oldTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	require.NoError(t, os.Chtimes(diskPath, oldTime, oldTime))
+	err = PrepareProfileDirectory(profileDir, "", cacheDir, nil, aumgr.BinaryType64Bit, "2026.9.29", false, nil, []BundledFile{
+		{RelPath: relPath, Data: v1, SHA256: testSHA256(v1)},
+	})
+	require.NoError(t, err)
+	stat, err := os.Stat(diskPath)
+	require.NoError(t, err)
+	assert.True(t, stat.ModTime().Equal(oldTime), "matching SHA256 must not rewrite file")
+
+	// 3. Updated SHA256 overwrites even when shouldInstall is false
+	err = PrepareProfileDirectory(profileDir, "", cacheDir, nil, aumgr.BinaryType64Bit, "2026.9.29", false, nil, []BundledFile{
+		{RelPath: relPath, Data: v2},
+	})
+	require.NoError(t, err)
+	got, err = os.ReadFile(diskPath)
+	require.NoError(t, err)
+	assert.Equal(t, v2, got)
+	meta, err = GetProfileMetadata(profileDir)
+	require.NoError(t, err)
+	assert.Equal(t, testSHA256(v2), meta.BundledFiles[relPath])
+
+	// 4. Toggle OFF removes injected plugin and clears metadata
+	err = PrepareProfileDirectory(profileDir, "", cacheDir, nil, aumgr.BinaryType64Bit, "2026.9.29", false, nil, nil)
+	require.NoError(t, err)
+	_, err = os.Stat(diskPath)
+	assert.True(t, os.IsNotExist(err))
+	meta, err = GetProfileMetadata(profileDir)
+	require.NoError(t, err)
+	assert.Empty(t, meta.BundledFiles)
+}
+
+func TestPrepareProfileDirectory_BundledRequiresWinHTTPAndCleansVanilla(t *testing.T) {
+	base := t.TempDir()
+	profileDir := filepath.Join(base, "vanilla")
+	cacheDir := filepath.Join(base, "nonexistent-cache")
+
+	// Bundled file without winhttp.dll fails
+	err := PrepareProfileDirectory(profileDir, "", cacheDir, nil, aumgr.BinaryType64Bit, "2026.9.29", false, nil, []BundledFile{
+		{RelPath: "BepInEx/plugins/LobbyUtils.dll", Data: []byte("dll")},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "winhttp.dll")
+
+	// Pure vanilla succeeds even when cacheDir does not exist and removes stale doorstop_config.ini
+	doorstop := filepath.Join(profileDir, "doorstop_config.ini")
+	require.NoError(t, os.WriteFile(doorstop, []byte("stale"), 0644))
+	err = PrepareProfileDirectory(profileDir, "", filepath.Join(base, "another-missing-cache"), nil, aumgr.BinaryType64Bit, "2026.9.29", false, nil, nil)
+	require.NoError(t, err)
+	_, err = os.Stat(doorstop)
+	assert.True(t, os.IsNotExist(err))
+}
+
+func TestResolveDependenciesWithExtraRequired(t *testing.T) {
+	bepV1 := modVersion(ModIDBepInEx, "v1.0.0")
+	bepV2 := modVersion(ModIDBepInEx, "v2.0.0")
+	provider := &mockVersionProvider{
+		versions: map[string]map[string]ModVersion{
+			ModIDBepInEx: {
+				"v1.0.0": bepV1,
+				"v2.0.0": bepV2,
+			},
+		},
+		ids: map[string][]string{
+			ModIDBepInEx: {"v2.0.0", "v1.0.0"},
+		},
+		latest: map[string]string{
+			ModIDBepInEx: "v2.0.0",
+		},
+	}
+	extraBep := []model.ModVersionDependency{
+		{ModID: ModIDBepInEx, VersionID: "any", DependencyType: ModDependencyTypeRequired},
+	}
+
+	t.Run("vanilla profile resolves latest bepinex", func(t *testing.T) {
+		resolved, err := ResolveDependenciesWithExtraRequired(nil, extraBep, provider)
+		require.NoError(t, err)
+		require.Contains(t, resolved, ModIDBepInEx)
+		assert.Equal(t, "v2.0.0", resolved[ModIDBepInEx].VersionID)
+	})
+
+	t.Run("merges with mod constraint on bepinex", func(t *testing.T) {
+		modA := modVersion("mod-a", "v1.0.0", model.ModVersionDependency{
+			ModID:          ModIDBepInEx,
+			VersionID:      "v1.0.0",
+			DependencyType: ModDependencyTypeRequired,
+		})
+		resolved, err := ResolveDependenciesWithExtraRequired([]ModVersion{modA}, extraBep, provider)
+		require.NoError(t, err)
+		require.Contains(t, resolved, ModIDBepInEx)
+		assert.Equal(t, "v1.0.0", resolved[ModIDBepInEx].VersionID)
+	})
+
+	t.Run("embedded bepinex satisfies extra required", func(t *testing.T) {
+		modEmbed := modVersion("mod-embed", "v1.0.0", model.ModVersionDependency{
+			ModID:          ModIDBepInEx,
+			VersionID:      "any",
+			DependencyType: ModDependencyTypeEmbedded,
+		})
+		emptyProvider := &mockVersionProvider{}
+		resolved, err := ResolveDependenciesWithExtraRequired([]ModVersion{modEmbed}, extraBep, emptyProvider)
+		require.NoError(t, err)
+		assert.Contains(t, resolved, "mod-embed")
+		assert.NotContains(t, resolved, ModIDBepInEx)
+	})
+}

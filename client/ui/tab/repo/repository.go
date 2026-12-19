@@ -159,6 +159,9 @@ func (r *Repository) updateModList(filter string) {
 
 	searchText := strings.ToLower(filter)
 	for _, mod := range mods {
+		if mod.ID == modmgr.ModIDLobbyUtils {
+			continue
+		}
 		if searchText != "" && !strings.Contains(strings.ToLower(mod.Name), searchText) {
 			continue
 		}
