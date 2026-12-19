@@ -919,7 +919,9 @@ func (c *Controller) SnapshotViewState() ViewState {
 		speaking = c.voice.GetSpeakingUsers()
 		if dp, ok := c.voice.(VoiceDiagnosticsProvider); ok {
 			diag := dp.DiagnosticInfo()
-			callParticipants = diag.CallParticipants
+			if lobbyID != 0 && diag.ActiveLobbyID == lobbyID {
+				callParticipants = diag.CallParticipants
+			}
 			if vs.LastError == "" && diag.LastError != "" {
 				vs.LastError = diag.LastError
 			}
@@ -1132,7 +1134,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 	}
 
 	if snap != nil {
-		ds.LobbySecretKey = FormatLobbySecretKey(snap.MatchMakerIP, snap.MatchMakerPort, snap.ServerIP, snap.ServerPort, snap.LobbyCode)
+		ds.LobbySecretKey = FormatLobbyEndpointTag(snap.MatchMakerIP, snap.MatchMakerPort, snap.ServerIP, snap.ServerPort, snap.LobbyCode)
 		ds.LobbyCode = snap.LobbyCode
 		ds.Phase = snap.Phase
 		ds.MapID = snap.MapID
@@ -1158,7 +1160,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 			ds.InGameRoom = true
 		}
 	} else if legacy != nil && legacy.Connected && strings.TrimSpace(legacy.LobbyCode) != "" {
-		ds.LobbySecretKey = FormatLobbySecretKey(legacy.MatchMakerIP, legacy.MatchMakerPort, legacy.ServerIP, legacy.ServerPort, legacy.LobbyCode)
+		ds.LobbySecretKey = FormatLobbyEndpointTag(legacy.MatchMakerIP, legacy.MatchMakerPort, legacy.ServerIP, legacy.ServerPort, legacy.LobbyCode)
 		ds.InGameRoom = true
 		ds.LobbyCode = legacy.LobbyCode
 		if strings.EqualFold(legacy.GameState, "Started") {
@@ -1199,8 +1201,12 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 		linked, ds.UnlinkedPlayers = c.mapper.Resolve(snap.Players)
 	}
 
-	callSet := make(map[uint64]bool, len(ds.Voice.CallParticipants))
-	for _, uid := range ds.Voice.CallParticipants {
+	var matchingCallParticipants []uint64
+	if lobbyID != 0 && ds.Voice.ActiveLobbyID == lobbyID {
+		matchingCallParticipants = ds.Voice.CallParticipants
+	}
+	callSet := make(map[uint64]bool, len(matchingCallParticipants))
+	for _, uid := range matchingCallParticipants {
 		callSet[uid] = true
 	}
 	callInfoSet := make(map[uint64]bool)
@@ -1250,7 +1256,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 			addDiagMember(uid, "", false, nil, lobbySnap.VoiceStates[uid])
 		}
 	}
-	for _, uid := range ds.Voice.CallParticipants {
+	for _, uid := range matchingCallParticipants {
 		var vState VoiceParticipantState
 		if lobbySnap != nil {
 			vState = lobbySnap.VoiceStates[uid]

@@ -407,7 +407,7 @@ func TestControllerShowsSelfAndFallbackParticipants(t *testing.T) {
 	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 444}
 	voice := &mockVoiceDiagBackend{
 		mockVoiceBackend: mockVoiceBackend{status: CallStatusConnected},
-		diag:             VoiceDiagnostics{CallParticipants: []uint64{100, 300}},
+		diag:             VoiceDiagnostics{ActiveLobbyID: 444, CallParticipants: []uint64{100, 300}},
 	}
 	ctrl := NewController(lobby, voice)
 	defer ctrl.Close()
@@ -426,11 +426,26 @@ func TestControllerShowsSelfAndFallbackParticipants(t *testing.T) {
 	assert.Equal(t, uint64(300), vs.Participants[1].UserID)
 	assert.True(t, vs.Participants[1].IsVoiceActive)
 
+	// CallParticipants from a different lobby ID must not be merged into ViewState or Diagnostics.
+	voice.mu.Lock()
+	voice.diag.ActiveLobbyID = 999
+	voice.diag.CallParticipants = []uint64{900}
+	voice.mu.Unlock()
+
+	vsMismatch := ctrl.SnapshotViewState()
+	require.Len(t, vsMismatch.Participants, 1)
+	assert.True(t, vsMismatch.Participants[0].IsSelf)
+	assert.Equal(t, uint64(100), vsMismatch.Participants[0].UserID)
+
+	diagMismatch := ctrl.SnapshotDiagnostics()
+	assert.Empty(t, diagMismatch.Members)
+
 	// Alone in a lobby with empty cachedSnapshot Members still shows self.
 	ctrl.mu.Lock()
 	ctrl.cachedSnapshot = &LobbyStateSnapshot{LobbyID: 444}
 	ctrl.mu.Unlock()
 	voice.mu.Lock()
+	voice.diag.ActiveLobbyID = 444
 	voice.diag.CallParticipants = nil
 	voice.mu.Unlock()
 

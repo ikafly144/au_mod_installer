@@ -35,12 +35,12 @@ jobs:
           persist-credentials: false
       - name: Stage Discord SDK DLL
         run: |
-          $dlls = @(Get-ChildItem -Path mus-libs -Recurse -Filter discord_partner_sdk.dll)
+          $dlls = @(Get-ChildItem -Path mus-libs -File -Filter discord_partner_sdk.dll)
           if ($dlls.Count -eq 0) { throw "discord_partner_sdk.dll not found in mus-libs" }
           elseif ($dlls.Count -ne 1) { throw "multiple discord_partner_sdk.dll files found; please ensure exactly one match" }
-          $krispDlls = @(Get-ChildItem -Path mus-libs -Recurse -Filter discord_krisp.dll)
+          $krispDlls = @(Get-ChildItem -Path mus-libs -File -Filter discord_krisp.dll)
           if ($krispDlls.Count -ne 1) { throw "expected exactly one discord_krisp.dll in mus-libs, found $($krispDlls.Count)" }
-          $kefFiles = @(Get-ChildItem -Path mus-libs -Recurse -Filter "*.kef" -File)
+          $kefFiles = @(Get-ChildItem -Path mus-libs -File -Filter "*.kef")
           if ($kefFiles.Count -eq 0) { throw "no Krisp .kef model files found in mus-libs" }
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0

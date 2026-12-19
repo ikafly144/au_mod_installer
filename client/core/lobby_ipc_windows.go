@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/Microsoft/go-winio"
+
+	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 )
 
 type ipcResponse struct {
@@ -111,16 +113,7 @@ func (a *App) sendLobbyJoinByPID(pid int, joinInfo LaunchJoinInfo, retryCount in
 		payload["Port"] = joinInfo.ServerPort
 	}
 	if joinInfo.MatchMakerIp != "" {
-		mmPort := joinInfo.MatchMakerPort
-		if mmPort == 0 {
-			lower := strings.ToLower(strings.TrimSpace(joinInfo.MatchMakerIp))
-			if strings.HasPrefix(lower, "https://") {
-				mmPort = 443
-			} else if strings.HasPrefix(lower, "http://") {
-				mmPort = 80
-			}
-		}
-		if mmPort > 0 {
+		if mmPort := aumgr.ResolveMatchMakerPort(joinInfo.MatchMakerIp, joinInfo.MatchMakerPort); mmPort > 0 {
 			payload["MatchMakerIp"] = joinInfo.MatchMakerIp
 			payload["MatchMakerPort"] = mmPort
 		}

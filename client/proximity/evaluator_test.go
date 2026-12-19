@@ -19,11 +19,11 @@ func TestComputeLobbySecret(t *testing.T) {
 	assert.Equal(t, s1, ComputeLobbySecret("https://na.mm.among.us/", 443, "1.2.3.4", 22023, "ABCDEF"))
 	assert.Equal(t, s1, ComputeLobbySecret("https://na.mm.among.us:443/some/path", 443, "1.2.3.4", 22023, "ABCDEF"))
 	assert.Equal(t, s1, ComputeLobbySecret("http://na.mm.among.us:443", 0, "1.2.3.4", 22023, "ABCDEF"))
-	assert.Equal(t, "na.mm.among.us:443@ABCDEF", FormatLobbySecretKey("https://NA.MM.AMONG.US:443/", 443, "", 0, "abcdef"))
-	assert.Equal(t, "example.com:80@ABCDEF", FormatLobbySecretKey("http://example.com/", 0, "", 0, "abcdef"))
-	assert.Equal(t, "[2001:db8::1]:443@ABCDEF", FormatLobbySecretKey("2001:db8::1", 443, "", 0, "abcdef"))
-	assert.Equal(t, "[2001:db8::1]:443@ABCDEF", FormatLobbySecretKey("[2001:db8::1]:443", 0, "", 0, "abcdef"))
-	assert.Equal(t, "[::1]:443@ABCDEF", FormatLobbySecretKey("https://[::1]", 0, "", 0, "abcdef"))
+	assert.Equal(t, "na.mm.among.us:443@ABCDEF", FormatLobbyEndpointTag("https://NA.MM.AMONG.US:443/", 443, "", 0, "abcdef"))
+	assert.Equal(t, "example.com:80@ABCDEF", FormatLobbyEndpointTag("http://example.com/", 0, "", 0, "abcdef"))
+	assert.Equal(t, "[2001:db8::1]:443@ABCDEF", FormatLobbyEndpointTag("2001:db8::1", 443, "", 0, "abcdef"))
+	assert.Equal(t, "[2001:db8::1]:443@ABCDEF", FormatLobbyEndpointTag("[2001:db8::1]:443", 0, "", 0, "abcdef"))
+	assert.Equal(t, "[::1]:443@ABCDEF", FormatLobbyEndpointTag("https://[::1]", 0, "", 0, "abcdef"))
 
 	s3 := ComputeLobbySecret("eu.mm.among.us", 443, "1.2.3.4", 22023, "ABCDEF")
 	assert.NotEqual(t, s1, s3)
@@ -31,7 +31,7 @@ func TestComputeLobbySecret(t *testing.T) {
 	// Fallback to ServerIP:Port when MatchMakerIP is empty
 	s4 := ComputeLobbySecret("", 0, "10.0.0.1", 22023, "XYZ123")
 	assert.Len(t, s4, 64)
-	assert.Equal(t, "10.0.0.1:22023@XYZ123", FormatLobbySecretKey("", 0, "10.0.0.1", 22023, "xyz123"))
+	assert.Equal(t, "10.0.0.1:22023@XYZ123", FormatLobbyEndpointTag("", 0, "10.0.0.1", 22023, "xyz123"))
 	assert.Empty(t, ComputeLobbySecret("na.mm", 443, "", 0, "   "))
 }
 

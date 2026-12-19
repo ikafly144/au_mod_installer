@@ -69,10 +69,10 @@ archives:
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - src: mus-libs/*.dll
-        dst: /
+        dst: .
         strip_parent: true
       - src: mus-libs/*.kef
-        dst: /
+        dst: .
         strip_parent: true
       - LICENSE
 
