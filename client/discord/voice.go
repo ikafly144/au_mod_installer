@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,10 +14,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/proximity"
 )
 
-const (
-	volumeDeadbandPercent = float32(1.5)
-	endCallWaitTimeout    = 2 * time.Second
-)
+const endCallWaitTimeout = 2 * time.Second
 
 var (
 	_ proximity.VoiceBackend             = (*VoiceManager)(nil)
@@ -31,15 +27,15 @@ type appliedTargetState struct {
 }
 
 // VoiceManager implements proximity.VoiceBackend over Discord Social SDK Call APIs.
-// It supports both Phase 1 (Call.SetParticipantVolume / SetLocalMute) and
-// Phase 2 (StartCallWithAudioCallbacks with in-place stereo panning & DSP filters).
+// It uses StartCallWithAudioCallbacks with in-place stereo panning & DSP filters.
 type VoiceManager struct {
 	client *discord.Client
 
 	mu                  sync.Mutex
 	activeCall          *discord.Call
 	activeLobbyID       uint64
-	activeMode          proximity.SpatialMode
+	callGen             uint64
+	endingDone          chan struct{}
 	status              proximity.VoiceCallStatus
 	rawStatus           discord.CallStatus
 	lastCallError       discord.CallError
@@ -80,86 +76,135 @@ func newVoiceManager(client *discord.Client) *VoiceManager {
 	return vm
 }
 
-func (v *VoiceManager) StartCall(lobbyID uint64, mode proximity.SpatialMode) error {
+func (v *VoiceManager) endSDKCallAsync(lobbyID uint64, call *discord.Call, done chan struct{}) {
+	if v.client != nil && lobbyID != 0 {
+		v.client.EndCall(lobbyID, func() {
+			if call != nil {
+				call.Drop()
+			}
+			if done != nil {
+				close(done)
+			}
+			v.notifyStateChanged()
+		})
+		return
+	}
+	if call != nil {
+		call.Drop()
+	}
+	if done != nil {
+		close(done)
+	}
+}
+
+func (v *VoiceManager) StartCall(lobbyID uint64) error {
 	if v.client == nil {
 		return ErrVoiceCallFailed
 	}
-	if mode != proximity.SpatialModeStereoDSP {
-		mode = proximity.SpatialModeVolumeOnly
-	}
 
 	v.mu.Lock()
-	if v.activeCall != nil && v.activeLobbyID == lobbyID && v.activeMode == mode {
-		v.mu.Unlock()
-		return nil
+	if v.activeCall != nil && v.activeLobbyID == lobbyID {
+		st := v.activeCall.GetStatus()
+		if st != discord.CallStatusDisconnected && st != discord.CallStatusDisconnecting {
+			v.mu.Unlock()
+			return nil
+		}
 	}
 	oldCall := v.activeCall
 	oldLobby := v.activeLobbyID
+	prevEnding := v.endingDone
+	v.callGen++
+	startGen := v.callGen
 	v.activeCall = nil
 	v.activeLobbyID = 0
 	v.speakingUsers = make(map[uint64]bool)
 	v.appliedTargets = make(map[uint64]appliedTargetState)
+	var oldDone chan struct{}
+	if oldCall != nil && oldLobby != 0 {
+		oldDone = make(chan struct{})
+		v.endingDone = oldDone
+	}
 	v.mu.Unlock()
 
-	if oldCall != nil && oldLobby != 0 {
-		done := make(chan struct{}, 1)
-		v.client.EndCall(oldLobby, func() {
-			oldCall.Drop()
-			select {
-			case done <- struct{}{}:
-			default:
-			}
-		})
+	if prevEnding != nil {
 		select {
-		case <-done:
+		case <-prevEnding:
+		case <-time.After(endCallWaitTimeout):
+			slog.Warn("Timed out waiting for in-flight voice call termination before starting new call", "lobbyID", lobbyID)
+		}
+	}
+
+	if oldCall != nil && oldLobby != 0 {
+		v.endSDKCallAsync(oldLobby, oldCall, oldDone)
+		select {
+		case <-oldDone:
 		case <-time.After(endCallWaitTimeout):
 			slog.Warn("Timed out waiting for previous voice call to end before starting new call", "oldLobbyID", oldLobby, "newLobbyID", lobbyID)
 		}
 	}
 
+	if orphan, exists := v.client.GetCall(lobbyID); exists {
+		orphan.Drop()
+		orphanDone := make(chan struct{})
+		v.mu.Lock()
+		v.endingDone = orphanDone
+		v.mu.Unlock()
+		v.client.EndCall(lobbyID, func() {
+			close(orphanDone)
+		})
+		select {
+		case <-orphanDone:
+		case <-time.After(endCallWaitTimeout):
+			slog.Warn("Timed out ending orphan SDK voice call before StartCall", "lobbyID", lobbyID)
+		}
+	}
+
+	v.mu.Lock()
+	if v.callGen != startGen {
+		v.mu.Unlock()
+		return nil
+	}
+	v.mu.Unlock()
+
 	empty := make(map[uint64]proximity.ParticipantAudioTarget)
 	v.dspTargets.Store(&empty)
 	v.dspStates.Clear()
 
-	var call discord.Call
-	var ok bool
-	if mode == proximity.SpatialModeStereoDSP {
-		receivedCb := func(userId uint64, data *int16, samplesPerChannel uint64, sampleRate int32, channels uint64, outShouldMute *bool) {
-			if data == nil || samplesPerChannel == 0 || channels == 0 {
-				return
-			}
-			targetsPtr := v.dspTargets.Load()
-			if targetsPtr == nil {
-				return
-			}
-			target, found := (*targetsPtr)[userId]
-			if !found {
-				return
-			}
-			stateAny, ok := v.dspStates.Load(userId)
-			if !ok {
-				stateAny, _ = v.dspStates.LoadOrStore(userId, &proximity.UserDSPState{})
-			}
-			totalSamples := int(samplesPerChannel * channels)
-			samples := unsafe.Slice(data, totalSamples)
-			shouldMute := proximity.ProcessPCM16InPlace(samples, int(channels), int(sampleRate), target, stateAny.(*proximity.UserDSPState))
-			if shouldMute && outShouldMute != nil {
-				*outShouldMute = true
-			}
+	receivedCb := func(userId uint64, data *int16, samplesPerChannel uint64, sampleRate int32, channels uint64, outShouldMute *bool) {
+		if data == nil || samplesPerChannel == 0 || channels == 0 {
+			return
 		}
-		call, ok = v.client.StartCallWithAudioCallbacks(lobbyID, receivedCb, nil)
-	} else {
-		call, ok = v.client.StartCall(lobbyID)
+		targetsPtr := v.dspTargets.Load()
+		if targetsPtr == nil {
+			return
+		}
+		target, found := (*targetsPtr)[userId]
+		if !found {
+			return
+		}
+		stateAny, ok := v.dspStates.Load(userId)
+		if !ok {
+			stateAny, _ = v.dspStates.LoadOrStore(userId, &proximity.UserDSPState{})
+		}
+		totalSamples := int(samplesPerChannel * channels)
+		samples := unsafe.Slice(data, totalSamples)
+		shouldMute := proximity.ProcessPCM16InPlace(samples, int(channels), int(sampleRate), target, stateAny.(*proximity.UserDSPState))
+		if shouldMute && outShouldMute != nil {
+			*outShouldMute = true
+		}
 	}
-
+	call, ok := v.client.StartCallWithAudioCallbacks(lobbyID, receivedCb, nil)
 	if !ok {
 		err := fmt.Errorf("%w: failed to start call for lobby %d", ErrVoiceCallFailed, lobbyID)
 		v.mu.Lock()
-		v.lastErrorText = err.Error()
+		if v.callGen == startGen {
+			v.lastErrorText = err.Error()
+		}
 		v.mu.Unlock()
 		return err
 	}
 
+	myGen := startGen
 	call.SetStatusChangedCallback(func(status discord.CallStatus, callErr discord.CallError, detail int32) {
 		errStr := ""
 		if callErr != discord.CallErrorNone {
@@ -170,7 +215,13 @@ func (v *VoiceManager) StartCall(lobbyID uint64, mode proximity.SpatialMode) err
 		} else {
 			slog.Info("Voice call status changed", "lobbyID", lobbyID, "status", status, "error", callErr, "detail", detail)
 		}
+		var deadCall *discord.Call
+		var termDone chan struct{}
 		v.mu.Lock()
+		if v.callGen != myGen {
+			v.mu.Unlock()
+			return
+		}
 		v.rawStatus = status
 		v.status = mapCallStatus(status)
 		v.lastCallError = callErr
@@ -179,7 +230,8 @@ func (v *VoiceManager) StartCall(lobbyID uint64, mode proximity.SpatialMode) err
 		if callErr != discord.CallErrorNone {
 			v.lastErrorText = fmt.Sprintf("call error: %s (detail=%d)", errStr, detail)
 		}
-		if status == discord.CallStatusConnected {
+		switch status {
+		case discord.CallStatusConnected:
 			v.lastCallError = discord.CallErrorNone
 			v.lastCallErrorStr = ""
 			v.lastCallErrorDetail = 0
@@ -188,12 +240,32 @@ func (v *VoiceManager) StartCall(lobbyID uint64, mode proximity.SpatialMode) err
 			if v.activeCall != nil && v.activeLobbyID == lobbyID {
 				applyCallAudioStateLocked(v.activeCall, v.selfMute, v.selfDeaf, v.inputMode, v.pttActive, v.pttReleaseDelayMs, v.vadAuto, v.vadThresholdDB)
 			}
+		case discord.CallStatusDisconnected:
+			deadCall = v.activeCall
+			v.callGen++
+			v.activeCall = nil
+			v.activeLobbyID = 0
+			v.speakingUsers = make(map[uint64]bool)
+			v.appliedTargets = make(map[uint64]appliedTargetState)
+			termDone = make(chan struct{})
+			v.endingDone = termDone
 		}
 		v.mu.Unlock()
+
+		if status == discord.CallStatusDisconnected {
+			emptyTargets := make(map[uint64]proximity.ParticipantAudioTarget)
+			v.dspTargets.Store(&emptyTargets)
+			v.dspStates.Clear()
+			v.endSDKCallAsync(lobbyID, deadCall, termDone)
+		}
 		v.notifyStateChanged()
 	})
 	call.SetSpeakingStatusChangedCallback(func(userID uint64, speaking bool) {
 		v.mu.Lock()
+		if v.callGen != myGen {
+			v.mu.Unlock()
+			return
+		}
 		if speaking {
 			v.speakingUsers[userID] = true
 		} else {
@@ -203,18 +275,41 @@ func (v *VoiceManager) StartCall(lobbyID uint64, mode proximity.SpatialMode) err
 		v.notifyStateChanged()
 	})
 	call.SetParticipantChangedCallback(func(_ uint64, _ bool) {
+		v.mu.Lock()
+		stale := v.callGen != myGen
+		v.mu.Unlock()
+		if stale {
+			return
+		}
 		v.notifyStateChanged()
 	})
 	call.SetOnVoiceStateChangedCallback(func(_ uint64) {
+		v.mu.Lock()
+		stale := v.callGen != myGen
+		v.mu.Unlock()
+		if stale {
+			return
+		}
 		v.notifyStateChanged()
 	})
 
 	v.mu.Lock()
+	if v.callGen != myGen {
+		sameLobbyActive := v.activeLobbyID == lobbyID
+		v.mu.Unlock()
+		callPtr := new(discord.Call)
+		*callPtr = call
+		if !sameLobbyActive {
+			v.endSDKCallAsync(lobbyID, callPtr, nil)
+		} else {
+			callPtr.Drop()
+		}
+		return nil
+	}
 	callPtr := new(discord.Call)
 	*callPtr = call
 	v.activeCall = callPtr
 	v.activeLobbyID = lobbyID
-	v.activeMode = mode
 	v.rawStatus = callPtr.GetStatus()
 	v.status = mapCallStatus(v.rawStatus)
 	v.lastCallError = discord.CallErrorNone
@@ -250,6 +345,7 @@ func (v *VoiceManager) EndCall(lobbyID uint64) error {
 	if lobbyID == 0 {
 		lobbyID = v.activeLobbyID
 	}
+	v.callGen++
 	var call *discord.Call
 	if v.activeLobbyID == lobbyID || lobbyID == 0 {
 		call = v.activeCall
@@ -260,22 +356,18 @@ func (v *VoiceManager) EndCall(lobbyID uint64) error {
 		v.speakingUsers = make(map[uint64]bool)
 		v.appliedTargets = make(map[uint64]appliedTargetState)
 	}
+	var done chan struct{}
+	if v.client != nil && lobbyID != 0 {
+		done = make(chan struct{})
+		v.endingDone = done
+	}
 	v.mu.Unlock()
 
 	empty := make(map[uint64]proximity.ParticipantAudioTarget)
 	v.dspTargets.Store(&empty)
 	v.dspStates.Clear()
 
-	if v.client != nil && lobbyID != 0 {
-		v.client.EndCall(lobbyID, func() {
-			if call != nil {
-				call.Drop()
-			}
-			v.notifyStateChanged()
-		})
-	} else if call != nil {
-		call.Drop()
-	}
+	v.endSDKCallAsync(lobbyID, call, done)
 	v.notifyStateChanged()
 	return nil
 }
@@ -283,6 +375,7 @@ func (v *VoiceManager) EndCall(lobbyID uint64) error {
 // EndAllCalls terminates any active calls cleanly (used on app shutdown).
 func (v *VoiceManager) EndAllCalls() {
 	v.mu.Lock()
+	v.callGen++
 	call := v.activeCall
 	v.activeCall = nil
 	v.activeLobbyID = 0
@@ -290,6 +383,11 @@ func (v *VoiceManager) EndAllCalls() {
 	v.status = proximity.CallStatusDisconnected
 	v.speakingUsers = make(map[uint64]bool)
 	v.appliedTargets = make(map[uint64]appliedTargetState)
+	var done chan struct{}
+	if v.client != nil {
+		done = make(chan struct{})
+		v.endingDone = done
+	}
 	v.mu.Unlock()
 
 	empty := make(map[uint64]proximity.ParticipantAudioTarget)
@@ -301,6 +399,7 @@ func (v *VoiceManager) EndAllCalls() {
 			if call != nil {
 				call.Drop()
 			}
+			close(done)
 		})
 	} else if call != nil {
 		call.Drop()
@@ -319,54 +418,21 @@ func (v *VoiceManager) GetCallStatus() proximity.VoiceCallStatus {
 func (v *VoiceManager) ApplyTargets(targets map[uint64]proximity.ParticipantAudioTarget) {
 	v.mu.Lock()
 	call := v.activeCall
-	mode := v.activeMode
 	if call == nil {
 		v.mu.Unlock()
 		return
 	}
 
-	if mode == proximity.SpatialModeStereoDSP {
-		snapshot := make(map[uint64]proximity.ParticipantAudioTarget, len(targets))
-		maps.Copy(snapshot, targets)
-		v.dspTargets.Store(&snapshot)
+	snapshot := make(map[uint64]proximity.ParticipantAudioTarget, len(targets))
+	maps.Copy(snapshot, targets)
+	v.dspTargets.Store(&snapshot)
 
-		// Sync only hard mute changes to SDK; gain & panning run inside audio callback.
-		for uid, target := range targets {
-			prev, hasPrev := v.appliedTargets[uid]
-			if !hasPrev || prev.muted != target.Muted {
-				call.SetLocalMute(uid, target.Muted)
-				v.appliedTargets[uid] = appliedTargetState{volumePct: 100, muted: target.Muted}
-			}
-		}
-		v.mu.Unlock()
-		return
-	}
-
-	// Phase 1: SetParticipantVolume + SetLocalMute with deadband diffing.
+	// Sync only hard mute changes to SDK; gain, muffling & stereo panning run inside the audio callback.
 	for uid, target := range targets {
-		volPct := target.Gain * 100.0
-		if volPct < 0 {
-			volPct = 0
-		} else if volPct > 200 {
-			volPct = 200
-		}
-		if target.Muted {
-			volPct = 0
-		}
-
 		prev, hasPrev := v.appliedTargets[uid]
 		if !hasPrev || prev.muted != target.Muted {
 			call.SetLocalMute(uid, target.Muted)
-		}
-		if !hasPrev ||
-			math.Abs(float64(prev.volumePct-volPct)) >= float64(volumeDeadbandPercent) ||
-			(volPct == 0 && prev.volumePct != 0) ||
-			(volPct > 0 && prev.volumePct == 0) {
-			call.SetParticipantVolume(uid, volPct)
-			v.appliedTargets[uid] = appliedTargetState{volumePct: volPct, muted: target.Muted}
-		} else if prev.muted != target.Muted {
-			prev.muted = target.Muted
-			v.appliedTargets[uid] = prev
+			v.appliedTargets[uid] = appliedTargetState{volumePct: 100, muted: target.Muted}
 		}
 	}
 	v.mu.Unlock()
@@ -508,7 +574,6 @@ func (v *VoiceManager) DiagnosticInfo() proximity.VoiceDiagnostics {
 		LastCallErrorStr:  v.lastCallErrorStr,
 		LastCallErrorCode: v.lastCallErrorDetail,
 		LastError:         v.lastErrorText,
-		SpatialMode:       v.activeMode,
 		InputMode:         v.inputMode,
 		VADAuto:           v.vadAuto,
 		VADThresholdDB:    v.vadThresholdDB,

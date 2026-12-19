@@ -35,6 +35,7 @@ func DefaultRoomConfig() RoomConfig {
 		GhostsHearLivingProximity: true,
 		GhostsHearLivingVolume:    0.8,
 		MuteDuringIntro:           true,
+		DebugMode:                 false,
 	}
 }
 

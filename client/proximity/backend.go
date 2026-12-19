@@ -52,7 +52,6 @@ type VoiceDiagnostics struct {
 	LastCallErrorStr  string
 	LastCallErrorCode int32
 	LastError         string
-	SpatialMode       SpatialMode
 	InputMode         AudioInputMode
 	VADAuto           bool
 	VADThresholdDB    float32
@@ -94,6 +93,7 @@ type DiagnosticSnapshot struct {
 	GeneratedAt        time.Time
 	Enabled            bool
 	AutoJoin           bool
+	StereoEnabled      bool
 	DiscordLoggedIn    bool
 	DiscordClientReady bool
 	LocalDiscordUID    uint64
@@ -137,11 +137,13 @@ type LobbyBackend interface {
 	GetProximityLobbySnapshot(lobbyID uint64) (*LobbyStateSnapshot, bool)
 	AddLobbyChangedCallback(cb func(lobbyID uint64)) int
 	RemoveLobbyChangedCallback(id int)
+	AddLobbyDeletedCallback(cb func(lobbyID uint64)) int
+	RemoveLobbyDeletedCallback(id int)
 }
 
 // VoiceBackend abstracts Discord Voice call control and spatialization output.
 type VoiceBackend interface {
-	StartCall(lobbyID uint64, mode SpatialMode) error
+	StartCall(lobbyID uint64) error
 	EndCall(lobbyID uint64) error
 	GetCallStatus() VoiceCallStatus
 	ApplyTargets(targets map[uint64]ParticipantAudioTarget)

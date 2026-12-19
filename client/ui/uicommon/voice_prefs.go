@@ -14,35 +14,34 @@ import (
 )
 
 const (
-	prefVoiceSeededFromDiscord = "voice.seeded_from_discord"
-	prefVoiceEnabled           = "voice.enabled"
-	prefVoiceAutoJoin          = "voice.auto_join"
-	prefVoiceSpatialMode       = "voice.spatial_mode"
-	prefVoiceInputDevice       = "voice.input_device"
-	prefVoiceOutputDevice      = "voice.output_device"
-	prefVoiceInputVolume       = "voice.input_volume"
-	prefVoiceOutputVolume      = "voice.output_volume"
-	prefVoiceInputMode         = "voice.input_mode"
-	prefVoiceVADAuto           = "voice.vad_auto"
-	prefVoiceVADThreshold      = "voice.vad_threshold"
-	prefVoicePTTDelayMs        = "voice.ptt_delay_ms"
-	prefVoiceNoiseMode         = "voice.noise_mode"
-	prefVoiceEchoCancel        = "voice.echo_cancel"
-	prefVoiceAGC               = "voice.agc"
-	prefVoiceNoAudioAlert      = "voice.no_audio_alert"
-	prefVoiceHotkeyMute        = "voice.hotkey.mute"
-	prefVoiceHotkeyDeaf        = "voice.hotkey.deafen"
-	prefVoiceHotkeyPTT         = "voice.hotkey.ptt"
-	prefVoiceDefaultRoomCfg    = "voice.default_room_config"
-	prefVoiceUserVolumes       = "voice.user_volumes"
-	prefVoiceUserMutes         = "voice.user_mutes"
+	prefVoiceEnabled        = "voice.enabled"
+	prefVoiceAutoJoin       = "voice.auto_join"
+	prefVoiceStereoEnabled  = "voice.stereo_enabled"
+	prefVoiceInputDevice    = "voice.input_device"
+	prefVoiceOutputDevice   = "voice.output_device"
+	prefVoiceInputVolume    = "voice.input_volume"
+	prefVoiceOutputVolume   = "voice.output_volume"
+	prefVoiceInputMode      = "voice.input_mode"
+	prefVoiceVADAuto        = "voice.vad_auto"
+	prefVoiceVADThreshold   = "voice.vad_threshold"
+	prefVoicePTTDelayMs     = "voice.ptt_delay_ms"
+	prefVoiceNoiseMode      = "voice.noise_mode"
+	prefVoiceEchoCancel     = "voice.echo_cancel"
+	prefVoiceAGC            = "voice.agc"
+	prefVoiceNoAudioAlert   = "voice.no_audio_alert"
+	prefVoiceHotkeyMute     = "voice.hotkey.mute"
+	prefVoiceHotkeyDeaf     = "voice.hotkey.deafen"
+	prefVoiceHotkeyPTT      = "voice.hotkey.ptt"
+	prefVoiceDefaultRoomCfg = "voice.default_room_config"
+	prefVoiceUserVolumes    = "voice.user_volumes"
+	prefVoiceUserMutes      = "voice.user_mutes"
 )
 
 // VoicePreferences holds persisted voice & proximity chat settings.
 type VoicePreferences struct {
 	Enabled           bool
 	AutoJoin          bool
-	SpatialMode       proximity.SpatialMode
+	StereoEnabled     bool
 	InputDeviceID     string
 	OutputDeviceID    string
 	InputVolume       float32
@@ -65,11 +64,6 @@ type VoicePreferences struct {
 // LoadVoicePreferences reads voice preferences from Fyne app preferences with safe defaults.
 func LoadVoicePreferences() VoicePreferences {
 	prefs := fyne.CurrentApp().Preferences()
-
-	spatial := proximity.SpatialMode(prefs.StringWithFallback(prefVoiceSpatialMode, string(proximity.SpatialModeVolumeOnly)))
-	if spatial != proximity.SpatialModeStereoDSP {
-		spatial = proximity.SpatialModeVolumeOnly
-	}
 
 	inputMode := proximity.AudioInputMode(prefs.StringWithFallback(prefVoiceInputMode, string(proximity.InputModeVAD)))
 	if inputMode != proximity.InputModePTT {
@@ -118,7 +112,7 @@ func LoadVoicePreferences() VoicePreferences {
 	return VoicePreferences{
 		Enabled:           prefs.BoolWithFallback(prefVoiceEnabled, true),
 		AutoJoin:          prefs.BoolWithFallback(prefVoiceAutoJoin, true),
-		SpatialMode:       spatial,
+		StereoEnabled:     prefs.BoolWithFallback(prefVoiceStereoEnabled, true),
 		InputDeviceID:     prefs.String(prefVoiceInputDevice),
 		OutputDeviceID:    prefs.String(prefVoiceOutputDevice),
 		InputVolume:       float32(prefs.FloatWithFallback(prefVoiceInputVolume, 100)),
@@ -147,7 +141,7 @@ func (vp VoicePreferences) Save() {
 	prefs := fyne.CurrentApp().Preferences()
 	prefs.SetBool(prefVoiceEnabled, vp.Enabled)
 	prefs.SetBool(prefVoiceAutoJoin, vp.AutoJoin)
-	prefs.SetString(prefVoiceSpatialMode, string(vp.SpatialMode))
+	prefs.SetBool(prefVoiceStereoEnabled, vp.StereoEnabled)
 	prefs.SetString(prefVoiceInputDevice, vp.InputDeviceID)
 	prefs.SetString(prefVoiceOutputDevice, vp.OutputDeviceID)
 	prefs.SetFloat(prefVoiceInputVolume, float64(vp.InputVolume))
@@ -215,7 +209,7 @@ func (s *State) ApplyVoicePreferences(vp VoicePreferences) {
 		if s.Core.Proximity != nil {
 			s.Core.Proximity.SetEnabled(vp.Enabled)
 			s.Core.Proximity.SetAutoJoin(vp.AutoJoin)
-			s.Core.Proximity.SetSpatialMode(vp.SpatialMode)
+			s.Core.Proximity.SetStereoEnabled(vp.StereoEnabled)
 			s.Core.Proximity.SetDefaultHostConfig(vp.DefaultRoomConfig)
 			s.Core.Proximity.SetUserPrefs(vp.UserPrefs)
 		}
@@ -316,41 +310,9 @@ func (s *State) InitVoiceSubsystem(ctx context.Context) {
 			if !ds.IsLoggedIn() || !ds.IsClientReady() {
 				return
 			}
-			prefs := fyne.CurrentApp().Preferences()
-			if !prefs.Bool(prefVoiceSeededFromDiscord) {
-				ds.FetchDiscordClientVoiceSettings(func(cs *discord.ClientVoiceSettings, err error) {
-					if err == nil && cs != nil {
-						fyne.Do(func() {
-							cur := LoadVoicePreferences()
-							cur.InputVolume = cs.InputVolume
-							cur.OutputVolume = cs.OutputVolume
-							cur.InputMode = cs.InputMode
-							cur.EchoCancellation = cs.EchoCancellation
-							cur.AGC = cs.AGC
-							if cs.NoiseCancelKrisp {
-								cur.NoiseMode = discord.NoiseModeKrisp
-							} else if cs.NoiseSuppression {
-								cur.NoiseMode = discord.NoiseModeWebRTC
-							} else {
-								cur.NoiseMode = discord.NoiseModeNone
-							}
-							if cs.PTTKey != "" {
-								if _, parseErr := hotkey.ParseBinding(cs.PTTKey); parseErr == nil {
-									cur.HotkeyPTT = cs.PTTKey
-								}
-							}
-							cur.Save()
-							prefs.SetBool(prefVoiceSeededFromDiscord, true)
-							s.ApplyVoicePreferences(cur)
-						})
-					} else {
-						fyne.Do(func() {
-							prefs.SetBool(prefVoiceSeededFromDiscord, true)
-						})
-					}
-				})
-			}
-			s.ApplyVoicePreferences(LoadVoicePreferences())
+			fyne.Do(func() {
+				s.ApplyVoicePreferences(LoadVoicePreferences())
+			})
 		}()
 	}
 }

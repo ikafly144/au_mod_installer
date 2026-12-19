@@ -12,15 +12,21 @@ import (
 )
 
 const (
-	evalInterval         = 50 * time.Millisecond // 20Hz audio spatial update
-	uiNotifyInterval     = 100 * time.Millisecond
-	ipcStaleThreshold    = 3 * time.Second
-	joinSettleDelay      = 350 * time.Millisecond
-	joinMaxWaitDelay     = 1500 * time.Millisecond
-	memberMetaDebounce   = 1500 * time.Millisecond
-	hostConfigDebounce   = 2000 * time.Millisecond
-	disconnectGraceDelay = 3000 * time.Millisecond
-	rateLimitBackoff     = 2 * time.Minute
+	evalInterval            = 50 * time.Millisecond // 20Hz audio spatial update
+	uiNotifyInterval        = 100 * time.Millisecond
+	ipcStaleThreshold       = 3 * time.Second
+	joinSettleDelay         = 350 * time.Millisecond
+	joinMaxWaitDelay        = 1500 * time.Millisecond
+	memberMetaDebounce      = 1500 * time.Millisecond
+	hostConfigDebounce      = 2000 * time.Millisecond
+	disconnectGraceDelay    = 3000 * time.Millisecond
+	rateLimitBackoff        = 2 * time.Minute
+	joiningTimeout          = 15 * time.Second
+	callRetryInitialBackoff = 2 * time.Second
+	callRetryMaxBackoff     = 15 * time.Second
+	callStartGraceDelay     = 3 * time.Second
+	maxConsecutiveCallFails = 3
+	missingLobbySnapTimeout = 3 * time.Second
 )
 
 // Controller coordinates Among Us game state, Discord lobby synchronization,
@@ -32,11 +38,11 @@ type Controller struct {
 
 	mu sync.Mutex
 
-	enabled     bool
-	autoJoin    bool
-	spatialMode SpatialMode
-	userPrefs   UserAudioPrefs
-	defaultCfg  RoomConfig
+	enabled       bool
+	autoJoin      bool
+	stereoEnabled bool
+	userPrefs     UserAudioPrefs
+	defaultCfg    RoomConfig
 
 	// Game / IPC state
 	ipcConnected   bool
@@ -45,11 +51,17 @@ type Controller struct {
 	legacyRoom     *legacyRoomInfo
 
 	// Active Discord lobby / call state
+	sessionGen         uint64
 	currentSecret      string
 	joiningSecret      string
+	joiningStartedAt   time.Time
 	activeLobbyID      uint64
 	manualDisconnected bool
 	callStartedLobbyID uint64
+	callStartedAt      time.Time
+	callRetryAt        time.Time
+	callFailCount      int
+	missingSnapSince   time.Time
 	lastSentMemberMeta map[string]string
 	lastSentHostCfg    *RoomConfig
 
@@ -82,10 +94,13 @@ type Controller struct {
 	nextListenerID   int
 	lastUINotifyTime time.Time
 
-	lobbyCbID int
-	voiceCbID int
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	lobbyCbID        int
+	lobbyDeletedCbID int
+	voiceCbID        int
+	reconcileCh      chan struct{}
+	forceReconcile   bool
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
 }
 
 type legacyRoomInfo struct {
@@ -102,14 +117,14 @@ type legacyRoomInfo struct {
 // NewController constructs a proximity voice Controller and starts its 20Hz evaluation loop.
 func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 	c := &Controller{
-		lobby:        lobby,
-		voice:        voice,
-		mapper:       NewPlayerMapper(),
-		enabled:      true,
-		autoJoin:     true,
-		spatialMode:  SpatialModeVolumeOnly,
-		defaultCfg:   DefaultRoomConfig(),
-		activeConfig: DefaultRoomConfig(),
+		lobby:         lobby,
+		voice:         voice,
+		mapper:        NewPlayerMapper(),
+		enabled:       true,
+		autoJoin:      true,
+		stereoEnabled: true,
+		defaultCfg:    DefaultRoomConfig(),
+		activeConfig:  DefaultRoomConfig(),
 		userPrefs: UserAudioPrefs{
 			ParticipantVolumes: make(map[uint64]float32),
 			LocalMuted:         make(map[uint64]bool),
@@ -117,6 +132,7 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 		prevTargets:         make(map[uint64]ParticipantAudioTarget),
 		revealedDeadPlayers: make(map[int]bool),
 		listeners:           make(map[int]func(ViewState)),
+		reconcileCh:         make(chan struct{}, 1),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -131,6 +147,7 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 				c.notifyUI(true)
 			}
 		})
+		c.lobbyDeletedCbID = lobby.AddLobbyDeletedCallback(c.onLobbyDeleted)
 	}
 	if voice != nil {
 		c.voiceCbID = voice.AddCallStateChangedCallback(func() {
@@ -152,6 +169,9 @@ func (c *Controller) Close() {
 	c.wg.Wait()
 	if c.lobby != nil && c.lobbyCbID != 0 {
 		c.lobby.RemoveLobbyChangedCallback(c.lobbyCbID)
+	}
+	if c.lobby != nil && c.lobbyDeletedCbID != 0 {
+		c.lobby.RemoveLobbyDeletedCallback(c.lobbyDeletedCbID)
 	}
 	if c.voice != nil && c.voiceCbID != 0 {
 		c.voice.RemoveCallStateChangedCallback(c.voiceCbID)
@@ -207,38 +227,38 @@ func (c *Controller) SetAutoJoin(autoJoin bool) {
 	c.notifyUI(true)
 }
 
-// SetSpatialMode updates the active spatialization backend mode.
-// If currently in a voice call, it smoothly restarts the call with the new mode.
-func (c *Controller) SetSpatialMode(mode SpatialMode) {
-	if mode != SpatialModeStereoDSP {
-		mode = SpatialModeVolumeOnly
-	}
+// SetStereoEnabled enables or disables left/right stereo panning without restarting the call.
+// Distance attenuation and muffling filters remain active when disabled.
+func (c *Controller) SetStereoEnabled(enabled bool) {
 	c.mu.Lock()
-	if c.spatialMode == mode {
+	if c.stereoEnabled == enabled {
 		c.mu.Unlock()
 		return
 	}
-	c.spatialMode = mode
-	activeLobby := c.activeLobbyID
-	callLobby := c.callStartedLobbyID
-	if callLobby != 0 {
-		c.callStartedLobbyID = 0
-	}
+	c.stereoEnabled = enabled
 	c.mu.Unlock()
-
-	if c.voice != nil && callLobby != 0 && activeLobby == callLobby {
-		_ = c.voice.EndCall(callLobby)
-		if err := c.voice.StartCall(activeLobby, mode); err != nil {
-			c.mu.Lock()
-			c.lastError = err.Error()
-			c.mu.Unlock()
-		} else {
-			c.mu.Lock()
-			c.callStartedLobbyID = activeLobby
-			c.mu.Unlock()
-		}
-	}
 	c.notifyUI(true)
+}
+
+func (c *Controller) inGameRoomLocked() bool {
+	if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
+		return true
+	}
+	if c.legacyRoom != nil && c.legacyRoom.Connected && strings.TrimSpace(c.legacyRoom.LobbyCode) != "" {
+		return true
+	}
+	return false
+}
+
+func (c *Controller) isLocalHostLocked() bool {
+	if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
+		s := c.lastSnapshot
+		return s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
+	}
+	if c.legacyRoom != nil && c.legacyRoom.Connected && strings.TrimSpace(c.legacyRoom.LobbyCode) != "" {
+		return c.legacyRoom.IsHost
+	}
+	return false
 }
 
 // SetDefaultHostConfig updates the local user's preferred RoomConfig used when hosting.
@@ -246,8 +266,17 @@ func (c *Controller) SetDefaultHostConfig(cfg RoomConfig) {
 	clean := cfg.Sanitize()
 	c.mu.Lock()
 	c.defaultCfg = clean
-	if c.activeLobbyID == 0 || !c.isLocalHost {
+	if c.activeLobbyID == 0 {
+		if !c.inGameRoomLocked() || c.isLocalHostLocked() {
+			c.activeConfig = clean
+		} else {
+			c.activeConfig = DefaultRoomConfig()
+		}
+	} else if c.isLocalHost {
 		c.activeConfig = clean
+		cfgCopy := clean
+		c.pendingHostCfg = &cfgCopy
+		c.hostConfigDirtyAt = time.Now()
 	}
 	c.mu.Unlock()
 	c.notifyUI(true)
@@ -429,14 +458,57 @@ func (c *Controller) OnGameExited() {
 	c.notifyUI(true)
 }
 
+func (c *Controller) wakeRunLoop(force bool) {
+	if force {
+		c.mu.Lock()
+		c.forceReconcile = true
+		c.mu.Unlock()
+	}
+	select {
+	case c.reconcileCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Controller) onLobbyDeleted(lobbyID uint64) {
+	c.mu.Lock()
+	if c.activeLobbyID == 0 || c.activeLobbyID != lobbyID {
+		c.mu.Unlock()
+		return
+	}
+	c.sessionGen++
+	c.activeLobbyID = 0
+	c.callStartedLobbyID = 0
+	c.callStartedAt = time.Time{}
+	c.callRetryAt = time.Time{}
+	c.callFailCount = 0
+	c.missingSnapSince = time.Time{}
+	c.cachedSnapshot = nil
+	c.lastSentMemberMeta = nil
+	c.lastSentHostCfg = nil
+	c.prevTargets = make(map[uint64]ParticipantAudioTarget)
+	c.mu.Unlock()
+
+	if c.voice != nil {
+		go func() {
+			_ = c.voice.EndCall(lobbyID)
+		}()
+	}
+	c.wakeRunLoop(false)
+	c.notifyUI(true)
+}
+
 // ManualJoin manually joins (or rejoins) the Discord proximity lobby/call for the current room.
 func (c *Controller) ManualJoin() {
 	c.mu.Lock()
 	c.manualDisconnected = false
 	c.rateLimitUntil = time.Time{}
+	c.callRetryAt = time.Time{}
+	c.callFailCount = 0
 	c.lastError = ""
+	c.missingSnapSince = time.Time{}
 	c.mu.Unlock()
-	c.reconcileMembership(time.Now(), true)
+	c.wakeRunLoop(true)
 	c.notifyUI(true)
 }
 
@@ -445,6 +517,9 @@ func (c *Controller) ManualJoin() {
 func (c *Controller) ManualLeave() {
 	c.mu.Lock()
 	c.manualDisconnected = true
+	c.lastError = ""
+	c.callRetryAt = time.Time{}
+	c.callFailCount = 0
 	c.mu.Unlock()
 	c.leaveActiveLobbyAndCall()
 	c.notifyUI(true)
@@ -463,8 +538,26 @@ func (c *Controller) runLoop(ctx context.Context) {
 			c.reconcileMembership(now, false)
 			c.evaluateStep(now)
 			c.notifyUI(false)
+		case <-c.reconcileCh:
+			c.mu.Lock()
+			force := c.forceReconcile
+			c.forceReconcile = false
+			c.mu.Unlock()
+			now := time.Now()
+			c.reconcileMembership(now, force)
+			c.evaluateStep(now)
+			c.notifyUI(true)
 		}
 	}
+}
+
+func callRetryBackoff(failCount int) time.Duration {
+	if failCount <= 1 {
+		return callRetryInitialBackoff
+	}
+	shift := min(failCount-1, 3)
+	delay := callRetryInitialBackoff << shift
+	return min(delay, callRetryMaxBackoff)
 }
 
 func (c *Controller) reconcileMembership(now time.Time, force bool) {
@@ -473,6 +566,11 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	}
 
 	c.mu.Lock()
+	if c.joiningSecret != "" && !c.joiningStartedAt.IsZero() && now.Sub(c.joiningStartedAt) >= joiningTimeout {
+		c.joiningSecret = ""
+		c.joiningStartedAt = time.Time{}
+		c.lastError = "lobby join timed out"
+	}
 	enabled := c.enabled
 	autoJoin := c.autoJoin
 	manualDisc := c.manualDisconnected
@@ -558,9 +656,10 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			return
 		}
 		c.joiningSecret = secret
+		c.joiningStartedAt = now
 		c.currentSecret = secret
 		c.lastError = ""
-		mode := c.spatialMode
+		joinGen := c.sessionGen
 		c.mu.Unlock()
 
 		var sentLobbyMeta map[string]string
@@ -572,6 +671,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			c.mu.Lock()
 			if c.joiningSecret == secret {
 				c.joiningSecret = ""
+				c.joiningStartedAt = time.Time{}
 			}
 			if err != nil {
 				c.lastError = err.Error()
@@ -582,7 +682,18 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 				c.notifyUI(true)
 				return
 			}
+			if c.sessionGen != joinGen || !c.enabled || c.manualDisconnected {
+				c.mu.Unlock()
+				c.lobby.LeaveProximityLobby(lobbyID, nil)
+				c.notifyUI(true)
+				return
+			}
 			c.activeLobbyID = lobbyID
+			c.callStartedLobbyID = 0
+			c.callStartedAt = time.Time{}
+			c.callFailCount = 0
+			c.callRetryAt = time.Time{}
+			c.missingSnapSince = time.Time{}
 			c.currentSecret = secret
 			c.lastSentMemberMeta = maps.Clone(memberMeta)
 			if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
@@ -598,36 +709,103 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			if isHost && len(sentLobbyMeta) > 0 {
 				cfg := c.defaultCfg
 				c.lastSentHostCfg = &cfg
+			} else if !isHost {
+				c.activeConfig = DefaultRoomConfig()
 			}
-			shouldStartCall := c.enabled && !c.manualDisconnected
 			c.mu.Unlock()
 
-			if shouldStartCall && c.voice != nil {
-				if callErr := c.voice.StartCall(lobbyID, mode); callErr != nil {
-					c.mu.Lock()
-					c.lastError = callErr.Error()
-					c.mu.Unlock()
-				} else {
-					c.mu.Lock()
-					c.callStartedLobbyID = lobbyID
-					c.mu.Unlock()
-				}
-			}
+			// Wake runLoop so voice.StartCall never executes on the SDK callback thread.
+			c.wakeRunLoop(true)
 			c.notifyUI(true)
 		})
 		return
 	}
 
-	// Ensure voice call is running if we are in the lobby.
+	// Verify the active Discord lobby still exists.
+	if _, snapOK := c.lobby.GetProximityLobbySnapshot(activeLobbyID); snapOK {
+		c.mu.Lock()
+		c.missingSnapSince = time.Time{}
+		c.mu.Unlock()
+	} else {
+		c.mu.Lock()
+		if c.missingSnapSince.IsZero() {
+			c.missingSnapSince = now
+			c.mu.Unlock()
+		} else if now.Sub(c.missingSnapSince) >= missingLobbySnapTimeout {
+			c.mu.Unlock()
+			c.leaveActiveLobbyAndCall()
+			return
+		} else {
+			c.mu.Unlock()
+		}
+	}
+
+	// Ensure voice call is running and recover from disconnected/errored calls.
 	c.mu.Lock()
 	callStarted := c.callStartedLobbyID
-	mode := c.spatialMode
+	callStartedAt := c.callStartedAt
+	callRetryAt := c.callRetryAt
 	c.mu.Unlock()
-	if callStarted != activeLobbyID && c.voice != nil && !manualDisc {
-		if err := c.voice.StartCall(activeLobbyID, mode); err == nil {
+
+	if c.voice != nil && !manualDisc {
+		callStatus := c.voice.GetCallStatus()
+		if callStatus == CallStatusConnected {
 			c.mu.Lock()
-			c.callStartedLobbyID = activeLobbyID
+			c.callFailCount = 0
+			c.callRetryAt = time.Time{}
 			c.mu.Unlock()
+		} else if callStarted == activeLobbyID && callStatus == CallStatusDisconnected {
+			detached := false
+			if dp, ok := c.voice.(VoiceDiagnosticsProvider); ok {
+				diag := dp.DiagnosticInfo()
+				detached = diag.ActiveLobbyID != activeLobbyID
+			}
+			if detached || (!callStartedAt.IsZero() && now.Sub(callStartedAt) >= callStartGraceDelay) {
+				c.mu.Lock()
+				c.callStartedLobbyID = 0
+				c.callStartedAt = time.Time{}
+				c.callFailCount++
+				failCount := c.callFailCount
+				delay := callRetryBackoff(failCount)
+				c.callRetryAt = now.Add(delay)
+				c.mu.Unlock()
+				if failCount >= maxConsecutiveCallFails {
+					c.leaveActiveLobbyAndCall()
+					c.mu.Lock()
+					c.callRetryAt = now.Add(callRetryInitialBackoff)
+					c.mu.Unlock()
+					return
+				}
+				callStarted = 0
+				callRetryAt = now.Add(delay)
+			}
+		}
+
+		if callStarted != activeLobbyID && (force || callRetryAt.IsZero() || !now.Before(callRetryAt)) {
+			if err := c.voice.StartCall(activeLobbyID); err != nil {
+				c.mu.Lock()
+				c.lastError = err.Error()
+				c.callFailCount++
+				failCount := c.callFailCount
+				c.callRetryAt = now.Add(callRetryBackoff(failCount))
+				c.mu.Unlock()
+				if failCount >= maxConsecutiveCallFails {
+					c.leaveActiveLobbyAndCall()
+					c.mu.Lock()
+					c.callRetryAt = now.Add(callRetryInitialBackoff)
+					c.mu.Unlock()
+					return
+				}
+			} else {
+				c.mu.Lock()
+				if c.activeLobbyID == activeLobbyID && !c.manualDisconnected {
+					c.callStartedLobbyID = activeLobbyID
+					c.callStartedAt = time.Now()
+					c.callRetryAt = time.Time{}
+					c.lastError = ""
+				}
+				c.mu.Unlock()
+			}
 		}
 	}
 
@@ -761,10 +939,16 @@ func (c *Controller) leaveActiveLobbyAndCall() {
 	c.mu.Lock()
 	lobbyID := c.activeLobbyID
 	callLobbyID := c.callStartedLobbyID
+	c.sessionGen++
 	c.activeLobbyID = 0
 	c.callStartedLobbyID = 0
+	c.callStartedAt = time.Time{}
+	c.callRetryAt = time.Time{}
+	c.callFailCount = 0
+	c.missingSnapSince = time.Time{}
 	c.currentSecret = ""
 	c.joiningSecret = ""
+	c.joiningStartedAt = time.Time{}
 	c.lastSentMemberMeta = nil
 	c.lastSentHostCfg = nil
 	c.cachedSnapshot = nil
@@ -772,8 +956,12 @@ func (c *Controller) leaveActiveLobbyAndCall() {
 	c.resetGhostVisibilityLocked()
 	c.mu.Unlock()
 
-	if c.voice != nil && callLobbyID != 0 {
-		_ = c.voice.EndCall(callLobbyID)
+	endCallLobbyID := callLobbyID
+	if endCallLobbyID == 0 {
+		endCallLobbyID = lobbyID
+	}
+	if c.voice != nil {
+		_ = c.voice.EndCall(endCallLobbyID)
 	}
 	if c.lobby != nil && lobbyID != 0 {
 		c.lobby.LeaveProximityLobby(lobbyID, nil)
@@ -845,6 +1033,7 @@ func (c *Controller) evaluateStep(now time.Time) {
 	snapAt := c.lastSnapshotAt
 	ipcConn := c.ipcConnected
 	defaultCfg := c.defaultCfg
+	stereoEnabled := c.stereoEnabled
 	prefs := UserAudioPrefs{
 		ParticipantVolumes: maps.Clone(c.userPrefs.ParticipantVolumes),
 		LocalMuted:         maps.Clone(c.userPrefs.LocalMuted),
@@ -881,7 +1070,7 @@ func (c *Controller) evaluateStep(now time.Time) {
 		c.mu.Unlock()
 	}
 
-	activeCfg := defaultCfg
+	activeCfg := DefaultRoomConfig()
 	hostVerified := false
 	if isLocalHost {
 		activeCfg = defaultCfg
@@ -922,6 +1111,14 @@ func (c *Controller) evaluateStep(now time.Time) {
 	}
 
 	targets := Evaluate(evalSnap, localUID, voiceParticipants, c.mapper, activeCfg, prefs, prev)
+	if !stereoEnabled {
+		for uid, target := range targets {
+			if target.Pan != 0 {
+				target.Pan = 0
+				targets[uid] = target
+			}
+		}
+	}
 	c.voice.ApplyTargets(targets)
 
 	c.mu.Lock()
@@ -939,14 +1136,18 @@ func (c *Controller) SnapshotViewState() ViewState {
 	c.mu.Lock()
 	enabled := c.enabled
 	autoJoin := c.autoJoin
-	spatialMode := c.spatialMode
+	stereoEnabled := c.stereoEnabled
 	ipcConnected := c.ipcConnected
 	snap := c.lastSnapshot
 	snapAt := c.lastSnapshotAt
 	legacy := c.legacyRoom
 	lobbyID := c.activeLobbyID
+	joiningSecret := c.joiningSecret
+	callStartedLobbyID := c.callStartedLobbyID
+	manualDisconnected := c.manualDisconnected
 	isHost := c.isLocalHost
 	hostVerified := c.hostVerified
+	defaultCfg := c.defaultCfg
 	activeCfg := c.activeConfig
 	rateLimitUntil := c.rateLimitUntil
 	lastErr := c.lastError
@@ -955,6 +1156,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	lobbySnap := c.cachedSnapshot
 	targets := maps.Clone(c.prevTargets)
 	revealedDead := maps.Clone(c.revealedDeadPlayers)
+	inGameHost := c.isLocalHostLocked()
 	prefs := UserAudioPrefs{
 		ParticipantVolumes: maps.Clone(c.userPrefs.ParticipantVolumes),
 		LocalMuted:         maps.Clone(c.userPrefs.LocalMuted),
@@ -964,7 +1166,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	vs := ViewState{
 		Enabled:        enabled,
 		AutoJoin:       autoJoin,
-		SpatialMode:    spatialMode,
+		StereoEnabled:  stereoEnabled,
 		IPCConnected:   ipcConnected,
 		IPCStale:       ipcConnected && snap != nil && now.Sub(snapAt) > ipcStaleThreshold,
 		LobbyID:        lobbyID,
@@ -996,6 +1198,18 @@ func (c *Controller) SnapshotViewState() ViewState {
 			vs.Phase = PhaseLobby
 		}
 	}
+	if lobbyID == 0 {
+		if vs.InGameRoom {
+			vs.IsHost = inGameHost
+			if inGameHost {
+				vs.ActiveConfig = defaultCfg
+			} else {
+				vs.ActiveConfig = DefaultRoomConfig()
+			}
+		} else {
+			vs.ActiveConfig = defaultCfg
+		}
+	}
 
 	var speaking map[uint64]bool
 	var callParticipants []uint64
@@ -1016,6 +1230,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	} else {
 		vs.CallStatus = CallStatusDisconnected
 	}
+	vs.Joining = (joiningSecret != "") || (lobbyID != 0 && callStartedLobbyID == 0 && !manualDisconnected && enabled && vs.CallStatus == CallStatusDisconnected && !vs.RateLimited)
 
 	var localUID uint64
 	if c.lobby != nil && c.lobby.IsLoggedIn() {
@@ -1206,7 +1421,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 	c.mu.Lock()
 	enabled := c.enabled
 	autoJoin := c.autoJoin
-	spatialMode := c.spatialMode
+	stereoEnabled := c.stereoEnabled
 	ipcConnected := c.ipcConnected
 	snap := c.lastSnapshot
 	snapAt := c.lastSnapshotAt
@@ -1227,6 +1442,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 		GeneratedAt:    now,
 		Enabled:        enabled,
 		AutoJoin:       autoJoin,
+		StereoEnabled:  stereoEnabled,
 		ActiveLobbyID:  lobbyID,
 		HostVerified:   hostVerified,
 		IsHost:         isHost,
@@ -1240,8 +1456,7 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 		MapID:          -1,
 		LocalPlayerID:  -1,
 		Voice: VoiceDiagnostics{
-			SpatialMode: spatialMode,
-			PTTActive:   pttActive,
+			PTTActive: pttActive,
 		},
 	}
 

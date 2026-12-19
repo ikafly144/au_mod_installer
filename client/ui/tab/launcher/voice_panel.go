@@ -64,7 +64,10 @@ type voiceBarSnapshot struct {
 	muteIcon       fyne.Resource
 	muteImportance widget.Importance
 	deafText       string
+	deafIcon       fyne.Resource
 	deafImportance widget.Importance
+	debugInit      bool
+	debugVisible   bool
 	roomConfigText string
 	unlinkedText   string
 }
@@ -302,8 +305,8 @@ func (vp *voicePanel) build() {
 	vp.joinLeaveBtn = widget.NewButton(lang.LocalizeKey("voice.action.join", "Join VC"), vp.onJoinLeave)
 	vp.joinLeaveBtn.Importance = widget.MediumImportance
 
-	vp.muteBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.action.mute", "Mute"), theme.VolumeUpIcon(), vp.onToggleMute)
-	vp.deafBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.action.deafen", "Deafen"), theme.MediaMusicIcon(), vp.onToggleDeafen)
+	vp.muteBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.action.mute", "Mute"), voiceMicIcon, vp.onToggleMute)
+	vp.deafBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.action.deafen", "Deafen"), voiceHeadphonesIcon, vp.onToggleDeafen)
 	vp.expandBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.action.details", "Details"), theme.MoveUpIcon(), func() {
 		vp.mu.Lock()
 		next := !vp.expanded
@@ -319,6 +322,7 @@ func (vp *voicePanel) build() {
 		uicommon.ShowVoiceDebugDialog(vp.launcher.state)
 	})
 	vp.debugBtn.Importance = widget.LowImportance
+	vp.debugBtn.Hide()
 
 	vp.roomConfigBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.room_config.button", "Room Rules"), theme.SettingsIcon(), vp.showRoomConfigDialog)
 	vp.roomConfigBtn.Importance = widget.LowImportance
@@ -430,7 +434,7 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 		} else {
 			statusText = phaseLabel
 		}
-	case vs.CallStatus == proximity.CallStatusJoining || vs.CallStatus == proximity.CallStatusConnecting || vs.CallStatus == proximity.CallStatusReconnecting:
+	case vs.Joining || vs.CallStatus == proximity.CallStatusJoining || vs.CallStatus == proximity.CallStatusConnecting || vs.CallStatus == proximity.CallStatusReconnecting:
 		dotColor = voiceStatusConnectingColor
 		statusText = lang.LocalizeKey("voice.status.connecting", "Proximity VC: Connecting...")
 	case vs.InGameRoom:
@@ -483,7 +487,7 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 	var joinText string
 	var joinImportance widget.Importance
 	var joinEnabled bool
-	if vs.LobbyID != 0 || vs.CallStatus != proximity.CallStatusDisconnected {
+	if vs.LobbyID != 0 || vs.Joining || vs.CallStatus != proximity.CallStatusDisconnected {
 		joinText = lang.LocalizeKey("voice.action.leave", "Leave VC")
 		joinImportance = widget.DangerImportance
 		joinEnabled = true
@@ -515,11 +519,11 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 	var muteImportance widget.Importance
 	if vs.SelfMuted {
 		muteText = lang.LocalizeKey("voice.action.unmute", "Unmute")
-		muteIcon = theme.VolumeMuteIcon()
+		muteIcon = voiceMicOffIcon
 		muteImportance = widget.DangerImportance
 	} else {
 		muteText = lang.LocalizeKey("voice.action.mute", "Mute")
-		muteIcon = theme.VolumeUpIcon()
+		muteIcon = voiceMicIcon
 		muteImportance = widget.MediumImportance
 	}
 	if vp.barState.muteText != muteText || vp.barState.muteIcon != muteIcon || vp.barState.muteImportance != muteImportance {
@@ -533,20 +537,39 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 	}
 
 	var deafText string
+	var deafIcon fyne.Resource
 	var deafImportance widget.Importance
 	if vs.SelfDeafened {
 		deafText = lang.LocalizeKey("voice.action.undeafen", "Undeafen")
+		deafIcon = voiceHeadphonesOffIcon
 		deafImportance = widget.DangerImportance
 	} else {
 		deafText = lang.LocalizeKey("voice.action.deafen", "Deafen")
+		deafIcon = voiceHeadphonesIcon
 		deafImportance = widget.MediumImportance
 	}
-	if vp.barState.deafText != deafText || vp.barState.deafImportance != deafImportance {
+	if vp.barState.deafText != deafText || vp.barState.deafIcon != deafIcon || vp.barState.deafImportance != deafImportance {
 		vp.deafBtn.SetText(deafText)
+		vp.deafBtn.SetIcon(deafIcon)
 		vp.deafBtn.Importance = deafImportance
 		vp.deafBtn.Refresh()
 		vp.barState.deafText = deafText
+		vp.barState.deafIcon = deafIcon
 		vp.barState.deafImportance = deafImportance
+	}
+
+	showDebug := vs.ActiveConfig.DebugMode
+	if !vp.barState.debugInit || vp.barState.debugVisible != showDebug {
+		if showDebug {
+			vp.debugBtn.Show()
+		} else {
+			vp.debugBtn.Hide()
+		}
+		if vp.drawerBox != nil {
+			vp.drawerBox.Refresh()
+		}
+		vp.barState.debugInit = true
+		vp.barState.debugVisible = showDebug
 	}
 
 	roomConfigText := lang.LocalizeKey("voice.room_config.button_view", "View Room Rules")
@@ -681,7 +704,7 @@ func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
 
 	card.remoteDeafBadge = newCrewCornerBadge(
 		voiceBadgeRemoteDeafColor,
-		theme.MediaMusicIcon(),
+		voiceHeadphonesOffIcon,
 		voiceGridBadgeInset,
 		voiceGridBadgeInset,
 	)
@@ -689,7 +712,7 @@ func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
 
 	card.remoteMuteBadge = newCrewCornerBadge(
 		voiceBadgeRemoteMuteColor,
-		theme.VolumeMuteIcon(),
+		voiceMicOffIcon,
 		voiceGridBadgeInset,
 		voiceGridBadgeInset,
 	)
@@ -1159,12 +1182,15 @@ func (vp *voicePanel) showRoomConfigDialog() {
 	introMuteCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.mute_intro", "Mute During Role Intro"), nil)
 	introMuteCheck.SetChecked(cfg.MuteDuringIntro)
 
+	debugModeCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.debug_mode", "Enable Debug Features"), nil)
+	debugModeCheck.SetChecked(cfg.DebugMode)
+
 	if !isHost {
 		for _, s := range []*voiceDialogSlider{maxDistSlider, minDistSlider, rolloffSlider, wallAttenSlider, camVolSlider, ghostsVolSlider} {
 			s.slider.Disable()
 		}
 		curveSelect.Disable()
-		for _, c := range []*widget.Check{wallsCheck, commsCheck, muteVentCheck, hearVentCheck, camsCheck, ghostsHearCheck, ghostsProxCheck, introMuteCheck} {
+		for _, c := range []*widget.Check{wallsCheck, commsCheck, muteVentCheck, hearVentCheck, camsCheck, ghostsHearCheck, ghostsProxCheck, introMuteCheck, debugModeCheck} {
 			c.Disable()
 		}
 	}
@@ -1185,6 +1211,7 @@ func (vp *voicePanel) showRoomConfigDialog() {
 		ghostsProxCheck,
 		newVoiceDialogField(lang.LocalizeKey("voice.rule.ghost_vol", "Ghost Hearing Volume"), ghostsVolSlider.row),
 		introMuteCheck,
+		debugModeCheck,
 	))
 	form.SetMinSize(fyne.NewSize(380, 420))
 
@@ -1228,6 +1255,7 @@ func (vp *voicePanel) showRoomConfigDialog() {
 			next.GhostsHearLivingProximity = ghostsProxCheck.Checked
 			next.GhostsHearLivingVolume = float32(ghostsVolSlider.slider.Value)
 			next.MuteDuringIntro = introMuteCheck.Checked
+			next.DebugMode = debugModeCheck.Checked
 			next = next.Sanitize()
 
 			if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
@@ -1297,7 +1325,7 @@ func (vp *voicePanel) onJoinLeave() {
 	vp.mu.Lock()
 	vs := vp.latestState
 	vp.mu.Unlock()
-	if vs.LobbyID != 0 || vs.CallStatus != proximity.CallStatusDisconnected {
+	if vs.LobbyID != 0 || vs.Joining || vs.CallStatus != proximity.CallStatusDisconnected {
 		vp.launcher.state.Core.Proximity.ManualLeave()
 	} else {
 		vp.launcher.state.Core.Proximity.ManualJoin()

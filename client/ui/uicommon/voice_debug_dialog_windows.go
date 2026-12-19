@@ -76,8 +76,24 @@ func ShowVoiceDebugDialog(state *State) {
 
 	var latestTextMu sync.Mutex
 	var latestText string
+	var d *dialog.CustomDialog
 
-	updateText := func(forceDevices bool) {
+	isDebugAllowed := func() bool {
+		if state.Core == nil || state.Core.Proximity == nil {
+			return false
+		}
+		return state.Core.Proximity.SnapshotViewState().ActiveConfig.DebugMode
+	}
+
+	updateText := func(forceDevices bool) bool {
+		if !isDebugAllowed() {
+			if d != nil {
+				fyne.Do(func() {
+					d.Hide()
+				})
+			}
+			return false
+		}
 		fetchDevices(forceDevices)
 		report := buildVoiceDiagnosticReport(state, devCache)
 		latestTextMu.Lock()
@@ -86,6 +102,7 @@ func ShowVoiceDebugDialog(state *State) {
 		fyne.Do(func() {
 			textLabel.SetText(report)
 		})
+		return true
 	}
 
 	copyLabel := lang.LocalizeKey("voice.debug.copy", "Copy Diagnostics")
@@ -118,7 +135,7 @@ func ShowVoiceDebugDialog(state *State) {
 	toolbar := container.NewHBox(refreshBtn, copyBtn)
 	body := container.NewBorder(toolbar, nil, nil, nil, scroll)
 
-	d := dialog.NewCustom(
+	d = dialog.NewCustom(
 		lang.LocalizeKey("voice.debug.title", "Voice Diagnostics"),
 		lang.LocalizeKey("common.close", "Close"),
 		body,
@@ -130,7 +147,10 @@ func ShowVoiceDebugDialog(state *State) {
 		cancel()
 	})
 
-	updateText(true)
+	if !updateText(true) {
+		cancel()
+		return
+	}
 	d.Show()
 
 	go func() {
@@ -141,7 +161,9 @@ func ShowVoiceDebugDialog(state *State) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				updateText(false)
+				if !updateText(false) {
+					return
+				}
 			}
 		}
 	}()
@@ -183,7 +205,7 @@ func buildVoiceDiagnosticReport(state *State, devCache *cachedAudioDevices) stri
 	v := diag.Voice
 	fmt.Fprintf(&b, "CallStatus: %s (%d)  ActiveLobbyID: %d  ChannelID: %d\n", emptyDash(v.StatusName), v.RawStatus, v.ActiveLobbyID, v.ChannelID)
 	fmt.Fprintf(&b, "CallError: %d (%s)  Detail: %d  LastError: %s\n", v.LastCallError, emptyDash(v.LastCallErrorStr), v.LastCallErrorCode, emptyDash(v.LastError))
-	fmt.Fprintf(&b, "SpatialMode: %s  InputMode: %s\n", emptyDash(string(v.SpatialMode)), emptyDash(string(v.InputMode)))
+	fmt.Fprintf(&b, "AudioPipeline: DSP  StereoPan: %t  InputMode: %s\n", diag.StereoEnabled, emptyDash(string(v.InputMode)))
 	fmt.Fprintf(&b, "VADAuto: %t  VADThreshold: %.1f dB  PTTDelay: %d ms  PTTActive: %t\n", v.VADAuto, v.VADThresholdDB, v.PTTReleaseDelayMs, v.PTTActive)
 	fmt.Fprintf(&b, "SelfMute: %t  SelfDeaf: %t  NoAudioInput: %t\n", v.SelfMute, v.SelfDeaf, diag.NoAudioInput)
 	if devCache != nil {

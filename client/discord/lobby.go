@@ -3,12 +3,16 @@ package discord
 import (
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
+	"time"
 
 	discord "github.com/ikafly144/discord_social_sdk"
 
 	"github.com/ikafly144/au_mod_installer/client/proximity"
 )
+
+const leaveLobbyWaitTimeout = 2 * time.Second
 
 var _ proximity.LobbyBackend = (*DiscordService)(nil)
 
@@ -56,30 +60,50 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 		return
 	}
 
-	lobbyProps, cleanupLobby := discord.PropertiesFromMap(lobbyMeta)
-	defer cleanupLobby()
-	memberProps, cleanupMember := discord.PropertiesFromMap(memberMeta)
-	defer cleanupMember()
+	doJoin := func() {
+		lobbyProps, cleanupLobby := discord.PropertiesFromMap(lobbyMeta)
+		defer cleanupLobby()
+		memberProps, cleanupMember := discord.PropertiesFromMap(memberMeta)
+		defer cleanupMember()
 
-	s.client.CreateOrJoinLobbyWithMetadata(secret, lobbyProps, memberProps, func(result *discord.ClientResult, lobbyID uint64) {
-		if result == nil || !result.Successful() {
-			err := clientResultError("create/join lobby", result)
-			slog.Warn("Failed to create/join proximity Discord lobby", "error", err)
-			if cb != nil {
-				cb(0, err)
+		s.client.CreateOrJoinLobbyWithMetadata(secret, lobbyProps, memberProps, func(result *discord.ClientResult, lobbyID uint64) {
+			if result == nil || !result.Successful() {
+				err := clientResultError("create/join lobby", result)
+				slog.Warn("Failed to create/join proximity Discord lobby", "error", err)
+				if cb != nil {
+					cb(0, err)
+				}
+				return
 			}
-			return
-		}
-		s.lobbyMu.Lock()
-		s.activeLobbyID = lobbyID
-		s.activeLobbySecret = secret
-		s.lobbyMu.Unlock()
+			s.lobbyMu.Lock()
+			s.activeLobbyID = lobbyID
+			s.activeLobbySecret = secret
+			s.lobbyMu.Unlock()
 
-		slog.Info("Joined proximity Discord lobby", "lobbyID", lobbyID)
-		if cb != nil {
-			cb(lobbyID, nil)
-		}
-	})
+			slog.Info("Joined proximity Discord lobby", "lobbyID", lobbyID)
+			if cb != nil {
+				cb(lobbyID, nil)
+			}
+		})
+	}
+
+	s.lobbyMu.RLock()
+	prevLeave := s.leavingLobbyDone
+	s.lobbyMu.RUnlock()
+	if prevLeave != nil {
+		lobbyMeta = maps.Clone(lobbyMeta)
+		memberMeta = maps.Clone(memberMeta)
+		go func() {
+			select {
+			case <-prevLeave:
+			case <-time.After(leaveLobbyWaitTimeout):
+				slog.Warn("Timed out waiting for LeaveLobby before CreateOrJoinLobby")
+			}
+			doJoin()
+		}()
+		return
+	}
+	doJoin()
 }
 
 func (s *DiscordService) UpdateProximityLobbyMetadata(lobbyID uint64, secret string, lobbyMeta, memberMeta map[string]string, cb func(err error)) {
@@ -130,16 +154,19 @@ func (s *DiscordService) LeaveProximityLobby(lobbyID uint64, cb func(err error))
 		s.activeLobbyID = 0
 		s.activeLobbySecret = ""
 	}
-	s.lobbyMu.Unlock()
-
 	if lobbyID == 0 {
+		s.lobbyMu.Unlock()
 		if cb != nil {
 			cb(nil)
 		}
 		return
 	}
+	done := make(chan struct{})
+	s.leavingLobbyDone = done
+	s.lobbyMu.Unlock()
 
 	s.client.LeaveLobby(lobbyID, func(result *discord.ClientResult) {
+		defer close(done)
 		if result == nil || !result.Successful() {
 			err := clientResultError("leave lobby", result)
 			slog.Warn("Failed to leave proximity Discord lobby", "lobbyID", lobbyID, "error", err)
@@ -319,4 +346,25 @@ func (s *DiscordService) RemoveLobbyChangedCallback(id int) {
 	s.lobbyMu.Lock()
 	defer s.lobbyMu.Unlock()
 	delete(s.lobbyChangedCallbacks, id)
+}
+
+func (s *DiscordService) AddLobbyDeletedCallback(cb func(lobbyID uint64)) int {
+	if cb == nil {
+		return 0
+	}
+	s.lobbyMu.Lock()
+	defer s.lobbyMu.Unlock()
+	s.nextLobbyDeletedCallbackID++
+	id := s.nextLobbyDeletedCallbackID
+	s.lobbyDeletedCallbacks[id] = cb
+	return id
+}
+
+func (s *DiscordService) RemoveLobbyDeletedCallback(id int) {
+	if id == 0 {
+		return
+	}
+	s.lobbyMu.Lock()
+	defer s.lobbyMu.Unlock()
+	delete(s.lobbyDeletedCallbacks, id)
 }

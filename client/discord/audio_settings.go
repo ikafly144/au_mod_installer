@@ -4,8 +4,6 @@ import (
 	"log/slog"
 
 	discord "github.com/ikafly144/discord_social_sdk"
-
-	"github.com/ikafly144/au_mod_installer/client/proximity"
 )
 
 type AudioDeviceInfo struct {
@@ -22,19 +20,6 @@ const (
 	NoiseModeNone   NoiseReductionMode = "none"
 )
 
-type ClientVoiceSettings struct {
-	SelfMute         bool
-	SelfDeaf         bool
-	InputMode        proximity.AudioInputMode
-	PTTKey           string
-	InputVolume      float32
-	OutputVolume     float32
-	AGC              bool
-	EchoCancellation bool
-	NoiseSuppression bool
-	NoiseCancelKrisp bool
-}
-
 func convertAndDropAudioDevices(raw []discord.AudioDevice) []AudioDeviceInfo {
 	out := make([]AudioDeviceInfo, 0, len(raw))
 	for i := range raw {
@@ -47,25 +32,6 @@ func convertAndDropAudioDevices(raw []discord.AudioDevice) []AudioDeviceInfo {
 		dev.Drop()
 	}
 	return out
-}
-
-func convertVoiceSettings(s *discord.VoiceSettings) ClientVoiceSettings {
-	mode := proximity.InputModeVAD
-	if s.InputMode() == discord.VoiceInputModeTypePushToTalk {
-		mode = proximity.InputModePTT
-	}
-	return ClientVoiceSettings{
-		SelfMute:         s.SelfMute(),
-		SelfDeaf:         s.SelfDeaf(),
-		InputMode:        mode,
-		PTTKey:           s.PttKey(),
-		InputVolume:      s.InputVolume(),
-		OutputVolume:     s.OutputVolume(),
-		AGC:              s.AutomaticGainControl(),
-		EchoCancellation: s.EchoCancellation(),
-		NoiseSuppression: s.NoiseSuppression(),
-		NoiseCancelKrisp: s.NoiseCancellation(),
-	}
 }
 
 func (s *DiscordService) GetInputDevices(cb func([]AudioDeviceInfo)) {
@@ -256,28 +222,6 @@ func (s *DiscordService) SetNoAudioInputMonitoring(enabled bool, thresholdDB flo
 	s.client.SetNoAudioInputThreshold(thresholdDB)
 }
 
-func (s *DiscordService) FetchDiscordClientVoiceSettings(cb func(*ClientVoiceSettings, error)) {
-	if s.client == nil {
-		if cb != nil {
-			cb(nil, ErrNotLoggedIn)
-		}
-		return
-	}
-	s.client.GetVoiceSettings(func(res *discord.ClientResult, settings *discord.VoiceSettings) {
-		if res == nil || !res.Successful() || settings == nil {
-			err := clientResultError("get voice settings", res)
-			if cb != nil {
-				cb(nil, err)
-			}
-			return
-		}
-		snap := convertVoiceSettings(settings)
-		if cb != nil {
-			cb(&snap, nil)
-		}
-	})
-}
-
 func (s *DiscordService) AddDeviceChangeCallback(cb func(inputs, outputs []AudioDeviceInfo)) int {
 	if cb == nil {
 		return 0
@@ -318,25 +262,4 @@ func (s *DiscordService) RemoveNoAudioInputCallback(id int) {
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
 	delete(s.noAudioInputCallbacks, id)
-}
-
-func (s *DiscordService) AddVoiceSettingsCallback(cb func(ClientVoiceSettings)) int {
-	if cb == nil {
-		return 0
-	}
-	s.audioMu.Lock()
-	defer s.audioMu.Unlock()
-	s.nextVoiceSettingsCbID++
-	id := s.nextVoiceSettingsCbID
-	s.voiceSettingsCallbacks[id] = cb
-	return id
-}
-
-func (s *DiscordService) RemoveVoiceSettingsCallback(id int) {
-	if id == 0 {
-		return
-	}
-	s.audioMu.Lock()
-	defer s.audioMu.Unlock()
-	delete(s.voiceSettingsCallbacks, id)
 }

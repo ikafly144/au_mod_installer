@@ -1,6 +1,7 @@
 package proximity
 
 import (
+	"errors"
 	"maps"
 	"sync"
 	"testing"
@@ -11,19 +12,23 @@ import (
 )
 
 type mockLobbyBackend struct {
-	mu           sync.Mutex
-	loggedIn     bool
-	notReady     bool
-	uid          uint64
-	joinCount    int
-	updateCount  int
-	leaveCount   int
-	lastSecret   string
-	lastLobby    map[string]string
-	lastMember   map[string]string
-	nextLobbyID  uint64
-	snap         *LobbyStateSnapshot
-	rateLimitErr bool
+	mu            sync.Mutex
+	loggedIn      bool
+	notReady      bool
+	uid           uint64
+	joinCount     int
+	updateCount   int
+	leaveCount    int
+	lastLeftLobby uint64
+	lastSecret    string
+	lastLobby     map[string]string
+	lastMember    map[string]string
+	nextLobbyID   uint64
+	snap          *LobbyStateSnapshot
+	rateLimitErr  bool
+	deletedCb     func(uint64)
+	joinStartedCh chan struct{}
+	joinReleaseCh chan struct{}
 }
 
 func (m *mockLobbyBackend) IsLoggedIn() bool {
@@ -58,6 +63,21 @@ func (m *mockLobbyBackend) CreateOrJoinProximityLobby(secret string, lobbyMeta, 
 	id := m.nextLobbyID
 	if id == 0 {
 		id = 999
+	}
+	startedCh := m.joinStartedCh
+	releaseCh := m.joinReleaseCh
+	if startedCh != nil || releaseCh != nil {
+		m.mu.Unlock()
+		if startedCh != nil {
+			close(startedCh)
+		}
+		go func() {
+			if releaseCh != nil {
+				<-releaseCh
+			}
+			cb(id, nil)
+		}()
+		return
 	}
 	m.snap = &LobbyStateSnapshot{
 		LobbyID:           id,
@@ -94,6 +114,7 @@ func (m *mockLobbyBackend) UpdateProximityLobbyMetadata(lobbyID uint64, secret s
 func (m *mockLobbyBackend) LeaveProximityLobby(lobbyID uint64, cb func(err error)) {
 	m.mu.Lock()
 	m.leaveCount++
+	m.lastLeftLobby = lobbyID
 	m.snap = nil
 	m.mu.Unlock()
 	if cb != nil {
@@ -112,13 +133,33 @@ func (m *mockLobbyBackend) GetProximityLobbySnapshot(lobbyID uint64) (*LobbyStat
 
 func (m *mockLobbyBackend) AddLobbyChangedCallback(cb func(lobbyID uint64)) int { return 1 }
 func (m *mockLobbyBackend) RemoveLobbyChangedCallback(id int)                   {}
+func (m *mockLobbyBackend) AddLobbyDeletedCallback(cb func(lobbyID uint64)) int {
+	m.mu.Lock()
+	m.deletedCb = cb
+	m.mu.Unlock()
+	return 1
+}
+func (m *mockLobbyBackend) RemoveLobbyDeletedCallback(id int) {
+	m.mu.Lock()
+	m.deletedCb = nil
+	m.mu.Unlock()
+}
+func (m *mockLobbyBackend) triggerLobbyDeleted(lobbyID uint64) {
+	m.mu.Lock()
+	cb := m.deletedCb
+	m.snap = nil
+	m.mu.Unlock()
+	if cb != nil {
+		cb(lobbyID)
+	}
+}
 
 type mockVoiceBackend struct {
 	mu           sync.Mutex
 	startedLobby uint64
-	startedMode  SpatialMode
 	startCount   int
 	endCount     int
+	startErr     error
 	status       VoiceCallStatus
 	lastTargets  map[uint64]ParticipantAudioTarget
 	speaking     map[uint64]bool
@@ -126,12 +167,14 @@ type mockVoiceBackend struct {
 	selfDeaf     bool
 }
 
-func (m *mockVoiceBackend) StartCall(lobbyID uint64, mode SpatialMode) error {
+func (m *mockVoiceBackend) StartCall(lobbyID uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.startCount++
+	if m.startErr != nil {
+		return m.startErr
+	}
 	m.startedLobby = lobbyID
-	m.startedMode = mode
 	m.status = CallStatusConnected
 	return nil
 }
@@ -177,7 +220,7 @@ func (m *mockVoiceBackend) GetSpeakingUsers() map[uint64]bool {
 func (m *mockVoiceBackend) AddCallStateChangedCallback(cb func()) int { return 1 }
 func (m *mockVoiceBackend) RemoveCallStateChangedCallback(id int)     {}
 
-func TestControllerLifecycleAndSpatialModeSwitch(t *testing.T) {
+func TestControllerLifecycleAndStereoToggle(t *testing.T) {
 	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 555}
 	voice := &mockVoiceBackend{status: CallStatusDisconnected}
 	ctrl := NewController(lobby, voice)
@@ -196,7 +239,7 @@ func TestControllerLifecycleAndSpatialModeSwitch(t *testing.T) {
 		LocalPlayerID: 0,
 		Players: []PlayerState{
 			{ClientID: 1, PlayerID: 0, Name: "Host", X: 0, Y: 0, IsLocal: true},
-			{ClientID: 2, PlayerID: 1, Name: "Remote", X: 2.0, Y: 0},
+			{ClientID: 2, PlayerID: 1, Name: "Remote", X: 2.0, Y: 0, Occluded: true, OcclusionFactor: 1.0},
 		},
 	}
 	ctrl.OnGameSnapshot(snap)
@@ -208,6 +251,7 @@ func TestControllerLifecycleAndSpatialModeSwitch(t *testing.T) {
 	}, 2*time.Second, 30*time.Millisecond)
 
 	vsNow := ctrl.SnapshotViewState()
+	assert.True(t, vsNow.StereoEnabled)
 	require.Len(t, vsNow.Participants, 2)
 	assert.True(t, vsNow.Participants[0].IsSelf)
 	assert.Equal(t, uint64(100), vsNow.Participants[0].UserID)
@@ -216,19 +260,33 @@ func TestControllerLifecycleAndSpatialModeSwitch(t *testing.T) {
 
 	voice.mu.Lock()
 	assert.Equal(t, 1, voice.startCount)
-	assert.Equal(t, SpatialModeVolumeOnly, voice.startedMode)
 	target, ok := voice.lastTargets[200]
 	voice.mu.Unlock()
 	require.True(t, ok)
 	assert.False(t, target.Muted)
 	assert.InDelta(t, 2.0, target.Distance, 0.01)
+	assert.Greater(t, target.Pan, float32(0))
+	assert.InDelta(t, 1.0, target.MuffleFactor, 0.01)
 
-	// Switching spatial mode restarts call with new mode
-	ctrl.SetSpatialMode(SpatialModeStereoDSP)
+	// Disabling stereo panning zeroes Pan without restarting the call, while preserving gain & wall muffling.
+	ctrl.SetStereoEnabled(false)
+	assert.False(t, ctrl.SnapshotViewState().StereoEnabled)
+	ctrl.evaluateStep(time.Now())
 	voice.mu.Lock()
-	assert.Equal(t, 2, voice.startCount)
-	assert.Equal(t, 1, voice.endCount)
-	assert.Equal(t, SpatialModeStereoDSP, voice.startedMode)
+	assert.Equal(t, 1, voice.startCount)
+	assert.Equal(t, 0, voice.endCount)
+	targetNoStereo := voice.lastTargets[200]
+	voice.mu.Unlock()
+	assert.Equal(t, float32(0), targetNoStereo.Pan)
+	assert.Greater(t, targetNoStereo.Gain, float32(0))
+	assert.InDelta(t, 1.0, targetNoStereo.MuffleFactor, 0.01)
+
+	// Re-enabling stereo panning restores Pan without restarting the call.
+	ctrl.SetStereoEnabled(true)
+	ctrl.evaluateStep(time.Now())
+	voice.mu.Lock()
+	assert.Equal(t, 1, voice.startCount)
+	assert.Greater(t, voice.lastTargets[200].Pan, float32(0))
 	voice.mu.Unlock()
 
 	// Game exit disconnects immediately
@@ -239,6 +297,219 @@ func TestControllerLifecycleAndSpatialModeSwitch(t *testing.T) {
 	lobby.mu.Lock()
 	assert.Equal(t, 1, lobby.leaveCount)
 	lobby.mu.Unlock()
+}
+
+func TestControllerDebugModeHostGated(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 610}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+
+	// Default is false.
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Outside a room, local default enables debug button for local diagnostics.
+	localCfg := DefaultRoomConfig()
+	localCfg.DebugMode = true
+	ctrl.SetDefaultHostConfig(localCfg)
+	assert.True(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Joining another host's room immediately hides debug mode even before VC join.
+	guestSnap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "DBG001",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  2,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players: []PlayerState{
+			{ClientID: 1, PlayerID: 0, Name: "Guest", IsLocal: true},
+			{ClientID: 2, PlayerID: 1, Name: "Host"},
+		},
+	}
+	ctrl.OnGameSnapshot(guestSnap)
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// After joining VC with empty host metadata, debug mode stays false.
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 610
+	}, 2*time.Second, 30*time.Millisecond)
+	ctrl.evaluateStep(time.Now())
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Verified host metadata enabling DebugMode propagates to guest.
+	hostCfg := DefaultRoomConfig()
+	hostCfg.DebugMode = true
+	lobby.mu.Lock()
+	lobby.snap.Metadata = EncodeLobbyMetadata(hostCfg, 200)
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+	assert.True(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Verified host metadata disabling DebugMode hides it again.
+	hostCfg.DebugMode = false
+	lobby.mu.Lock()
+	lobby.snap.Metadata = EncodeLobbyMetadata(hostCfg, 200)
+	lobby.mu.Unlock()
+	ctrl.evaluateStep(time.Now())
+	assert.False(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+
+	// Local host toggling DefaultHostConfig updates activeConfig and stages metadata sync.
+	ctrl.OnGameExited()
+	hostSnap := *guestSnap
+	hostSnap.HostClientID = 1
+	ctrl.OnGameSnapshot(&hostSnap)
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyID == 610
+	}, 2*time.Second, 30*time.Millisecond)
+	ctrl.evaluateStep(time.Now())
+	hostLocalCfg := DefaultRoomConfig()
+	hostLocalCfg.DebugMode = true
+	ctrl.SetDefaultHostConfig(hostLocalCfg)
+	assert.True(t, ctrl.SnapshotViewState().ActiveConfig.DebugMode)
+	require.Eventually(t, func() bool {
+		lobby.mu.Lock()
+		defer lobby.mu.Unlock()
+		return lobby.updateCount >= 1
+	}, 3*time.Second, 50*time.Millisecond)
+}
+
+func TestControllerVoiceErrorDisconnectReconnectRecovery(t *testing.T) {
+	t.Run("disconnect then manual leave and rejoin recovers", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 701}
+		voice := &mockVoiceDiagBackend{
+			mockVoiceBackend: mockVoiceBackend{status: CallStatusDisconnected},
+			diag:             VoiceDiagnostics{ActiveLobbyID: 701},
+		}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.OnLegacyLobbyInfo(true, "REC001", "1.1.1.1", 22023, "", 0, "Joined", true)
+		require.Eventually(t, func() bool {
+			return ctrl.SnapshotViewState().CallStatus == CallStatusConnected
+		}, 2*time.Second, 30*time.Millisecond)
+
+		// Simulate underlying voice drop / detached call.
+		voice.mu.Lock()
+		voice.status = CallStatusDisconnected
+		voice.diag.ActiveLobbyID = 0
+		voice.mu.Unlock()
+
+		ctrl.ManualLeave()
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.LobbyID == 0 && vs.CallStatus == CallStatusDisconnected
+		}, 2*time.Second, 30*time.Millisecond)
+
+		ctrl.ManualJoin()
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.LobbyID == 701 && vs.CallStatus == CallStatusConnected
+		}, 2*time.Second, 30*time.Millisecond)
+	})
+
+	t.Run("lobby deleted triggers automatic rejoin", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 702}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.OnLegacyLobbyInfo(true, "DEL001", "1.1.1.1", 22023, "", 0, "Joined", true)
+		require.Eventually(t, func() bool {
+			return ctrl.SnapshotViewState().LobbyID == 702 && ctrl.SnapshotViewState().CallStatus == CallStatusConnected
+		}, 2*time.Second, 30*time.Millisecond)
+
+		lobby.mu.Lock()
+		lobby.nextLobbyID = 703
+		lobby.mu.Unlock()
+		lobby.triggerLobbyDeleted(702)
+
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.LobbyID == 703 && vs.CallStatus == CallStatusConnected
+		}, 2*time.Second, 30*time.Millisecond)
+	})
+
+	t.Run("in-flight join cancelled by ManualLeave does not leak lobby", func(t *testing.T) {
+		startedCh := make(chan struct{})
+		releaseCh := make(chan struct{})
+		lobby := &mockLobbyBackend{
+			loggedIn:      true,
+			uid:           100,
+			nextLobbyID:   704,
+			joinStartedCh: startedCh,
+			joinReleaseCh: releaseCh,
+		}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.OnLegacyLobbyInfo(true, "CNC001", "1.1.1.1", 22023, "", 0, "Joined", true)
+		select {
+		case <-startedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for in-flight lobby join to start")
+		}
+		assert.True(t, ctrl.SnapshotViewState().Joining)
+
+		ctrl.ManualLeave()
+		close(releaseCh)
+
+		require.Eventually(t, func() bool {
+			lobby.mu.Lock()
+			defer lobby.mu.Unlock()
+			return lobby.leaveCount >= 1 && lobby.lastLeftLobby == 704
+		}, 2*time.Second, 30*time.Millisecond)
+
+		vs := ctrl.SnapshotViewState()
+		assert.Equal(t, uint64(0), vs.LobbyID)
+		assert.False(t, vs.Joining)
+		voice.mu.Lock()
+		assert.Equal(t, 0, voice.startCount)
+		voice.mu.Unlock()
+	})
+
+	t.Run("repeated StartCall failures rebuild lobby and recover", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 705}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected, startErr: errors.New("boom")}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.OnLegacyLobbyInfo(true, "ERR001", "1.1.1.1", 22023, "", 0, "Joined", true)
+		require.Eventually(t, func() bool {
+			return ctrl.SnapshotViewState().LobbyID == 705 && ctrl.SnapshotViewState().LastError != ""
+		}, 2*time.Second, 30*time.Millisecond)
+
+		// Force retries past backoff until maxConsecutiveCallFails triggers lobby rebuild.
+		base := time.Now().Add(time.Minute)
+		for i := 0; i < maxConsecutiveCallFails; i++ {
+			ctrl.reconcileMembership(base.Add(time.Duration(i)*time.Minute), true)
+			ctrl.mu.Lock()
+			lid := ctrl.activeLobbyID
+			ctrl.mu.Unlock()
+			if lid == 0 {
+				break
+			}
+		}
+
+		lobby.mu.Lock()
+		assert.GreaterOrEqual(t, lobby.leaveCount, 1)
+		lobby.nextLobbyID = 706
+		lobby.mu.Unlock()
+
+		voice.mu.Lock()
+		voice.startErr = nil
+		voice.mu.Unlock()
+
+		ctrl.ManualJoin()
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.LobbyID == 706 && vs.CallStatus == CallStatusConnected && vs.LastError == ""
+		}, 2*time.Second, 30*time.Millisecond)
+	})
 }
 
 func TestControllerRateLimitBackoff(t *testing.T) {

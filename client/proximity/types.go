@@ -22,16 +22,6 @@ const (
 	FalloffLinear      FalloffCurve = "linear"
 )
 
-// SpatialMode selects the Discord audio spatialization backend.
-type SpatialMode string
-
-const (
-	// SpatialModeVolumeOnly uses Call.SetParticipantVolume and Call.SetLocalMute.
-	SpatialModeVolumeOnly SpatialMode = "volume_only"
-	// SpatialModeStereoDSP uses StartCallWithAudioCallbacks with in-place stereo panning and DSP filters.
-	SpatialModeStereoDSP SpatialMode = "stereo_dsp"
-)
-
 // AudioInputMode specifies voice activation vs push-to-talk.
 type AudioInputMode string
 
@@ -116,6 +106,7 @@ type RoomConfig struct {
 	GhostsHearLivingProximity bool         `json:"ghostsHearProx"`
 	GhostsHearLivingVolume    float32      `json:"ghostsHearVol"`
 	MuteDuringIntro           bool         `json:"muteIntro"`
+	DebugMode                 bool         `json:"debug,omitempty"`
 }
 
 // UserAudioPrefs stores local per-participant adjustments made by the listener.
@@ -169,8 +160,9 @@ type ViewState struct {
 	IPCStale        bool
 	DiscordLoggedIn bool
 	LobbyID         uint64
+	Joining         bool
 	CallStatus      VoiceCallStatus
-	SpatialMode     SpatialMode
+	StereoEnabled   bool
 	SelfMuted       bool
 	SelfDeafened    bool
 	PTTActive       bool

@@ -20,9 +20,9 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 		activityInviteCallbacks:      make(map[int]func(*discord.ActivityInvite)),
 		sentJoinRequests:             make(map[uint64]time.Time),
 		lobbyChangedCallbacks:        make(map[int]func(uint64)),
+		lobbyDeletedCallbacks:        make(map[int]func(uint64)),
 		deviceChangeCallbacks:        make(map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)),
 		noAudioInputCallbacks:        make(map[int]func(bool)),
-		voiceSettingsCallbacks:       make(map[int]func(ClientVoiceSettings)),
 		clientReadyCallbacks:         make(map[int]func()),
 	}
 	ds.voice = newVoiceManager(client)
@@ -83,7 +83,14 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 			ds.activeLobbyID = 0
 			ds.activeLobbySecret = ""
 		}
+		delCbs := make([]func(uint64), 0, len(ds.lobbyDeletedCallbacks))
+		for _, cb := range ds.lobbyDeletedCallbacks {
+			delCbs = append(delCbs, cb)
+		}
 		ds.lobbyMu.Unlock()
+		for _, cb := range delCbs {
+			cb(lobbyID)
+		}
 		notifyLobby(lobbyID)
 	})
 
@@ -155,21 +162,22 @@ type DiscordService struct {
 	sentJoinRequestsMu sync.Mutex
 	sentJoinRequests   map[uint64]time.Time
 
-	lobbyMu               sync.RWMutex
-	activeLobbyID         uint64
-	activeLobbySecret     string
-	lobbyChangedCallbacks map[int]func(uint64)
-	nextLobbyCallbackID   int
+	lobbyMu                    sync.RWMutex
+	activeLobbyID              uint64
+	activeLobbySecret          string
+	leavingLobbyDone           chan struct{}
+	lobbyChangedCallbacks      map[int]func(uint64)
+	nextLobbyCallbackID        int
+	lobbyDeletedCallbacks      map[int]func(uint64)
+	nextLobbyDeletedCallbackID int
 
 	voice *VoiceManager
 
-	audioMu                sync.RWMutex
-	deviceChangeCallbacks  map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)
-	nextDeviceChangeCbID   int
-	noAudioInputCallbacks  map[int]func(bool)
-	nextNoAudioInputCbID   int
-	voiceSettingsCallbacks map[int]func(ClientVoiceSettings)
-	nextVoiceSettingsCbID  int
+	audioMu               sync.RWMutex
+	deviceChangeCallbacks map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)
+	nextDeviceChangeCbID  int
+	noAudioInputCallbacks map[int]func(bool)
+	nextNoAudioInputCbID  int
 
 	voiceLogsMu sync.Mutex
 	voiceLogs   []string

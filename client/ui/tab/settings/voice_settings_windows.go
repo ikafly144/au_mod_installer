@@ -72,15 +72,8 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	enabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.enabled", "Enable Proximity Voice Chat"), nil, voiceRefresh.Request)
 	autoJoinCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.auto_join", "Auto-join VC when entering a room"), nil, voiceRefresh.Request)
 
-	optSpatialVolume := lang.LocalizeKey("settings.voice.spatial.volume_only", "Volume Attenuation Only (Stable)")
-	optSpatialStereo := lang.LocalizeKey("settings.voice.spatial.stereo_dsp", "Stereo Panning & Wall Filter (Experimental)")
-	spatialSelect := widget.NewSelect([]string{optSpatialVolume, optSpatialStereo}, nil)
+	stereoEnabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.stereo_enabled", "Enable Stereo Spatial Audio (Left/Right Panning)"), nil, voiceRefresh.Request)
 
-	importDiscordBtn := widget.NewButtonWithIcon(
-		lang.LocalizeKey("settings.voice.import_discord", "Import Settings from Discord"),
-		theme.DownloadIcon(),
-		nil,
-	)
 	debugSessionBtn := widget.NewButtonWithIcon(
 		lang.LocalizeKey("settings.voice.debug_button", "Voice Diagnostics"),
 		theme.InfoIcon(),
@@ -88,6 +81,14 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			uicommon.ShowVoiceDebugDialog(s.state)
 		},
 	)
+	debugBtnRow := newWrapRow(voiceRefresh.Request, debugSessionBtn)
+	initialDebugVisible := cur.DefaultRoomConfig.DebugMode
+	if s.state.Core != nil && s.state.Core.Proximity != nil {
+		initialDebugVisible = s.state.Core.Proximity.SnapshotViewState().ActiveConfig.DebugMode
+	}
+	if !initialDebugVisible {
+		debugBtnRow.Hide()
+	}
 
 	// --- Section 2: Audio Devices & Volume ---
 	defaultDevLabel := lang.LocalizeKey("settings.voice.device.system_default", "System Default")
@@ -384,6 +385,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		return fmt.Sprintf("%.0f%%", v*100)
 	})
 	introMuteCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.mute_intro", "Mute During Role Intro"), nil, voiceRefresh.Request)
+	debugModeCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.debug_mode", "Enable Debug Features"), nil, voiceRefresh.Request)
 	resetRulesBtn := widget.NewButtonWithIcon(
 		lang.LocalizeKey("settings.voice.room_rules.reset", "Reset Room Rules to Defaults"),
 		theme.HistoryIcon(),
@@ -509,11 +511,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 
 		enabledCheck.SetChecked(cur.Enabled)
 		autoJoinCheck.SetChecked(cur.AutoJoin)
-		if cur.SpatialMode == proximity.SpatialModeStereoDSP {
-			spatialSelect.SetSelected(optSpatialStereo)
-		} else {
-			spatialSelect.SetSelected(optSpatialVolume)
-		}
+		stereoEnabledCheck.SetChecked(cur.StereoEnabled)
 
 		inputVolSlider.SetValue(float64(cur.InputVolume))
 		outputVolSlider.SetValue(float64(cur.OutputVolume))
@@ -559,6 +557,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		ghostsProxCheck.SetChecked(rc.GhostsHearLivingProximity)
 		ghostsVolSlider.SetValue(float64(rc.GhostsHearLivingVolume))
 		introMuteCheck.SetChecked(rc.MuteDuringIntro)
+		debugModeCheck.SetChecked(rc.DebugMode)
 
 		updating = false
 
@@ -586,69 +585,13 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		cur.AutoJoin = b
 		persistAndApply()
 	})
-	spatialSelect.OnChanged = func(sel string) {
+	stereoEnabledCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
-		if sel == optSpatialStereo {
-			cur.SpatialMode = proximity.SpatialModeStereoDSP
-		} else {
-			cur.SpatialMode = proximity.SpatialModeVolumeOnly
-		}
+		cur.StereoEnabled = b
 		persistAndApply()
-	}
-
-	importDiscordBtn.OnTapped = func() {
-		if s.state.Core == nil || s.state.Core.DiscordService == nil {
-			s.state.ShowInfoDialog(
-				lang.LocalizeKey("settings.voice.import_discord.title", "Import from Discord"),
-				lang.LocalizeKey("settings.voice.import_discord.not_ready", "Please connect and log in to Discord in Account settings first."),
-			)
-			return
-		}
-		ds := s.state.Core.DiscordService
-		if !ds.IsReady() || !ds.IsLoggedIn() {
-			s.state.ShowInfoDialog(
-				lang.LocalizeKey("settings.voice.import_discord.title", "Import from Discord"),
-				lang.LocalizeKey("settings.voice.import_discord.not_ready", "Please connect and log in to Discord in Account settings first."),
-			)
-			return
-		}
-
-		importDiscordBtn.Disable()
-		ds.FetchDiscordClientVoiceSettings(func(cs *discord.ClientVoiceSettings, err error) {
-			fyne.Do(func() {
-				importDiscordBtn.Enable()
-				if err != nil || cs == nil {
-					s.state.ShowErrorDialog(fmt.Errorf("%s: %w", lang.LocalizeKey("settings.voice.import_discord.failed", "Failed to fetch Discord voice settings"), err))
-					return
-				}
-				cur.InputVolume = cs.InputVolume
-				cur.OutputVolume = cs.OutputVolume
-				cur.InputMode = cs.InputMode
-				cur.EchoCancellation = cs.EchoCancellation
-				cur.AGC = cs.AGC
-				if cs.NoiseCancelKrisp {
-					cur.NoiseMode = discord.NoiseModeKrisp
-				} else if cs.NoiseSuppression {
-					cur.NoiseMode = discord.NoiseModeWebRTC
-				} else {
-					cur.NoiseMode = discord.NoiseModeNone
-				}
-				if cs.PTTKey != "" {
-					if _, parseErr := hotkey.ParseBinding(cs.PTTKey); parseErr == nil {
-						cur.HotkeyPTT = cs.PTTKey
-					}
-				}
-				syncWidgetsToUI()
-				persistAndApply()
-				s.state.ShowInfoDialog(
-					lang.LocalizeKey("settings.voice.import_discord.title", "Import from Discord"),
-					lang.LocalizeKey("settings.voice.import_discord.success", "Imported voice settings from the Discord client."),
-				)
-			})
-		})
-	}
+	})
 
 	inputSelect.OnChanged = func(sel string) {
 		if updating {
@@ -878,6 +821,13 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		cur.DefaultRoomConfig.MuteDuringIntro = b
 		persistAndApply()
 	})
+	debugModeCheck.SetOnChanged(func(b bool) {
+		if updating {
+			return
+		}
+		cur.DefaultRoomConfig.DebugMode = b
+		persistAndApply()
+	})
 	resetRulesBtn.OnTapped = func() {
 		cur.DefaultRoomConfig = proximity.DefaultRoomConfig()
 		syncWidgetsToUI()
@@ -905,15 +855,38 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		}
 	}
 
+	if s.state.Core != nil && s.state.Core.Proximity != nil {
+		prox := s.state.Core.Proximity
+		lastDebugVis := initialDebugVisible
+		listenerID := prox.AddViewStateListener(func(vs proximity.ViewState) {
+			show := vs.ActiveConfig.DebugMode
+			fyne.Do(func() {
+				if show == lastDebugVis {
+					return
+				}
+				lastDebugVis = show
+				if show {
+					debugBtnRow.Show()
+				} else {
+					debugBtnRow.Hide()
+				}
+				voiceRefresh.Request()
+			})
+		})
+		s.state.RegisterVoiceCleanup(func() {
+			prox.RemoveViewStateListener(listenerID)
+		})
+	}
+
 	generalCard := widget.NewCard(
 		lang.LocalizeKey("settings.voice.card.general", "Proximity Voice General"),
 		"",
 		container.NewVBox(
 			enabledCheck,
 			autoJoinCheck,
-			row(lang.LocalizeKey("settings.voice.spatial_mode", "Spatialization Mode"), spatialSelect),
-			newHintLabel(lang.LocalizeKey("settings.voice.spatial_mode.hint", "Stereo Panning & Wall Filter uses real-time PCM processing. Switch back to Volume Attenuation Only (Stable) if you experience audio glitches.")),
-			newWrapRow(voiceRefresh.Request, importDiscordBtn, debugSessionBtn),
+			stereoEnabledCheck,
+			newHintLabel(lang.LocalizeKey("settings.voice.stereo_enabled.hint", "Pans voice left and right based on player position. Distance attenuation and wall muffling remain active even when disabled.")),
+			debugBtnRow,
 		),
 	)
 
@@ -986,6 +959,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			ghostsProxCheck,
 			row(lang.LocalizeKey("voice.rule.ghost_vol", "Ghost Hearing Volume"), ghostsVolSlider.row),
 			introMuteCheck,
+			debugModeCheck,
 			newWrapRow(voiceRefresh.Request, resetRulesBtn),
 		),
 	)
