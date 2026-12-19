@@ -8,7 +8,6 @@ import (
 	"image/color"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -515,7 +514,7 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 	var muteIcon fyne.Resource
 	var muteImportance widget.Importance
 	if vs.SelfMuted {
-		muteText = lang.LocalizeKey("voice.action.unmute", "Muted")
+		muteText = lang.LocalizeKey("voice.action.unmute", "Unmute")
 		muteIcon = theme.VolumeMuteIcon()
 		muteImportance = widget.DangerImportance
 	} else {
@@ -536,7 +535,7 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 	var deafText string
 	var deafImportance widget.Importance
 	if vs.SelfDeafened {
-		deafText = lang.LocalizeKey("voice.action.undeafen", "Deafened")
+		deafText = lang.LocalizeKey("voice.action.undeafen", "Undeafen")
 		deafImportance = widget.DangerImportance
 	} else {
 		deafText = lang.LocalizeKey("voice.action.deafen", "Deafen")
@@ -550,9 +549,9 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 		vp.barState.deafImportance = deafImportance
 	}
 
-	roomConfigText := lang.LocalizeKey("voice.room_config.button_view", "Room Rules")
+	roomConfigText := lang.LocalizeKey("voice.room_config.button_view", "View Room Rules")
 	if vs.IsHost {
-		roomConfigText = lang.LocalizeKey("voice.room_config.button_host", "Room Rules (Host)")
+		roomConfigText = lang.LocalizeKey("voice.room_config.button_host", "Edit Room Rules")
 	}
 	if vp.barState.roomConfigText != roomConfigText {
 		vp.roomConfigBtn.SetText(roomConfigText)
@@ -1086,56 +1085,83 @@ func (vp *voicePanel) showManualLinkDialog(part proximity.ParticipantView, unlin
 	)
 }
 
+type voiceDialogSlider struct {
+	slider *widget.Slider
+	row    *fyne.Container
+}
+
+func newVoiceDialogSlider(minVal, maxVal, step, value float64, format func(float64) string) *voiceDialogSlider {
+	sl := widget.NewSlider(minVal, maxVal)
+	sl.Step = step
+	sl.Value = value
+	valLbl := widget.NewLabel(format(value))
+	valLbl.Alignment = fyne.TextAlignTrailing
+	valLbl.TextStyle = fyne.TextStyle{Monospace: true}
+	sl.OnChanged = func(v float64) {
+		valLbl.SetText(format(v))
+	}
+	sizer := canvas.NewRectangle(color.Transparent)
+	sizer.SetMinSize(fyne.NewSize(84, 0))
+	row := container.NewBorder(nil, nil, nil, container.NewStack(sizer, valLbl), sl)
+	return &voiceDialogSlider{slider: sl, row: row}
+}
+
+func newVoiceDialogField(title string, ctrl fyne.CanvasObject) fyne.CanvasObject {
+	lbl := widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	lbl.Wrapping = fyne.TextWrapWord
+	return container.NewVBox(lbl, ctrl)
+}
+
 func (vp *voicePanel) showRoomConfigDialog() {
 	vp.mu.Lock()
 	vs := vp.latestState
 	vp.mu.Unlock()
 
-	cfg := vs.ActiveConfig
+	cfg := vs.ActiveConfig.Sanitize()
 	isHost := vs.IsHost || vs.LobbyID == 0
 
-	maxDistEntry := widget.NewEntry()
-	maxDistEntry.SetText(fmt.Sprintf("%.2f", cfg.MaxDistance))
-	minDistEntry := widget.NewEntry()
-	minDistEntry.SetText(fmt.Sprintf("%.2f", cfg.MinDistance))
-	rolloffEntry := widget.NewEntry()
-	rolloffEntry.SetText(fmt.Sprintf("%.2f", cfg.RolloffFactor))
+	maxDistSlider := newVoiceDialogSlider(1, 25, 0.25, float64(cfg.MaxDistance), func(v float64) string { return fmt.Sprintf("%.2f", v) })
+	minDistSlider := newVoiceDialogSlider(0, 10, 0.25, float64(cfg.MinDistance), func(v float64) string { return fmt.Sprintf("%.2f", v) })
+	rolloffSlider := newVoiceDialogSlider(0.5, 5.0, 0.1, float64(cfg.RolloffFactor), func(v float64) string { return fmt.Sprintf("%.2f", v) })
+	wallAttenSlider := newVoiceDialogSlider(0, 1, 0.05, float64(cfg.WallAttenuation), func(v float64) string { return fmt.Sprintf("%.0f%%", v*100) })
+	camVolSlider := newVoiceDialogSlider(0, 1.5, 0.05, float64(cfg.CameraVolumeScale), func(v float64) string { return fmt.Sprintf("%.0f%%", v*100) })
+	ghostsVolSlider := newVoiceDialogSlider(0, 1.5, 0.05, float64(cfg.GhostsHearLivingVolume), func(v float64) string { return fmt.Sprintf("%.0f%%", v*100) })
 
-	curveSelect := widget.NewSelect([]string{string(proximity.FalloffExponential), string(proximity.FalloffLinear)}, nil)
-	curveSelect.SetSelected(string(cfg.FalloffCurve))
+	optFalloffExp := lang.LocalizeKey("settings.voice.falloff.exponential", "Exponential")
+	optFalloffLin := lang.LocalizeKey("settings.voice.falloff.linear", "Linear")
+	curveSelect := widget.NewSelect([]string{optFalloffExp, optFalloffLin}, nil)
+	if cfg.FalloffCurve == proximity.FalloffLinear {
+		curveSelect.SetSelected(optFalloffLin)
+	} else {
+		curveSelect.SetSelected(optFalloffExp)
+	}
 
 	wallsCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.walls_block", "Walls Block Audio"), nil)
 	wallsCheck.SetChecked(cfg.WallsBlockAudio)
-	wallAttenEntry := widget.NewEntry()
-	wallAttenEntry.SetText(fmt.Sprintf("%.2f", cfg.WallAttenuation))
 
-	commsCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.comms_mute", "Disable Voice During Comms Sabotage"), nil)
+	commsCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.comms_mute", "Mute During Comms Sabotage"), nil)
 	commsCheck.SetChecked(cfg.DisableVoiceOnComms)
 
 	muteVentCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.mute_in_vent", "Mute Players Inside Vents"), nil)
 	muteVentCheck.SetChecked(cfg.MuteInVent)
 
-	hearVentCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.hear_in_vent", "Players in Vents Hear Outside (Muffled)"), nil)
+	hearVentCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.hear_in_vent", "Players in Vents Can Hear Outside"), nil)
 	hearVentCheck.SetChecked(cfg.HearInVent)
 
 	camsCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.hear_cameras", "Hear Through Security Cameras"), nil)
 	camsCheck.SetChecked(cfg.HearThroughCameras)
-	camVolEntry := widget.NewEntry()
-	camVolEntry.SetText(fmt.Sprintf("%.2f", cfg.CameraVolumeScale))
 
 	ghostsHearCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.ghosts_hear_living", "Ghosts Can Hear Living Players"), nil)
 	ghostsHearCheck.SetChecked(cfg.GhostsHearLiving)
-	ghostsProxCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.ghosts_proximity", "Ghosts Hear Living with Proximity Distance"), nil)
+	ghostsProxCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.ghosts_proximity", "Apply Proximity to Ghosts Hearing Living"), nil)
 	ghostsProxCheck.SetChecked(cfg.GhostsHearLivingProximity)
-	ghostsVolEntry := widget.NewEntry()
-	ghostsVolEntry.SetText(fmt.Sprintf("%.2f", cfg.GhostsHearLivingVolume))
 
 	introMuteCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.mute_intro", "Mute During Role Intro"), nil)
 	introMuteCheck.SetChecked(cfg.MuteDuringIntro)
 
 	if !isHost {
-		for _, e := range []*widget.Entry{maxDistEntry, minDistEntry, rolloffEntry, wallAttenEntry, camVolEntry, ghostsVolEntry} {
-			e.Disable()
+		for _, s := range []*voiceDialogSlider{maxDistSlider, minDistSlider, rolloffSlider, wallAttenSlider, camVolSlider, ghostsVolSlider} {
+			s.slider.Disable()
 		}
 		curveSelect.Disable()
 		for _, c := range []*widget.Check{wallsCheck, commsCheck, muteVentCheck, hearVentCheck, camsCheck, ghostsHearCheck, ghostsProxCheck, introMuteCheck} {
@@ -1144,29 +1170,27 @@ func (vp *voicePanel) showRoomConfigDialog() {
 	}
 
 	form := container.NewVScroll(container.NewVBox(
-		widget.NewForm(
-			widget.NewFormItem(lang.LocalizeKey("voice.rule.max_distance", "Max Hearing Distance"), maxDistEntry),
-			widget.NewFormItem(lang.LocalizeKey("voice.rule.min_distance", "Full Volume Distance"), minDistEntry),
-			widget.NewFormItem(lang.LocalizeKey("voice.rule.falloff_curve", "Falloff Curve"), curveSelect),
-			widget.NewFormItem(lang.LocalizeKey("voice.rule.rolloff", "Rolloff Exponent"), rolloffEntry),
-			widget.NewFormItem(lang.LocalizeKey("voice.rule.wall_atten", "Wall Attenuation (0-1)"), wallAttenEntry),
-			widget.NewFormItem(lang.LocalizeKey("voice.rule.cam_vol", "Camera Volume Scale"), camVolEntry),
-			widget.NewFormItem(lang.LocalizeKey("voice.rule.ghost_vol", "Ghost Hearing Scale"), ghostsVolEntry),
-		),
+		newVoiceDialogField(lang.LocalizeKey("voice.rule.max_distance", "Max Hearing Distance"), maxDistSlider.row),
+		newVoiceDialogField(lang.LocalizeKey("voice.rule.min_distance", "Full Volume Distance"), minDistSlider.row),
+		newVoiceDialogField(lang.LocalizeKey("voice.rule.falloff_curve", "Falloff Curve"), curveSelect),
+		newVoiceDialogField(lang.LocalizeKey("voice.rule.rolloff", "Rolloff Exponent"), rolloffSlider.row),
 		wallsCheck,
+		newVoiceDialogField(lang.LocalizeKey("voice.rule.wall_atten", "Wall Attenuation"), wallAttenSlider.row),
 		commsCheck,
 		muteVentCheck,
 		hearVentCheck,
 		camsCheck,
+		newVoiceDialogField(lang.LocalizeKey("voice.rule.cam_vol", "Camera Volume"), camVolSlider.row),
 		ghostsHearCheck,
 		ghostsProxCheck,
+		newVoiceDialogField(lang.LocalizeKey("voice.rule.ghost_vol", "Ghost Hearing Volume"), ghostsVolSlider.row),
 		introMuteCheck,
 	))
-	form.SetMinSize(fyne.NewSize(460, 420))
+	form.SetMinSize(fyne.NewSize(380, 420))
 
 	if !isHost {
 		d := dialog.NewCustom(
-			lang.LocalizeKey("voice.room_config.title_readonly", "Active Room Rules (Host Controlled)"),
+			lang.LocalizeKey("voice.room_config.title_readonly", "Room Proximity Rules (Host)"),
 			lang.LocalizeKey("common.close", "Close"),
 			form,
 			vp.launcher.state.Window,
@@ -1176,7 +1200,7 @@ func (vp *voicePanel) showRoomConfigDialog() {
 	}
 
 	d := dialog.NewCustomConfirm(
-		lang.LocalizeKey("voice.room_config.title_host", "Edit Room Proximity Rules"),
+		lang.LocalizeKey("voice.room_config.title_host", "Room Proximity Rules"),
 		lang.LocalizeKey("common.save", "Save"),
 		lang.LocalizeKey("common.cancel", "Cancel"),
 		form,
@@ -1185,20 +1209,24 @@ func (vp *voicePanel) showRoomConfigDialog() {
 				return
 			}
 			next := cfg
-			next.MaxDistance = parseFloat32Or(maxDistEntry.Text, cfg.MaxDistance)
-			next.MinDistance = parseFloat32Or(minDistEntry.Text, cfg.MinDistance)
-			next.FalloffCurve = proximity.FalloffCurve(curveSelect.Selected)
-			next.RolloffFactor = parseFloat32Or(rolloffEntry.Text, cfg.RolloffFactor)
+			next.MaxDistance = float32(maxDistSlider.slider.Value)
+			next.MinDistance = float32(minDistSlider.slider.Value)
+			if curveSelect.Selected == optFalloffLin {
+				next.FalloffCurve = proximity.FalloffLinear
+			} else {
+				next.FalloffCurve = proximity.FalloffExponential
+			}
+			next.RolloffFactor = float32(rolloffSlider.slider.Value)
 			next.WallsBlockAudio = wallsCheck.Checked
-			next.WallAttenuation = parseFloat32Or(wallAttenEntry.Text, cfg.WallAttenuation)
+			next.WallAttenuation = float32(wallAttenSlider.slider.Value)
 			next.DisableVoiceOnComms = commsCheck.Checked
 			next.MuteInVent = muteVentCheck.Checked
 			next.HearInVent = hearVentCheck.Checked
 			next.HearThroughCameras = camsCheck.Checked
-			next.CameraVolumeScale = parseFloat32Or(camVolEntry.Text, cfg.CameraVolumeScale)
+			next.CameraVolumeScale = float32(camVolSlider.slider.Value)
 			next.GhostsHearLiving = ghostsHearCheck.Checked
 			next.GhostsHearLivingProximity = ghostsProxCheck.Checked
-			next.GhostsHearLivingVolume = parseFloat32Or(ghostsVolEntry.Text, cfg.GhostsHearLivingVolume)
+			next.GhostsHearLivingVolume = float32(ghostsVolSlider.slider.Value)
 			next.MuteDuringIntro = introMuteCheck.Checked
 			next = next.Sanitize()
 
@@ -1315,12 +1343,4 @@ func localizePhase(phase proximity.GamePhase, comms bool, ipcConnected bool) str
 	default:
 		return lang.LocalizeKey("voice.status.connected", "VC Active")
 	}
-}
-
-func parseFloat32Or(s string, fallback float32) float32 {
-	v, err := strconv.ParseFloat(strings.TrimSpace(s), 32)
-	if err != nil {
-		return fallback
-	}
-	return float32(v)
 }

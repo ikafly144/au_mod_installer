@@ -11,7 +11,6 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/lang"
-	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -33,6 +32,11 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 
 	tester := audiotest.NewTester()
 	s.state.RegisterVoiceCleanup(tester.Close)
+
+	voiceRefresh := &settingsPageRefresher{}
+	row := func(title string, ctrl fyne.CanvasObject) fyne.CanvasObject {
+		return settingsEntryWithRefresh(title, ctrl, voiceRefresh.Request)
+	}
 
 	var updating bool
 	var saveMu sync.Mutex
@@ -65,20 +69,20 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	}
 
 	// --- Section 1: General ---
-	enabledCheck := widget.NewCheck(lang.LocalizeKey("settings.voice.enabled", "Enable Proximity Voice Chat"), nil)
-	autoJoinCheck := widget.NewCheck(lang.LocalizeKey("settings.voice.auto_join", "Auto-join Voice Chat when entering a room"), nil)
+	enabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.enabled", "Enable Proximity Voice Chat"), nil, voiceRefresh.Request)
+	autoJoinCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.auto_join", "Auto-join VC when entering a room"), nil, voiceRefresh.Request)
 
 	optSpatialVolume := lang.LocalizeKey("settings.voice.spatial.volume_only", "Volume Attenuation Only (Stable)")
-	optSpatialStereo := lang.LocalizeKey("settings.voice.spatial.stereo_dsp", "Stereo Panning & Wall Filter (DSP)")
+	optSpatialStereo := lang.LocalizeKey("settings.voice.spatial.stereo_dsp", "Stereo Panning & Wall Filter (Experimental)")
 	spatialSelect := widget.NewSelect([]string{optSpatialVolume, optSpatialStereo}, nil)
 
 	importDiscordBtn := widget.NewButtonWithIcon(
-		lang.LocalizeKey("settings.voice.import_discord", "Import Audio Settings from Discord Client"),
+		lang.LocalizeKey("settings.voice.import_discord", "Import Settings from Discord"),
 		theme.DownloadIcon(),
 		nil,
 	)
 	debugSessionBtn := widget.NewButtonWithIcon(
-		lang.LocalizeKey("settings.voice.debug_button", "Voice Session Debug Info"),
+		lang.LocalizeKey("settings.voice.debug_button", "Voice Diagnostics"),
 		theme.InfoIcon(),
 		func() {
 			uicommon.ShowVoiceDebugDialog(s.state)
@@ -108,7 +112,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	outputVolSlider := newLabeledSlider(0, 200, 1, func(v float64) string {
 		return fmt.Sprintf("%.0f%%", v)
 	})
-	noAudioAlertCheck := widget.NewCheck(lang.LocalizeKey("settings.voice.no_audio_alert", "Warn if no microphone input is detected"), nil)
+	noAudioAlertCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.no_audio_alert", "Warn if no microphone input is detected"), nil, voiceRefresh.Request)
 
 	// Device test controls
 	micStartLabel := lang.LocalizeKey("settings.voice.test.mic_start", "Start Mic Test")
@@ -117,7 +121,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	outputPlayingLabel := lang.LocalizeKey("settings.voice.test.output_playing", "Playing...")
 
 	micTestBtn := widget.NewButtonWithIcon(micStartLabel, theme.MediaRecordIcon(), nil)
-	micLoopbackCheck := widget.NewCheck(lang.LocalizeKey("settings.voice.test.loopback", "Play back my voice (loopback)"), nil)
+	micLoopbackCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.test.loopback", "Play back my voice (loopback)"), nil, voiceRefresh.Request)
 	micLoopbackCheck.SetChecked(true)
 	micLevelBar := widget.NewProgressBar()
 	micLevelBar.Min = 0
@@ -159,7 +163,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		err := tester.StartMicTest(
 			resolveTestInputID(),
 			resolveTestOutputID(),
-			micLoopbackCheck.Checked,
+			micLoopbackCheck.Checked(),
 			cur.InputVolume,
 			cur.OutputVolume,
 			func(level01 float64, dBFS float64) {
@@ -211,11 +215,11 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			startMicTest()
 		}
 	}
-	micLoopbackCheck.OnChanged = func(_ bool) {
+	micLoopbackCheck.SetOnChanged(func(_ bool) {
 		if tester.IsMicTesting() {
 			startMicTest()
 		}
-	}
+	})
 	outputTestBtn.OnTapped = func() {
 		testStatusLabel.SetText("")
 		outputTestBtn.Disable()
@@ -250,7 +254,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	optModePTT := lang.LocalizeKey("settings.voice.input_mode.ptt", "Push-to-Talk")
 	inputModeSelect := widget.NewSelect([]string{optModeVAD, optModePTT}, nil)
 
-	vadAutoCheck := widget.NewCheck(lang.LocalizeKey("settings.voice.vad_auto", "Automatic Voice Activity Sensitivity"), nil)
+	vadAutoCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.vad_auto", "Automatic Voice Activity Sensitivity"), nil, voiceRefresh.Request)
 	vadThreshSlider := newLabeledSlider(-100, 0, 1, func(v float64) string {
 		return fmt.Sprintf("%.0f dB", v)
 	})
@@ -258,13 +262,13 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		return fmt.Sprintf("%.0f ms", v)
 	})
 
-	optNoiseKrisp := lang.LocalizeKey("settings.voice.noise.krisp", "Krisp AI Noise Cancellation")
-	optNoiseWebRTC := lang.LocalizeKey("settings.voice.noise.webrtc", "Standard Noise Suppression (WebRTC)")
+	optNoiseKrisp := lang.LocalizeKey("settings.voice.noise.krisp", "Krisp (AI Noise Suppression)")
+	optNoiseWebRTC := lang.LocalizeKey("settings.voice.noise.webrtc", "Standard (WebRTC)")
 	optNoiseNone := lang.LocalizeKey("settings.voice.noise.none", "Off")
 	noiseSelect := widget.NewSelect([]string{optNoiseKrisp, optNoiseWebRTC, optNoiseNone}, nil)
 
-	echoCheck := widget.NewCheck(lang.LocalizeKey("settings.voice.echo_cancel", "Echo Cancellation"), nil)
-	agcCheck := widget.NewCheck(lang.LocalizeKey("settings.voice.agc", "Automatic Gain Control (AGC)"), nil)
+	echoCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.echo_cancel", "Enable Echo Cancellation"), nil, voiceRefresh.Request)
+	agcCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.agc", "Enable Automatic Gain Control (AGC)"), nil, voiceRefresh.Request)
 
 	// --- Section 4: Global Hotkeys ---
 	var captureCancel context.CancelFunc
@@ -277,12 +281,14 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 
 	makeHotkeyRow := func(title string, get func() string, set func(string)) (fyne.CanvasObject, func()) {
 		unsetLabel := lang.LocalizeKey("settings.voice.hotkey.unset", "(Unset)")
-		bindLabel := lang.LocalizeKey("settings.voice.hotkey.bind", "Bind")
+		bindLabel := lang.LocalizeKey("settings.voice.hotkey.bind", "Set")
 		clearLabel := lang.LocalizeKey("settings.voice.hotkey.clear", "Clear")
-		capturingLabel := lang.LocalizeKey("settings.voice.hotkey.capturing", "Press key (Esc to cancel)...")
+		capturingLabel := lang.LocalizeKey("settings.voice.hotkey.capturing", "Waiting...")
 
 		valueLabel := widget.NewLabel(unsetLabel)
 		valueLabel.TextStyle = fyne.TextStyle{Monospace: true}
+		valueLabel.Wrapping = fyne.TextWrapOff
+		valueLabel.Truncation = fyne.TextTruncateEllipsis
 
 		syncLabel := func() {
 			v := get()
@@ -320,14 +326,15 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			syncLabel()
 			persistAndApply()
 		})
+		clearBtn.Importance = widget.LowImportance
 
-		row := container.NewBorder(
+		ctrl := container.NewBorder(
 			nil, nil,
 			nil,
 			container.NewHBox(bindBtn, clearBtn),
-			container.NewHBox(valueLabel, layout.NewSpacer()),
+			valueLabel,
 		)
-		return settingsEntry(title, row), syncLabel
+		return row(title, ctrl), syncLabel
 	}
 
 	muteHotkeyRow, syncMuteHotkey := makeHotkeyRow(
@@ -353,30 +360,30 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	minDistSlider := newLabeledSlider(0, 10, 0.25, func(v float64) string {
 		return fmt.Sprintf("%.2f", v)
 	})
-	optFalloffExp := lang.LocalizeKey("settings.voice.falloff.exponential", "Exponential (exponential)")
-	optFalloffLin := lang.LocalizeKey("settings.voice.falloff.linear", "Linear (linear)")
+	optFalloffExp := lang.LocalizeKey("settings.voice.falloff.exponential", "Exponential")
+	optFalloffLin := lang.LocalizeKey("settings.voice.falloff.linear", "Linear")
 	curveSelect := widget.NewSelect([]string{optFalloffExp, optFalloffLin}, nil)
 
 	rolloffSlider := newLabeledSlider(0.5, 5.0, 0.1, func(v float64) string {
 		return fmt.Sprintf("%.2f", v)
 	})
-	wallsCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.walls_block", "Walls Block Audio"), nil)
+	wallsCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.walls_block", "Walls Block Audio"), nil, voiceRefresh.Request)
 	wallAttenSlider := newLabeledSlider(0, 1, 0.05, func(v float64) string {
 		return fmt.Sprintf("%.0f%%", v*100)
 	})
-	commsCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.comms_mute", "Disable Voice During Comms Sabotage"), nil)
-	muteVentCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.mute_in_vent", "Mute Players Inside Vents"), nil)
-	hearVentCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.hear_in_vent", "Players in Vents Hear Outside (Muffled)"), nil)
-	camsCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.hear_cameras", "Hear Through Security Cameras"), nil)
+	commsCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.comms_mute", "Mute During Comms Sabotage"), nil, voiceRefresh.Request)
+	muteVentCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.mute_in_vent", "Mute Players Inside Vents"), nil, voiceRefresh.Request)
+	hearVentCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.hear_in_vent", "Players in Vents Can Hear Outside"), nil, voiceRefresh.Request)
+	camsCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.hear_cameras", "Hear Through Security Cameras"), nil, voiceRefresh.Request)
 	camVolSlider := newLabeledSlider(0, 1.5, 0.05, func(v float64) string {
 		return fmt.Sprintf("%.0f%%", v*100)
 	})
-	ghostsHearCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.ghosts_hear_living", "Ghosts Can Hear Living Players"), nil)
-	ghostsProxCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.ghosts_proximity", "Ghosts Hear Living with Proximity Distance"), nil)
+	ghostsHearCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.ghosts_hear_living", "Ghosts Can Hear Living Players"), nil, voiceRefresh.Request)
+	ghostsProxCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.ghosts_proximity", "Apply Proximity to Ghosts Hearing Living"), nil, voiceRefresh.Request)
 	ghostsVolSlider := newLabeledSlider(0, 1.5, 0.05, func(v float64) string {
 		return fmt.Sprintf("%.0f%%", v*100)
 	})
-	introMuteCheck := widget.NewCheck(lang.LocalizeKey("voice.rule.mute_intro", "Mute During Role Intro"), nil)
+	introMuteCheck := newWrappedCheck(lang.LocalizeKey("voice.rule.mute_intro", "Mute During Role Intro"), nil, voiceRefresh.Request)
 	resetRulesBtn := widget.NewButtonWithIcon(
 		lang.LocalizeKey("settings.voice.room_rules.reset", "Reset Room Rules to Defaults"),
 		theme.HistoryIcon(),
@@ -565,20 +572,20 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	syncWidgetsToUI()
 
 	// Wire widget callbacks after initial sync.
-	enabledCheck.OnChanged = func(b bool) {
+	enabledCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.Enabled = b
 		persistAndApply()
-	}
-	autoJoinCheck.OnChanged = func(b bool) {
+	})
+	autoJoinCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.AutoJoin = b
 		persistAndApply()
-	}
+	})
 	spatialSelect.OnChanged = func(sel string) {
 		if updating {
 			return
@@ -691,13 +698,13 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		tester.SetVolumes(cur.InputVolume, cur.OutputVolume)
 		schedulePersistAndApply()
 	}
-	noAudioAlertCheck.OnChanged = func(b bool) {
+	noAudioAlertCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.NoAudioAlert = b
 		persistAndApply()
-	}
+	})
 
 	inputModeSelect.OnChanged = func(sel string) {
 		if updating {
@@ -711,14 +718,14 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		updateInputControlStates()
 		persistAndApply()
 	}
-	vadAutoCheck.OnChanged = func(b bool) {
+	vadAutoCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.VADAuto = b
 		updateInputControlStates()
 		persistAndApply()
-	}
+	})
 	vadThreshSlider.cb = func(v float64) {
 		if updating {
 			return
@@ -747,20 +754,20 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		}
 		persistAndApply()
 	}
-	echoCheck.OnChanged = func(b bool) {
+	echoCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.EchoCancellation = b
 		persistAndApply()
-	}
-	agcCheck.OnChanged = func(b bool) {
+	})
+	agcCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.AGC = b
 		persistAndApply()
-	}
+	})
 
 	maxDistSlider.cb = func(v float64) {
 		if updating {
@@ -794,13 +801,13 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		cur.DefaultRoomConfig.RolloffFactor = float32(v)
 		schedulePersistAndApply()
 	}
-	wallsCheck.OnChanged = func(b bool) {
+	wallsCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.WallsBlockAudio = b
 		persistAndApply()
-	}
+	})
 	wallAttenSlider.cb = func(v float64) {
 		if updating {
 			return
@@ -808,34 +815,34 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		cur.DefaultRoomConfig.WallAttenuation = float32(v)
 		schedulePersistAndApply()
 	}
-	commsCheck.OnChanged = func(b bool) {
+	commsCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.DisableVoiceOnComms = b
 		persistAndApply()
-	}
-	muteVentCheck.OnChanged = func(b bool) {
+	})
+	muteVentCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.MuteInVent = b
 		persistAndApply()
-	}
-	hearVentCheck.OnChanged = func(b bool) {
+	})
+	hearVentCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.HearInVent = b
 		persistAndApply()
-	}
-	camsCheck.OnChanged = func(b bool) {
+	})
+	camsCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.HearThroughCameras = b
 		persistAndApply()
-	}
+	})
 	camVolSlider.cb = func(v float64) {
 		if updating {
 			return
@@ -843,20 +850,20 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		cur.DefaultRoomConfig.CameraVolumeScale = float32(v)
 		schedulePersistAndApply()
 	}
-	ghostsHearCheck.OnChanged = func(b bool) {
+	ghostsHearCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.GhostsHearLiving = b
 		persistAndApply()
-	}
-	ghostsProxCheck.OnChanged = func(b bool) {
+	})
+	ghostsProxCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.GhostsHearLivingProximity = b
 		persistAndApply()
-	}
+	})
 	ghostsVolSlider.cb = func(v float64) {
 		if updating {
 			return
@@ -864,13 +871,13 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		cur.DefaultRoomConfig.GhostsHearLivingVolume = float32(v)
 		schedulePersistAndApply()
 	}
-	introMuteCheck.OnChanged = func(b bool) {
+	introMuteCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
 		}
 		cur.DefaultRoomConfig.MuteDuringIntro = b
 		persistAndApply()
-	}
+	})
 	resetRulesBtn.OnTapped = func() {
 		cur.DefaultRoomConfig = proximity.DefaultRoomConfig()
 		syncWidgetsToUI()
@@ -904,9 +911,9 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		container.NewVBox(
 			enabledCheck,
 			autoJoinCheck,
-			settingsEntry(lang.LocalizeKey("settings.voice.spatial_mode", "Spatialization Mode"), spatialSelect),
-			newHintLabel(lang.LocalizeKey("settings.voice.spatial_mode.hint", "Stereo Panning & Wall Filter uses real-time PCM processing. Switch back to Volume Only if you experience audio glitches.")),
-			container.NewHBox(importDiscordBtn, debugSessionBtn, layout.NewSpacer()),
+			row(lang.LocalizeKey("settings.voice.spatial_mode", "Spatialization Mode"), spatialSelect),
+			newHintLabel(lang.LocalizeKey("settings.voice.spatial_mode.hint", "Stereo Panning & Wall Filter uses real-time PCM processing. Switch back to Volume Attenuation Only (Stable) if you experience audio glitches.")),
+			newWrapRow(voiceRefresh.Request, importDiscordBtn, debugSessionBtn),
 		),
 	)
 
@@ -914,18 +921,21 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		lang.LocalizeKey("settings.voice.card.devices", "Audio Devices & Volume"),
 		"",
 		container.NewVBox(
-			settingsEntry(lang.LocalizeKey("settings.voice.input_device", "Input Device"), inputSelect),
-			settingsEntry(lang.LocalizeKey("settings.voice.output_device", "Output Device"), outputSelect),
-			container.NewBorder(nil, nil, refreshDevicesBtn, nil, deviceStatusLabel),
-			settingsEntry(lang.LocalizeKey("settings.voice.input_volume", "Microphone Volume"), inputVolSlider.row),
-			settingsEntry(lang.LocalizeKey("settings.voice.output_volume", "Output Volume"), outputVolSlider.row),
+			row(lang.LocalizeKey("settings.voice.input_device", "Input Device"), inputSelect),
+			row(lang.LocalizeKey("settings.voice.output_device", "Output Device"), outputSelect),
+			container.NewVBox(
+				newWrapRow(voiceRefresh.Request, refreshDevicesBtn),
+				deviceStatusLabel,
+			),
+			row(lang.LocalizeKey("settings.voice.input_volume", "Input Volume"), inputVolSlider.row),
+			row(lang.LocalizeKey("settings.voice.output_volume", "Output Volume"), outputVolSlider.row),
 			noAudioAlertCheck,
 			widget.NewSeparator(),
 			widget.NewLabelWithStyle(lang.LocalizeKey("settings.voice.test.title", "Device Test"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			newHintLabel(lang.LocalizeKey("settings.voice.test.hint", "Verify microphone input levels and speaker test sound output.")),
-			container.NewHBox(micTestBtn, outputTestBtn, layout.NewSpacer()),
+			newWrapRow(voiceRefresh.Request, micTestBtn, outputTestBtn),
 			micLoopbackCheck,
-			container.NewBorder(nil, nil, nil, micDBLabel, micLevelBar),
+			container.NewBorder(nil, nil, nil, fixedWidthBox(settingsSliderValueWidth, micDBLabel), micLevelBar),
 			testStatusLabel,
 		),
 	)
@@ -934,12 +944,12 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		lang.LocalizeKey("settings.voice.card.input_processing", "Input Mode & Audio Processing"),
 		"",
 		container.NewVBox(
-			settingsEntry(lang.LocalizeKey("settings.voice.input_mode", "Input Mode"), inputModeSelect),
+			row(lang.LocalizeKey("settings.voice.input_mode", "Input Mode"), inputModeSelect),
 			vadAutoCheck,
-			settingsEntry(lang.LocalizeKey("settings.voice.vad_threshold", "Voice Activity Threshold"), vadThreshSlider.row),
-			settingsEntry(lang.LocalizeKey("settings.voice.ptt_delay", "Push-to-Talk Release Delay"), pttDelaySlider.row),
+			row(lang.LocalizeKey("settings.voice.vad_threshold", "Voice Activity Threshold"), vadThreshSlider.row),
+			row(lang.LocalizeKey("settings.voice.ptt_delay", "PTT Release Delay"), pttDelaySlider.row),
 			widget.NewSeparator(),
-			settingsEntry(lang.LocalizeKey("settings.voice.noise_mode", "Noise Reduction"), noiseSelect),
+			row(lang.LocalizeKey("settings.voice.noise_mode", "Noise Reduction"), noiseSelect),
 			echoCheck,
 			agcCheck,
 		),
@@ -949,7 +959,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		lang.LocalizeKey("settings.voice.card.hotkeys", "Global Hotkeys"),
 		"",
 		container.NewVBox(
-			newHintLabel(lang.LocalizeKey("settings.voice.hotkeys.hint", "Works even while Among Us is focused. Mouse4/Mouse5 and modifier combinations (Ctrl/Alt/Shift) are supported.")),
+			newHintLabel(lang.LocalizeKey("settings.voice.hotkeys.hint", "Works even while Among Us is focused. Supports Mouse4/Mouse5 and modifier keys (Ctrl/Alt/Shift). Press Esc to cancel.")),
 			muteHotkeyRow,
 			deafHotkeyRow,
 			pttHotkeyRow,
@@ -957,26 +967,26 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	)
 
 	roomRulesCard := widget.NewCard(
-		lang.LocalizeKey("settings.voice.card.room_rules", "Default Room Proximity Rules (Host)"),
+		lang.LocalizeKey("settings.voice.card.room_rules", "Default Room Rules (Host)"),
 		"",
 		container.NewVBox(
 			newHintLabel(lang.LocalizeKey("settings.voice.room_rules.hint", "Applied automatically when you are the host of an Among Us room and synced to all voice participants.")),
-			settingsEntry(lang.LocalizeKey("voice.rule.max_distance", "Max Hearing Distance"), maxDistSlider.row),
-			settingsEntry(lang.LocalizeKey("voice.rule.min_distance", "Full Volume Distance"), minDistSlider.row),
-			settingsEntry(lang.LocalizeKey("voice.rule.falloff_curve", "Falloff Curve"), curveSelect),
-			settingsEntry(lang.LocalizeKey("voice.rule.rolloff", "Rolloff Exponent"), rolloffSlider.row),
+			row(lang.LocalizeKey("voice.rule.max_distance", "Max Hearing Distance"), maxDistSlider.row),
+			row(lang.LocalizeKey("voice.rule.min_distance", "Full Volume Distance"), minDistSlider.row),
+			row(lang.LocalizeKey("voice.rule.falloff_curve", "Falloff Curve"), curveSelect),
+			row(lang.LocalizeKey("voice.rule.rolloff", "Rolloff Exponent"), rolloffSlider.row),
 			wallsCheck,
-			settingsEntry(lang.LocalizeKey("voice.rule.wall_atten", "Wall Attenuation (0-1)"), wallAttenSlider.row),
+			row(lang.LocalizeKey("voice.rule.wall_atten", "Wall Attenuation"), wallAttenSlider.row),
 			commsCheck,
 			muteVentCheck,
 			hearVentCheck,
 			camsCheck,
-			settingsEntry(lang.LocalizeKey("voice.rule.cam_vol", "Camera Volume Scale"), camVolSlider.row),
+			row(lang.LocalizeKey("voice.rule.cam_vol", "Camera Volume"), camVolSlider.row),
 			ghostsHearCheck,
 			ghostsProxCheck,
-			settingsEntry(lang.LocalizeKey("voice.rule.ghost_vol", "Ghost Hearing Scale"), ghostsVolSlider.row),
+			row(lang.LocalizeKey("voice.rule.ghost_vol", "Ghost Hearing Volume"), ghostsVolSlider.row),
 			introMuteCheck,
-			container.NewHBox(resetRulesBtn, layout.NewSpacer()),
+			newWrapRow(voiceRefresh.Request, resetRulesBtn),
 		),
 	)
 
@@ -987,38 +997,10 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		hotkeysCard,
 		roomRulesCard,
 	)
-	return container.NewVScroll(container.NewPadded(content)), stopVoiceTest
-}
-
-type labeledSlider struct {
-	slider *widget.Slider
-	label  *widget.Label
-	row    *fyne.Container
-	format func(float64) string
-	cb     func(float64)
-}
-
-func newLabeledSlider(min, max, step float64, format func(float64) string) *labeledSlider {
-	ls := &labeledSlider{
-		slider: widget.NewSlider(min, max),
-		label:  widget.NewLabel(format(min)),
-		format: format,
-	}
-	ls.slider.Step = step
-	ls.label.Alignment = fyne.TextAlignTrailing
-	ls.row = container.NewBorder(nil, nil, nil, ls.label, ls.slider)
-	ls.slider.OnChanged = func(v float64) {
-		ls.label.SetText(ls.format(v))
-		if ls.cb != nil {
-			ls.cb(v)
-		}
-	}
-	return ls
-}
-
-func (ls *labeledSlider) SetValue(v float64) {
-	ls.slider.SetValue(v)
-	ls.label.SetText(ls.format(v))
+	scroll := container.NewVScroll(container.NewPadded(content))
+	voiceRefresh.scroll = scroll
+	voiceRefresh.content = content
+	return scroll, stopVoiceTest
 }
 
 func buildDeviceEntries(devs []discord.AudioDeviceInfo, defaultLabel, defaultBadge, savedID, unavailableSuffix string) ([]voiceDeviceEntry, string) {

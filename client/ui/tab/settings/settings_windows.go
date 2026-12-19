@@ -29,7 +29,6 @@ import (
 	"fyne.io/fyne/v2/data/binding"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/lang"
-	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"golang.org/x/sys/windows"
@@ -338,9 +337,10 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 
 	revision := fyne.CurrentApp().Metadata().Custom["revision"]
 	revision = revision[:min(7, len(revision))]
-	versionContent := widget.NewLabelWithStyle(lang.LocalizeKey("settings.app.version", "version: {{.Version}} ({{.Revision}})", map[string]any{"Version": s.state.Version, "Revision": revision}), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	versionContent := widget.NewLabelWithStyle(lang.LocalizeKey("settings.app.version", "Version: {{.Version}} ({{.Revision}})", map[string]any{"Version": s.state.Version, "Revision": revision}), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 	versionContent.Wrapping = fyne.TextWrapWord
-	basicPage := container.NewVScroll(container.NewVBox(
+	basicRefresh := &settingsPageRefresher{}
+	basicContent := container.NewVBox(
 		widget.NewCard(
 			lang.LocalizeKey("settings.app.title", "Mod of Us"),
 			lang.LocalizeKey("settings.app.subtitle",
@@ -376,21 +376,26 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 		widget.NewCard(
 			lang.LocalizeKey("settings.display_scale", "Display Scale"),
 			"",
-			settingsEntry(
-				lang.LocalizeKey("settings.display_scale_hint", "Adjust UI display scale"),
-				container.NewBorder(
-					nil,
-					s.DisplayScaleSlider,
-					nil,
-					container.New(layout.NewGridWrapLayout(fyne.NewSize(110, s.DisplayScaleSelect.MinSize().Height)), s.DisplayScaleSelect),
+			container.NewVBox(
+				settingsEntryWithRefresh(
+					lang.LocalizeKey("settings.display_scale_label", "Scale"),
+					container.NewBorder(
+						nil,
+						nil,
+						nil,
+						fixedWidthBox(84, s.DisplayScaleSelect),
+						s.DisplayScaleSlider,
+					),
+					basicRefresh.Request,
 				),
+				newHintLabel(lang.LocalizeKey("settings.display_scale_hint", "Adjust the UI display scale.")),
 			),
 		),
 		widget.NewCard(
 			lang.LocalizeKey("settings.auto_sharing", "Auto Sharing"),
 			"",
 			container.NewVBox(
-				s.AutoSharingCheck,
+				newWrappedCheckFor(s.AutoSharingCheck, lang.LocalizeKey("settings.auto_sharing_label", "Enable Room Auto Sharing"), basicRefresh.Request),
 				newHintLabel(lang.LocalizeKey("settings.auto_sharing_hint", "Automatically generate and update join link when joining a room.")),
 			),
 		),
@@ -398,7 +403,7 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 			lang.LocalizeKey("settings.tray_resident", "System Tray"),
 			"",
 			container.NewVBox(
-				s.TrayResidentCheck,
+				newWrappedCheckFor(s.TrayResidentCheck, lang.LocalizeKey("settings.tray_resident_label", "Stay in System Tray"), basicRefresh.Request),
 				newHintLabel(lang.LocalizeKey("settings.tray_resident_hint", "Keep running in the background and stay in the system tray when the window is closed.")),
 			),
 		),
@@ -406,9 +411,9 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 			lang.LocalizeKey("settings.autostart", "Run on Startup"),
 			"",
 			container.NewVBox(
-				s.AutoStartCheck,
+				newWrappedCheckFor(s.AutoStartCheck, lang.LocalizeKey("settings.autostart_label", "Launch on OS Startup"), basicRefresh.Request),
 				newHintLabel(lang.LocalizeKey("settings.autostart_hint", "Automatically start the application when Windows starts.")),
-				s.StartSilentCheck,
+				newWrappedCheckFor(s.StartSilentCheck, lang.LocalizeKey("settings.start_silent_label", "Start Minimized to Tray on OS Startup"), basicRefresh.Request),
 				newHintLabel(lang.LocalizeKey("settings.start_silent_hint", "Start the application minimized in the system tray when launching on OS startup.")),
 			),
 		),
@@ -417,7 +422,10 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 			"",
 			container.NewVBox(s.ClearCacheButton),
 		),
-	))
+	)
+	basicPage := container.NewVScroll(basicContent)
+	basicRefresh.scroll = basicPage
+	basicRefresh.content = basicContent
 
 	accountPage := container.NewVScroll(container.NewVBox(
 		widget.NewCard(
@@ -446,23 +454,27 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 	)
 	warningText.Wrapping = fyne.TextWrapBreak
 
-	advancedPage := container.NewVScroll(container.NewVBox(
+	advRefresh := &settingsPageRefresher{}
+	advancedContent := container.NewVBox(
 		warningText,
 		widget.NewCard(
 			lang.LocalizeKey("settings.update_channel", "Update Channel"),
 			"",
-			settingsEntry(lang.LocalizeKey("settings.update_branch_input", "Update Branch"), container.NewVBox(
-				s.BranchEntry,
+			container.NewVBox(
+				settingsEntryWithRefresh(lang.LocalizeKey("settings.update_branch_input", "Update Branch"), s.BranchEntry, advRefresh.Request),
 				s.BranchHintLabel,
 				s.BranchStatusLabel,
-			)),
+			),
 		),
 		widget.NewCard(
 			lang.LocalizeKey("settings.data_management", "Data Management"),
 			"",
 			container.NewVBox(s.DeleteAmongUsDataButton),
 		),
-	))
+	)
+	advancedPage := container.NewVScroll(advancedContent)
+	advRefresh.scroll = advancedPage
+	advRefresh.content = advancedContent
 
 	voicePage, stopVoiceTest := s.newVoiceSettingsPage()
 	openSourcePage := s.newOpenSourcePage()
@@ -470,7 +482,7 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 	pageTitles := []string{
 		lang.LocalizeKey("settings.page.general", "General"),
 		lang.LocalizeKey("settings.page.account", "Account"),
-		lang.LocalizeKey("settings.page.voice", "Voice / Proximity VC"),
+		lang.LocalizeKey("settings.page.voice", "Voice"),
 		lang.LocalizeKey("settings.page.advanced", "Advanced"),
 		lang.LocalizeKey("settings.page.opensource", "Open Source Licenses"),
 	}
@@ -515,7 +527,7 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 		navList,
 	)
 	navPanelMinWidth := canvas.NewRectangle(color.Transparent)
-	navPanelMinWidth.SetMinSize(fyne.NewSize(220, 0))
+	navPanelMinWidth.SetMinSize(fyne.NewSize(settingsNavMinWidth, 0))
 	navPanelContainer := container.NewStack(navPanelMinWidth, navPanel)
 	contentPanel := container.NewPadded(container.NewBorder(
 		container.NewVBox(pageTitle, widget.NewSeparator()),
@@ -581,7 +593,7 @@ func (s *Settings) refreshDiscordAccountInfo() {
 				s.discordLoginButton.Show()
 				s.discordLogoutButton.Hide()
 			} else {
-				s.discordAccountLabel.SetText(lang.LocalizeKey("settings.discord_login_in_progress_message", "Connecting..."))
+				s.discordAccountLabel.SetText(lang.LocalizeKey("settings.discord_connecting", "Connecting to Discord..."))
 				s.discordLoginButton.Disable()
 				s.discordLoginButton.Show()
 				s.discordLogoutButton.Hide()
@@ -903,17 +915,6 @@ func (b *truncatedButton) CreateRenderer() fyne.WidgetRenderer {
 		btn:   btn,
 		label: label,
 	}
-}
-
-func newHintLabel(text string) *widget.Label {
-	lbl := widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
-	lbl.Wrapping = fyne.TextWrapWord
-	return lbl
-}
-
-func settingsEntry(title string, content fyne.CanvasObject) fyne.CanvasObject {
-	label := widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	return container.New(layout.NewBorderLayout(nil, nil, label, nil), content, label)
 }
 
 func (s *Settings) onDisplayScaleChanged(selected string) {

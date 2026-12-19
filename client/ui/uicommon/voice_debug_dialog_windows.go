@@ -119,7 +119,7 @@ func ShowVoiceDebugDialog(state *State) {
 	body := container.NewBorder(toolbar, nil, nil, nil, scroll)
 
 	d := dialog.NewCustom(
-		lang.LocalizeKey("voice.debug.title", "Voice Session Debug Info"),
+		lang.LocalizeKey("voice.debug.title", "Voice Diagnostics"),
 		lang.LocalizeKey("common.close", "Close"),
 		body,
 		state.Window,
