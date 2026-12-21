@@ -3,9 +3,7 @@ package core
 import (
 	"compress/zlib"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -15,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +89,67 @@ type SharedRoomLink struct {
 	HostKey   string
 	ExpiresAt time.Time
 	InFlight  bool
+}
+
+const (
+	discordMinJoinSecretLen = 2
+	discordMaxJoinSecretLen = 128
+)
+
+// MatchesLobby reports whether this cached share link matches the running host lobby
+// and profile without touching disk.
+func (s SharedRoomLink) MatchesLobby(lobby *IPCLobbyInfo, profileID uuid.UUID) bool {
+	if lobby == nil || !lobby.IsConnected || profileID == uuid.Nil() {
+		return false
+	}
+	if lobby.IsHost != nil && !*lobby.IsHost {
+		return false
+	}
+	code := strings.ToUpper(strings.TrimSpace(lobby.LobbyCode))
+	ip := strings.TrimSpace(lobby.ServerIP)
+	if code == "" || ip == "" || lobby.ServerPort <= 0 {
+		return false
+	}
+	prefix := code + "|" + ip + "|" + fmt.Sprint(lobby.ServerPort) + "|"
+	suffix := "|" + profileID.String()
+	return strings.HasPrefix(s.RoomKey, prefix) && strings.HasSuffix(s.RoomKey, suffix)
+}
+
+func (a *App) activeJoinableShareForLobby(profileID uuid.UUID, lobby *IPCLobbyInfo, now time.Time) (SharedRoomLink, bool) {
+	if lobby == nil || !lobby.IsConnected || lobby.GameState != "Joined" {
+		return SharedRoomLink{}, false
+	}
+	if lobby.MaxPlayers <= 0 || lobby.JoinedPlayers <= 0 {
+		return SharedRoomLink{}, false
+	}
+	share := a.GetSharedRoom()
+	urlStr := strings.TrimSpace(share.URL)
+	if urlStr == "" || !share.ExpiresAt.After(now) {
+		return SharedRoomLink{}, false
+	}
+	if !share.MatchesLobby(lobby, profileID) {
+		return SharedRoomLink{}, false
+	}
+	if len(urlStr) < discordMinJoinSecretLen || len(urlStr) > discordMaxJoinSecretLen {
+		slog.Warn("Shared room URL length outside Discord join secret bounds", "length", len(urlStr))
+		return SharedRoomLink{}, false
+	}
+	share.URL = urlStr
+	return share, true
+}
+
+// HasActiveJoinableShare reports whether the local user is currently hosting an
+// actively shared lobby that can accept Discord invites and join requests.
+func (a *App) HasActiveJoinableShare() bool {
+	a.runningProfileMu.Lock()
+	profileID := a.runningProfileID
+	lobby := a.lobbyInfo
+	a.runningProfileMu.Unlock()
+	if profileID == uuid.Nil() {
+		return false
+	}
+	_, ok := a.activeJoinableShareForLobby(profileID, lobby, time.Now())
+	return ok
 }
 
 func (a *App) GetSharedRoom() SharedRoomLink {
@@ -272,20 +330,23 @@ func (a *App) updateRichPresence() {
 		} else {
 			act.SetState(lang.LocalizeKey("discord.status.in_lobby", "In Lobby")) // TODO: More detailed state based on GameState?
 		}
+		share, canAcceptJoin := a.activeJoinableShareForLobby(profileID, lobby, time.Now())
 		if lobby.MaxPlayers > 0 && lobby.JoinedPlayers > 0 {
-			p := sdk.NewActivityParty()
-			p.SetId(strings.ToLower(lobby.GameState) + "/" + hex.EncodeToString(new(sha256.Sum256([]byte(lobby.MatchMakerIp + ":" + strconv.Itoa(lobby.MatchMakerPort) + "@" + lobby.LobbyCode)))[:]))
-			p.SetMaxSize(int32(lobby.MaxPlayers))
-			p.SetCurrentSize(int32(lobby.JoinedPlayers))
-			if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
-				p.SetPrivacy(sdk.ActivityPartyPrivacyPublic)
-			} else {
-				p.SetPrivacy(sdk.ActivityPartyPrivacyPrivate)
+			lobbyHash := discord.ComputeLobbyHashHex(lobby.MatchMakerIp, lobby.MatchMakerPort, lobby.ServerIP, lobby.ServerPort, lobby.LobbyCode)
+			if partyID := discord.FormatPartyID(lobby.GameState, lobbyHash, canAcceptJoin); partyID != "" {
+				p := sdk.NewActivityParty()
+				p.SetId(partyID)
+				p.SetMaxSize(int32(lobby.MaxPlayers))
+				p.SetCurrentSize(int32(lobby.JoinedPlayers))
+				if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
+					p.SetPrivacy(sdk.ActivityPartyPrivacyPublic)
+				} else {
+					p.SetPrivacy(sdk.ActivityPartyPrivacyPrivate)
+				}
+				act.SetParty(p)
 			}
-			act.SetParty(p)
 		}
-		share := a.GetSharedRoom()
-		if lobby.GameState == "Joined" && share.URL != "" && share.ExpiresAt.After(time.Now()) {
+		if canAcceptJoin {
 			secrets := sdk.NewActivitySecrets()
 			secrets.SetJoin(share.URL)
 			act.SetSecrets(secrets)

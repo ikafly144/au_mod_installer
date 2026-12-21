@@ -10,6 +10,7 @@ import (
 	discord "github.com/ikafly144/discord_social_sdk"
 
 	"github.com/ikafly144/au_mod_installer/client/proximity"
+	commonrest "github.com/ikafly144/au_mod_installer/common/rest"
 )
 
 var _ proximity.BlockListProvider = (*DiscordService)(nil)
@@ -99,10 +100,7 @@ func buildRelationshipEntry(rel *discord.RelationshipHandle, user *discord.UserH
 					partyMax = party.MaxSize()
 					partyCur = party.CurrentSize()
 					party.Drop()
-					if friendPartyID != "" {
-						parts := strings.Split(friendPartyID, "/")
-						friendLobbyHash = parts[len(parts)-1]
-					}
+					friendLobbyHash = ExtractLobbyHashFromPartyID(friendPartyID)
 				}
 				var friendJoinSecret string
 				if secrets, hasSec := act.Secrets(); hasSec {
@@ -114,24 +112,66 @@ func buildRelationshipEntry(rel *discord.RelationshipHandle, user *discord.UserH
 				} else if myShareURL != "" && friendJoinSecret != "" && myShareURL == friendJoinSecret {
 					entry.InSameSession = true
 				}
-				if !entry.InSameSession {
-					if friendJoinSecret != "" {
-						entry.CanJoin = true
-					} else if hasParty && friendPartyID != "" {
-						if partyMax <= 0 || partyCur < partyMax {
-							entry.CanJoin = true
-						}
-					}
-				}
+				entry.CanJoin = canJoinFriendActivity(entry.InSameSession, hasParty, friendPartyID, friendJoinSecret, partyCur, partyMax)
 			}
 		}
 	}
 	return entry
 }
 
-// ComputeLobbyHashHex builds the lobby hash format used in Rich Presence party IDs.
-func ComputeLobbyHashHex(matchMakerIP string, matchMakerPort int, lobbyCode string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d@%s", matchMakerIP, matchMakerPort, lobbyCode)))
+const PartyIDPrefixJoinable = "joinable/"
+
+// FormatPartyID builds the Rich Presence party ID for a room.
+// When joinable is true (hosting an actively shared lobby), the "joinable/" prefix
+// signals to other Mod of Us clients that SendActivityJoinRequest can succeed, while
+// keeping the trailing lobby hash for InSameSession matching.
+func FormatPartyID(gameState, lobbyHash string, joinable bool) string {
+	hash := strings.ToLower(strings.TrimSpace(lobbyHash))
+	if hash == "" {
+		return ""
+	}
+	if joinable {
+		return PartyIDPrefixJoinable + hash
+	}
+	prefix := strings.ToLower(strings.TrimSpace(gameState))
+	if prefix == "" || prefix == "joinable" {
+		prefix = "lobby"
+	}
+	return prefix + "/" + hash
+}
+
+// IsJoinablePartyID reports whether partyID advertises an actively shared, joinable lobby.
+func IsJoinablePartyID(partyID string) bool {
+	trimmed := strings.TrimSpace(partyID)
+	if len(trimmed) <= len(PartyIDPrefixJoinable) {
+		return false
+	}
+	return strings.EqualFold(trimmed[:len(PartyIDPrefixJoinable)], PartyIDPrefixJoinable) &&
+		ExtractLobbyHashFromPartyID(trimmed) != ""
+}
+
+func canJoinFriendActivity(inSameSession, hasParty bool, partyID, joinSecret string, partyCur, partyMax int32) bool {
+	if inSameSession {
+		return false
+	}
+	hasOpenSlot := partyMax <= 0 || partyCur < partyMax
+	if !hasOpenSlot {
+		return false
+	}
+	if strings.TrimSpace(joinSecret) != "" {
+		return true
+	}
+	return hasParty && IsJoinablePartyID(partyID)
+}
+
+// ComputeLobbyHashHex builds the canonical lobby hash used in Rich Presence party IDs
+// and friend-list InSameSession / join-request matching.
+func ComputeLobbyHashHex(matchMakerIP string, matchMakerPort int, serverIP string, serverPort int, lobbyCode string) string {
+	tag := commonrest.FormatLobbyEndpointTag(matchMakerIP, matchMakerPort, serverIP, serverPort, lobbyCode)
+	if tag == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(tag))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -144,6 +184,53 @@ func ExtractLobbyHashFromPartyID(partyID string) string {
 	}
 	parts := strings.Split(trimmed, "/")
 	return strings.ToLower(strings.TrimSpace(parts[len(parts)-1]))
+}
+
+// IsUserInSameSession checks the friend's current Discord GameActivity against the local
+// lobby hash or share URL.
+func (s *DiscordService) IsUserInSameSession(userID uint64, myLobbyHash, myShareURL string) bool {
+	if !s.IsLoggedIn() || s.client == nil || userID == 0 {
+		return false
+	}
+	myLobbyHash = strings.TrimSpace(myLobbyHash)
+	myShareURL = strings.TrimSpace(myShareURL)
+	if myLobbyHash == "" && myShareURL == "" {
+		return false
+	}
+	user, ok := s.client.GetUser(userID)
+	if !ok {
+		return false
+	}
+	defer user.Drop()
+	act, ok := user.GameActivity()
+	if !ok {
+		return false
+	}
+	defer act.Drop()
+	appID, hasAppID := act.ApplicationId()
+	clientAppID := s.client.GetApplicationId()
+	if !hasAppID || (appID != ApplicationID && (clientAppID == 0 || appID != clientAppID)) {
+		return false
+	}
+	if myLobbyHash != "" {
+		if party, ok := act.Party(); ok {
+			friendHash := ExtractLobbyHashFromPartyID(party.Id())
+			party.Drop()
+			if friendHash != "" && strings.EqualFold(myLobbyHash, friendHash) {
+				return true
+			}
+		}
+	}
+	if myShareURL != "" {
+		if secrets, ok := act.Secrets(); ok {
+			secretJoin := strings.TrimSpace(secrets.Join())
+			secrets.Drop()
+			if secretJoin != "" && secretJoin == myShareURL {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *DiscordService) GetRelationshipsSnapshot(myLobbyHash, myShareURL string) (RelationshipsSnapshot, error) {

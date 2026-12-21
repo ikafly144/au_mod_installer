@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"encoding/base64"
 	"encoding/json/v2"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ikafly144/au_mod_installer/client/rest"
+	commonrest "github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/common/rest/model"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 	"github.com/ikafly144/au_mod_installer/pkg/profile"
@@ -204,4 +206,88 @@ func TestApp_SharedProfileURI_V1AndV2(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unsupported profile version: v3")
 	})
+}
+
+func TestApp_ActiveJoinableShareForLobby(t *testing.T) {
+	now := time.Now()
+	profileID := uuid.New()
+	isHostTrue := true
+	isHostFalse := false
+	baseLobby := &IPCLobbyInfo{
+		IsConnected:    true,
+		GameState:      "Joined",
+		LobbyCode:      "ABCDEF",
+		ServerIP:       "10.0.0.1",
+		ServerPort:     22023,
+		MatchMakerIp:   "match.example.com",
+		MatchMakerPort: 443,
+		IsHost:         &isHostTrue,
+		JoinedPlayers:  2,
+		MaxPlayers:     15,
+	}
+	roomKey := RoomKeyForCache(commonrest.RoomInfo{
+		LobbyCode:       baseLobby.LobbyCode,
+		ServerIP:        baseLobby.ServerIP,
+		ServerPort:      uint16(baseLobby.ServerPort),
+		MatchMakerIp:    baseLobby.MatchMakerIp,
+		MatchMakerPort:  uint16(baseLobby.MatchMakerPort),
+		GameVersion:     "2026.9.29",
+		LauncherVersion: "v2.0.0",
+	}, profileID)
+	validShare := SharedRoomLink{
+		RoomKey:   roomKey,
+		URL:       "https://example.com/api/v2/join_game?session_id=abc123",
+		ExpiresAt: now.Add(time.Hour),
+	}
+
+	app := &App{}
+	app.SetSharedRoom(validShare)
+	got, ok := app.activeJoinableShareForLobby(profileID, baseLobby, now)
+	assert.True(t, ok)
+	assert.Equal(t, validShare.URL, got.URL)
+
+	// Guest cannot advertise joinable share.
+	guestLobby := *baseLobby
+	guestLobby.IsHost = &isHostFalse
+	_, ok = app.activeJoinableShareForLobby(profileID, &guestLobby, now)
+	assert.False(t, ok)
+
+	// Started game is not joinable.
+	startedLobby := *baseLobby
+	startedLobby.GameState = "Started"
+	_, ok = app.activeJoinableShareForLobby(profileID, &startedLobby, now)
+	assert.False(t, ok)
+
+	// Missing player counts is not joinable.
+	emptyLobby := *baseLobby
+	emptyLobby.MaxPlayers = 0
+	_, ok = app.activeJoinableShareForLobby(profileID, &emptyLobby, now)
+	assert.False(t, ok)
+
+	// Stale share cache from another room or profile is rejected.
+	otherRoomLobby := *baseLobby
+	otherRoomLobby.LobbyCode = "ZZZZZZ"
+	_, ok = app.activeJoinableShareForLobby(profileID, &otherRoomLobby, now)
+	assert.False(t, ok)
+	_, ok = app.activeJoinableShareForLobby(uuid.New(), baseLobby, now)
+	assert.False(t, ok)
+
+	// Expired, empty, or overly long URL (>128 bytes) is rejected.
+	expired := validShare
+	expired.ExpiresAt = now.Add(-time.Second)
+	app.SetSharedRoom(expired)
+	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
+	assert.False(t, ok)
+
+	emptyURL := validShare
+	emptyURL.URL = ""
+	app.SetSharedRoom(emptyURL)
+	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
+	assert.False(t, ok)
+
+	tooLong := validShare
+	tooLong.URL = "https://example.com/" + strings.Repeat("a", 120)
+	app.SetSharedRoom(tooLong)
+	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
+	assert.False(t, ok)
 }
