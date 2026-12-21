@@ -22,9 +22,9 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
-	"github.com/ikafly144/au_mod_installer/client/proximity"
-	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
-	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
+	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
 )
 
 const (

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"uuid"
 
-	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/modmgr"
 )
 
 type Manager struct {

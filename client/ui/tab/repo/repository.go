@@ -24,11 +24,11 @@ import (
 
 	"uuid"
 
-	"github.com/ikafly144/au_mod_installer/client/core"
-	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
-	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
-	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
-	"github.com/ikafly144/au_mod_installer/pkg/profile"
+	"github.com/ikafly144/au_mod_installer/v2/client/core"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/modmgr"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/profile"
 
 	_ "image/gif"
 	_ "image/jpeg"

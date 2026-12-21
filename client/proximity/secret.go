@@ -4,7 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 
-	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
+	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 const lobbyIDHashPrefix = "mod-of-us:prox-vc:v1:"

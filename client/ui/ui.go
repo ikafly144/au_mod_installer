@@ -14,11 +14,11 @@ import (
 
 	"github.com/zzl/go-win32api/v2/win32"
 
-	"github.com/ikafly144/au_mod_installer/client/ui/tab/launcher"
-	"github.com/ikafly144/au_mod_installer/client/ui/tab/repo"
-	servertab "github.com/ikafly144/au_mod_installer/client/ui/tab/server"
-	"github.com/ikafly144/au_mod_installer/client/ui/tab/settings"
-	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/launcher"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/repo"
+	servertab "github.com/ikafly144/au_mod_installer/v2/client/ui/tab/server"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/settings"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"

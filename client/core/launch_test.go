@@ -8,11 +8,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/ikafly144/au_mod_installer/client/bundled/lobbyutils"
-	"github.com/ikafly144/au_mod_installer/client/bundled/profileisolation"
-	"github.com/ikafly144/au_mod_installer/common/rest/model"
-	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
-	"github.com/ikafly144/au_mod_installer/pkg/profile"
+	"github.com/ikafly144/au_mod_installer/v2/client/bundled/lobbyutils"
+	"github.com/ikafly144/au_mod_installer/v2/client/bundled/profileisolation"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest/model"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/modmgr"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/profile"
 )
 
 func TestHasBepInExDependency(t *testing.T) {

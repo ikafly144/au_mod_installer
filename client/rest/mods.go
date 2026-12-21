@@ -17,9 +17,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ikafly144/au_mod_installer/common/rest"
-	"github.com/ikafly144/au_mod_installer/common/rest/model"
-	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest/model"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/modmgr"
 )
 
 func (c *clientImpl) GetModIDs(limit int, after string, before string) ([]string, error) {

@@ -6,7 +6,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	"github.com/ikafly144/au_mod_installer/server/model"
+	"github.com/ikafly144/au_mod_installer/v2/server/model"
 )
 
 func (f *commandFactory) newVersionEditCommand() *cli.Command {

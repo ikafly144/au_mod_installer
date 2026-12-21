@@ -14,8 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
-	"github.com/ikafly144/au_mod_installer/common/rest/model"
+	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 )
 
 func TestClientImpl_CheckForUpdates(t *testing.T) {

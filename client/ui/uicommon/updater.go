@@ -19,9 +19,9 @@ import (
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/widget"
 
-	"github.com/ikafly144/au_mod_installer/client/rest"
-	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
-	"github.com/ikafly144/au_mod_installer/common/versioning"
+	"github.com/ikafly144/au_mod_installer/v2/client/rest"
+	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 )
 
 func FindBranchVersion(info *restcommon.VersionInfo, branch string) string {
@@ -278,7 +278,7 @@ func (s *State) StartPeriodicUpdateChecker(ctx context.Context) {
 	}()
 }
 
-const latestReleasePageURL = "https://github.com/ikafly144/au_mod_installer/releases/latest"
+const latestReleasePageURL = "https://github.com/ikafly144/au_mod_installer/v2/releases/latest"
 
 var errNoNewerVersionAvailable = errors.New("no newer version available")
 

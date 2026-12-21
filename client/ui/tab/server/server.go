@@ -23,8 +23,8 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"golang.org/x/sys/windows"
 
-	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
-	"github.com/ikafly144/au_mod_installer/pkg/unityrichtext"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/unityrichtext"
 )
 
 const regionInfoFileName = "regioninfo.json"

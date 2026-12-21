@@ -24,15 +24,15 @@ import (
 
 	sdk "github.com/ikafly144/discord_social_sdk"
 
-	"github.com/ikafly144/au_mod_installer/client/discord"
-	"github.com/ikafly144/au_mod_installer/client/proximity"
-	"github.com/ikafly144/au_mod_installer/client/rest"
-	commonrest "github.com/ikafly144/au_mod_installer/common/rest"
-	"github.com/ikafly144/au_mod_installer/common/versioning"
-	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
-	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
-	"github.com/ikafly144/au_mod_installer/pkg/profile"
-	"github.com/ikafly144/au_mod_installer/pkg/progress"
+	"github.com/ikafly144/au_mod_installer/v2/client/discord"
+	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
+	"github.com/ikafly144/au_mod_installer/v2/client/rest"
+	commonrest "github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/modmgr"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/profile"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/progress"
 )
 
 const (

@@ -14,7 +14,7 @@ import (
 
 	"github.com/Microsoft/go-winio"
 
-	"github.com/ikafly144/au_mod_installer/client/proximity"
+	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
 )
 
 // StartProximityIPC connects to LobbyUtilsProximityPipe-<pid> and streams 20Hz GameSnapshots

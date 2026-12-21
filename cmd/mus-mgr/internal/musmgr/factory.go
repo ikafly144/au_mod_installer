@@ -6,7 +6,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 
-	gormrepo "github.com/ikafly144/au_mod_installer/server/repository/gorm"
+	gormrepo "github.com/ikafly144/au_mod_installer/v2/server/repository/gorm"
 )
 
 type commandFactory struct {

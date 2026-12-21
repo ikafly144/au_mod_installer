@@ -15,11 +15,11 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
-	"github.com/ikafly144/au_mod_installer/client/audiotest"
-	"github.com/ikafly144/au_mod_installer/client/discord"
-	"github.com/ikafly144/au_mod_installer/client/hotkey"
-	"github.com/ikafly144/au_mod_installer/client/proximity"
-	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/client/audiotest"
+	"github.com/ikafly144/au_mod_installer/v2/client/discord"
+	"github.com/ikafly144/au_mod_installer/v2/client/hotkey"
+	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 )
 
 type voiceDeviceEntry struct {

@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/ikafly144/au_mod_installer/client/proximity"
+	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
 )
 
 func TestLeaveOrphanLobbyWithRetry_SucceedsAfterTransientFailures(t *testing.T) {

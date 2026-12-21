@@ -13,7 +13,7 @@ import (
 
 	"uuid"
 
-	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
 )
 
 var ErrProfileLaunchBusy = errors.New("profile launch is already running")

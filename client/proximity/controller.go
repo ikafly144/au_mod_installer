@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ikafly144/au_mod_installer/common/versioning"
+	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 )
 
 const (

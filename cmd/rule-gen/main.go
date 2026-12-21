@@ -13,8 +13,8 @@ import (
 	"github.com/google/go-github/v93/github"
 	"github.com/urfave/cli/v3"
 
-	"github.com/ikafly144/au_mod_installer/common/githubrelease"
-	"github.com/ikafly144/au_mod_installer/common/rest/model"
+	"github.com/ikafly144/au_mod_installer/v2/common/githubrelease"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 )
 
 type Dependency struct {

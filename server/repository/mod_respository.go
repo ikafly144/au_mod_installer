@@ -1,7 +1,7 @@
 package repository
 
 import (
-	"github.com/ikafly144/au_mod_installer/server/model"
+	"github.com/ikafly144/au_mod_installer/v2/server/model"
 )
 
 type ModRepository interface {

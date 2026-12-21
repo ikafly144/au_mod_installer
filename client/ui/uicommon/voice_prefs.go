@@ -11,9 +11,9 @@ import (
 
 	"fyne.io/fyne/v2"
 
-	"github.com/ikafly144/au_mod_installer/client/discord"
-	"github.com/ikafly144/au_mod_installer/client/hotkey"
-	"github.com/ikafly144/au_mod_installer/client/proximity"
+	"github.com/ikafly144/au_mod_installer/v2/client/discord"
+	"github.com/ikafly144/au_mod_installer/v2/client/hotkey"
+	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
 )
 
 const (

@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
+	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 func TestShareGameDedupeKeyPreventsPipeCollision(t *testing.T) {

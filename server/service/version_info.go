@@ -10,8 +10,8 @@ import (
 
 	"github.com/google/go-github/v93/github"
 
-	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
-	"github.com/ikafly144/au_mod_installer/common/versioning"
+	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 )
 
 const (

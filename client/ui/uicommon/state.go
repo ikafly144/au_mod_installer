@@ -14,12 +14,12 @@ import (
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/widget"
 
-	"github.com/ikafly144/au_mod_installer/client/core"
-	"github.com/ikafly144/au_mod_installer/client/discord"
-	"github.com/ikafly144/au_mod_installer/client/hotkey"
-	"github.com/ikafly144/au_mod_installer/client/proximity"
-	"github.com/ikafly144/au_mod_installer/client/rest"
-	"github.com/ikafly144/au_mod_installer/pkg/profile"
+	"github.com/ikafly144/au_mod_installer/v2/client/core"
+	"github.com/ikafly144/au_mod_installer/v2/client/discord"
+	"github.com/ikafly144/au_mod_installer/v2/client/hotkey"
+	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
+	"github.com/ikafly144/au_mod_installer/v2/client/rest"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/profile"
 )
 
 type Option func(*Config)

@@ -9,7 +9,7 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/lang"
 
-	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 )
 
 func setupSystemTray(w fyne.Window, state *uicommon.State, onQuit func()) {

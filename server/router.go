@@ -18,9 +18,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/ikafly144/au_mod_installer/common/rest"
-	restmodel "github.com/ikafly144/au_mod_installer/common/rest/model"
-	"github.com/ikafly144/au_mod_installer/server/service"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
+	"github.com/ikafly144/au_mod_installer/v2/server/service"
 )
 
 const (
@@ -786,7 +786,7 @@ var joinGameTemplateFS embed.FS
 
 var joinGameTemplate = template.Must(template.ParseFS(joinGameTemplateFS, "templates/join_game.tmpl"))
 
-const launcherReleaseURL = "https://github.com/ikafly144/au_mod_installer/releases/latest"
+const launcherReleaseURL = "https://github.com/ikafly144/au_mod_installer/v2/releases/latest"
 
 type joinGameData struct {
 	Status     string

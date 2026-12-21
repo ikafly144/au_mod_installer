@@ -19,8 +19,8 @@ import (
 
 	"github.com/nightlyone/lockfile"
 
-	"github.com/ikafly144/au_mod_installer/client/rest"
-	"github.com/ikafly144/au_mod_installer/common/versioning"
+	"github.com/ikafly144/au_mod_installer/v2/client/rest"
+	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 )
 
 var defaultServer = "https://modofus.sabafly.net/api/v2"

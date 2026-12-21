@@ -1,6 +1,6 @@
 package aumgr
 
-import "github.com/ikafly144/au_mod_installer/common/rest/model"
+import "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 
 type BinaryType string
 

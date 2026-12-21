@@ -5,7 +5,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/ikafly144/au_mod_installer/cmd/mus-mgr/internal/musmgr"
+	"github.com/ikafly144/au_mod_installer/v2/cmd/mus-mgr/internal/musmgr"
 )
 
 func main() {

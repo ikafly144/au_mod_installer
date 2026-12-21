@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
+	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 const (

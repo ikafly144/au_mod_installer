@@ -13,7 +13,7 @@ import (
 
 	"github.com/google/go-github/v93/github"
 
-	"github.com/ikafly144/au_mod_installer/common/githubrelease"
+	"github.com/ikafly144/au_mod_installer/v2/common/githubrelease"
 )
 
 type Dependency struct {

@@ -14,7 +14,7 @@ import (
 
 	"github.com/Microsoft/go-winio"
 
-	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
 )
 
 type ipcResponse struct {

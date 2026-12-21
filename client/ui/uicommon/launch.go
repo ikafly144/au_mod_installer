@@ -10,11 +10,11 @@ import (
 
 	"uuid"
 
-	"github.com/ikafly144/au_mod_installer/client/bundled/lobbyutils"
-	"github.com/ikafly144/au_mod_installer/client/bundled/profileisolation"
-	"github.com/ikafly144/au_mod_installer/client/core"
-	"github.com/ikafly144/au_mod_installer/common/versioning"
-	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
+	"github.com/ikafly144/au_mod_installer/v2/client/bundled/lobbyutils"
+	"github.com/ikafly144/au_mod_installer/v2/client/bundled/profileisolation"
+	"github.com/ikafly144/au_mod_installer/v2/client/core"
+	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
 )
 
 func (s *State) Launch(path string, directJoinEnabled bool, proximityVoiceEnabled bool, onFinished func()) {

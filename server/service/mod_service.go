@@ -1,9 +1,9 @@
 package service
 
 import (
-	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
-	"github.com/ikafly144/au_mod_installer/server/model"
-	"github.com/ikafly144/au_mod_installer/server/repository"
+	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/model"
+	"github.com/ikafly144/au_mod_installer/v2/server/repository"
 )
 
 type RoomPool string

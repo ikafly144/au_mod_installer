@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"os"
 
-	"github.com/ikafly144/au_mod_installer/common/rest"
-	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/modmgr"
 )
 
 func NewFileClient(file string) (*FileClient, error) {

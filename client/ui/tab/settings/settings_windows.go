@@ -33,9 +33,9 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"golang.org/x/sys/windows"
 
-	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
-	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
-	"github.com/ikafly144/au_mod_installer/common/versioning"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
+	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 )
 
 type Settings struct {
@@ -79,7 +79,7 @@ const (
 	displayScaleMax  = float32(2.0)
 	displayScaleStep = float32(0.1)
 
-	projectLicenseURL = "https://github.com/ikafly144/au_mod_installer/blob/master/LICENSE"
+	projectLicenseURL = "https://github.com/ikafly144/au_mod_installer/v2/blob/master/LICENSE"
 )
 
 var projectModulePath = func() string {

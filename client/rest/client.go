@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ikafly144/au_mod_installer/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 const (

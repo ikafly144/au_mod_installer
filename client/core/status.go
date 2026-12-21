@@ -9,12 +9,12 @@ import (
 
 	"uuid"
 
-	"github.com/ikafly144/au_mod_installer/client/proximity"
-	commonrest "github.com/ikafly144/au_mod_installer/common/rest"
-	"github.com/ikafly144/au_mod_installer/common/versioning"
-	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
-	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
-	"github.com/ikafly144/au_mod_installer/pkg/profile"
+	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
+	commonrest "github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/modmgr"
+	"github.com/ikafly144/au_mod_installer/v2/pkg/profile"
 )
 
 func (a *App) GetGameVersion(gamePath string) (string, error) {
