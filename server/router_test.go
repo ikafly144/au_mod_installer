@@ -23,44 +23,126 @@ import (
 type staticVersionInfoProvider struct{}
 
 func (staticVersionInfoProvider) GetVersionInfo(ctx context.Context) (*restcommon.VersionInfo, error) {
-	return &restcommon.VersionInfo{}, nil
+	return &restcommon.VersionInfo{
+		Branches: []restcommon.BranchInfo{{Name: "stable", Version: "v2.0.0"}},
+	}, nil
+}
+
+func mustNewRouter(t *testing.T, srv *service.ModService, vp service.VersionInfoProvider, pathPrefix string, spec string, trustedProxies ...string) http.Handler {
+	t.Helper()
+	mounts, err := ParseAPISchemas(spec)
+	require.NoError(t, err)
+	h, err := newRouter(srv, vp, RouterConfig{
+		PathPrefix:     pathPrefix,
+		Mounts:         mounts,
+		TrustedProxies: trustedProxies,
+	})
+	require.NoError(t, err)
+	return h
+}
+
+func postShareGameMultipart(t *testing.T, handler http.Handler, path string, fields map[string]string, aupack []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	if aupack != nil {
+		part, err := writer.CreateFormFile("aupack", "test.aupack")
+		require.NoError(t, err)
+		_, err = part.Write(aupack)
+		require.NoError(t, err)
+	}
+	for k, v := range fields {
+		require.NoError(t, writer.WriteField(k, v))
+	}
+	require.NoError(t, writer.Close())
+	req := httptest.NewRequest(http.MethodPost, path, body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Host = "example.com"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestParseAPISchemas(t *testing.T) {
+	validCases := []struct {
+		spec string
+		want []APISchemaMount
+	}{
+		{
+			spec: "v1,v2",
+			want: []APISchemaMount{
+				{MountPath: "v1", Target: APISchemaTargetV1},
+				{MountPath: "v2", Target: APISchemaTargetV2},
+			},
+		},
+		{
+			spec: "v1:deprecated,v2,staging:latest",
+			want: []APISchemaMount{
+				{MountPath: "v1", Target: APISchemaTargetDeprecated},
+				{MountPath: "v2", Target: APISchemaTargetV2},
+				{MountPath: "staging", Target: APISchemaTargetLatest},
+			},
+		},
+		{
+			spec: "latest, /beta/:v2",
+			want: []APISchemaMount{
+				{MountPath: "latest", Target: APISchemaTargetLatest},
+				{MountPath: "beta", Target: APISchemaTargetV2},
+			},
+		},
+	}
+	for _, tc := range validCases {
+		got, err := ParseAPISchemas(tc.spec)
+		require.NoError(t, err, tc.spec)
+		assert.Equal(t, tc.want, got, tc.spec)
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		"v1,,v2",
+		"staging",
+		"v3",
+		"staging:v3",
+		"v1,v1:deprecated",
+		"v1,V1:v2",
+		"health:latest",
+		"a/b:latest",
+		"..:latest",
+		"foo:bar:baz",
+	}
+	for _, spec := range invalidCases {
+		_, err := ParseAPISchemas(spec)
+		assert.Error(t, err, "expected error for %q", spec)
+	}
 }
 
 func TestRouter_ShareGame_AcceptsMultipartFormData(t *testing.T) {
 	srv := service.NewModService(nil)
-	handler := router(srv, staticVersionInfoProvider{}, "", "")
+	defer srv.Close()
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1,v2")
 
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-
-	part, err := writer.CreateFormFile("aupack", "test.aupack")
-	require.NoError(t, err)
-	_, err = part.Write([]byte("pack-data"))
-	require.NoError(t, err)
-	require.NoError(t, writer.WriteField("lobby_code", "ABCD"))
-	require.NoError(t, writer.WriteField("server_ip", "127.0.0.1"))
-	require.NoError(t, writer.WriteField("server_port", "22023"))
-	require.NoError(t, writer.WriteField("game_version", "2024.3.5"))
-	require.NoError(t, writer.WriteField("launcher_version", "v1.6.0"))
-	require.NoError(t, writer.Close())
-
-	req := httptest.NewRequest(http.MethodPost, "/share_game", body)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	rec := httptest.NewRecorder()
-
-	handler.ServeHTTP(rec, req)
+	rec := postShareGameMultipart(t, handler, "/api/v2/share_game", map[string]string{
+		"lobby_code":       "ABCD",
+		"server_ip":        "127.0.0.1",
+		"server_port":      "22023",
+		"game_version":     "2024.3.5",
+		"launcher_version": "v1.6.0",
+	}, []byte("pack-data"))
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	var rs struct {
 		SessionID string `json:"session_id"`
 		HostKey   string `json:"host_key"`
+		URL       string `json:"url"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rs))
 	assert.NotEmpty(t, rs.SessionID)
 	assert.NotEmpty(t, rs.HostKey)
+	assert.Contains(t, rs.URL, "/api/v2/join_game?session_id="+rs.SessionID)
 
-	// Verify /join_game returns game_version
-	joinReq := httptest.NewRequest(http.MethodGet, "/join_game?session_id="+rs.SessionID+"&download=1", nil)
+	// Verify /api/v2/join_game returns game_version and launcher_version
+	joinReq := httptest.NewRequest(http.MethodGet, "/api/v2/join_game?session_id="+rs.SessionID+"&download=1", nil)
 	joinRec := httptest.NewRecorder()
 	handler.ServeHTTP(joinRec, joinReq)
 	require.Equal(t, http.StatusOK, joinRec.Code)
@@ -70,35 +152,174 @@ func TestRouter_ShareGame_AcceptsMultipartFormData(t *testing.T) {
 	assert.Equal(t, "v1.6.0", downloadRs.Room.LauncherVersion)
 }
 
+func TestRouter_MultiVersion_IsolatedRoomPoolsAndAliases(t *testing.T) {
+	srv := service.NewModService(nil)
+	defer srv.Close()
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1,v2,staging:latest")
+
+	// Health check works at root and on every active mount.
+	for _, p := range []string{"/api/health", "/api/v1/health", "/api/v2/health", "/api/staging/health"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		assert.Equal(t, http.StatusOK, rec.Code, p)
+	}
+
+	// Create session on v1; launcher_version must be ignored on v1.
+	v1Rec := postShareGameMultipart(t, handler, "/api/v1/share_game", map[string]string{
+		"lobby_code":       "V1AA",
+		"game_version":     "2024.3.5",
+		"launcher_version": "v1.6.0",
+	}, []byte("v1-pack"))
+	require.Equal(t, http.StatusOK, v1Rec.Code)
+	var v1Rs restcommon.ShareGameResponse
+	require.NoError(t, json.Unmarshal(v1Rec.Body.Bytes(), &v1Rs))
+	assert.Equal(t, "http://example.com/api/v1/join_game?session_id="+v1Rs.SessionID, v1Rs.URL)
+
+	// Download from v1 succeeds without launcher_version; v2 and staging return 404.
+	v1Dl := httptest.NewRecorder()
+	handler.ServeHTTP(v1Dl, httptest.NewRequest(http.MethodGet, "/api/v1/join_game?session_id="+v1Rs.SessionID+"&download=1", nil))
+	require.Equal(t, http.StatusOK, v1Dl.Code)
+	var v1Data restcommon.JoinGameDownloadResponse
+	require.NoError(t, json.Unmarshal(v1Dl.Body.Bytes(), &v1Data))
+	assert.Empty(t, v1Data.Room.LauncherVersion)
+
+	for _, p := range []string{"/api/v2/join_game", "/api/staging/join_game"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p+"?session_id="+v1Rs.SessionID+"&download=1", nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, p)
+	}
+
+	// v1 join HTML emits join_game/v1 deep link pointing at /api/v1.
+	v1HTML := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/join_game?session_id="+v1Rs.SessionID, nil)
+	req.Host = "example.com"
+	handler.ServeHTTP(v1HTML, req)
+	require.Equal(t, http.StatusOK, v1HTML.Code)
+	assert.Contains(t, v1HTML.Body.String(), "mod-of-us://join_game/v1/"+v1Rs.SessionID+"?server=http%3A%2F%2Fexample.com%2Fapi%2Fv1")
+
+	// Create session on v2; shared with staging alias, isolated from v1.
+	v2Rec := postShareGameMultipart(t, handler, "/api/v2/share_game", map[string]string{
+		"lobby_code":       "V2BB",
+		"game_version":     "2026.9.29",
+		"launcher_version": "v2.0.0",
+	}, []byte("v2-pack"))
+	require.Equal(t, http.StatusOK, v2Rec.Code)
+	var v2Rs restcommon.ShareGameResponse
+	require.NoError(t, json.Unmarshal(v2Rec.Body.Bytes(), &v2Rs))
+	assert.Equal(t, "http://example.com/api/v2/join_game?session_id="+v2Rs.SessionID, v2Rs.URL)
+
+	v1Miss := httptest.NewRecorder()
+	handler.ServeHTTP(v1Miss, httptest.NewRequest(http.MethodGet, "/api/v1/join_game?session_id="+v2Rs.SessionID+"&download=1", nil))
+	assert.Equal(t, http.StatusNotFound, v1Miss.Code)
+
+	stagingDl := httptest.NewRecorder()
+	handler.ServeHTTP(stagingDl, httptest.NewRequest(http.MethodGet, "/api/staging/join_game?session_id="+v2Rs.SessionID+"&download=1", nil))
+	require.Equal(t, http.StatusOK, stagingDl.Code)
+	var stagingData restcommon.JoinGameDownloadResponse
+	require.NoError(t, json.Unmarshal(stagingDl.Body.Bytes(), &stagingData))
+	assert.Equal(t, "v2.0.0", stagingData.Room.LauncherVersion)
+
+	stagingHTML := httptest.NewRecorder()
+	sReq := httptest.NewRequest(http.MethodGet, "/api/staging/join_game?session_id="+v2Rs.SessionID, nil)
+	sReq.Host = "example.com"
+	handler.ServeHTTP(stagingHTML, sReq)
+	require.Equal(t, http.StatusOK, stagingHTML.Code)
+	assert.Contains(t, stagingHTML.Body.String(), "mod-of-us://join_game/v2/"+v2Rs.SessionID+"?server=http%3A%2F%2Fexample.com%2Fapi%2Fstaging")
+
+	// room_voice is absent on v1 (404) and shared between v2 and staging.
+	roomKey := strings.Repeat("1234567890abcdef", 4)
+	rvBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+
+	v1RV := httptest.NewRecorder()
+	handler.ServeHTTP(v1RV, httptest.NewRequest(http.MethodPost, "/api/v1/room_voice/sessions", bytes.NewReader(rvBody)))
+	assert.Equal(t, http.StatusNotFound, v1RV.Code)
+
+	v2RV := httptest.NewRecorder()
+	handler.ServeHTTP(v2RV, httptest.NewRequest(http.MethodPost, "/api/v2/room_voice/sessions", bytes.NewReader(rvBody)))
+	require.Equal(t, http.StatusOK, v2RV.Code)
+
+	// Same client_id on staging hits the shared v2 room pool -> 409 Conflict.
+	stagingRV := httptest.NewRecorder()
+	handler.ServeHTTP(stagingRV, httptest.NewRequest(http.MethodPost, "/api/staging/room_voice/sessions", bytes.NewReader(rvBody)))
+	assert.Equal(t, http.StatusConflict, stagingRV.Code)
+}
+
+func TestRouter_DeprecatedSchema(t *testing.T) {
+	srv := service.NewModService(nil)
+	defer srv.Close()
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1:deprecated,v2")
+
+	// Root health and v2 remain operational.
+	for _, p := range []string{"/api/health", "/api/v2/health", "/api/v2/version_info"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		assert.Equal(t, http.StatusOK, rec.Code, p)
+	}
+
+	// Deprecated v1 keeps GET /version_info at 200 OK for legacy auto-updates.
+	verRec := httptest.NewRecorder()
+	handler.ServeHTTP(verRec, httptest.NewRequest(http.MethodGet, "/api/v1/version_info", nil))
+	require.Equal(t, http.StatusOK, verRec.Code)
+	var ver restcommon.VersionInfo
+	require.NoError(t, json.Unmarshal(verRec.Body.Bytes(), &ver))
+	require.Len(t, ver.Branches, 1)
+	assert.Equal(t, "v2.0.0", ver.Branches[0].Version)
+
+	// All other endpoints under deprecated v1 return 410 Gone JSON with deprecation headers.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/health"},
+		{http.MethodGet, "/api/v1/mods"},
+		{http.MethodPost, "/api/v1/share_game"},
+		{http.MethodGet, "/api/v1/join_game?session_id=abc&download=1"},
+		{http.MethodPost, "/api/v1/room_voice/sessions"},
+		{http.MethodGet, "/api/v1"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		assert.Equal(t, http.StatusGone, rec.Code, tc.method+" "+tc.path)
+		assert.Equal(t, "true", rec.Header().Get(restcommon.HeaderDeprecation))
+		assert.Equal(t, restcommon.APIVersionLatest, rec.Header().Get(restcommon.HeaderAPILatestVersion))
+
+		var errBody restcommon.APIErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errBody), tc.path)
+		assert.Equal(t, restcommon.ErrorCodeAPIVersionDeprecated, errBody.Code)
+		assert.Equal(t, "v1", errBody.DeprecatedVersion)
+		assert.Equal(t, restcommon.APIVersionLatest, errBody.LatestVersion)
+	}
+
+	// Browser GET /api/v1/join_game returns 410 HTML update page without deep link redirect.
+	htmlRec := httptest.NewRecorder()
+	handler.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/api/v1/join_game?session_id=abc", nil))
+	assert.Equal(t, http.StatusGone, htmlRec.Code)
+	assert.Equal(t, "true", htmlRec.Header().Get(restcommon.HeaderDeprecation))
+	assert.Equal(t, "text/html; charset=utf-8", htmlRec.Header().Get("Content-Type"))
+	assert.Contains(t, htmlRec.Body.String(), "最新版をダウンロード")
+	assert.Contains(t, htmlRec.Body.String(), launcherReleaseURL)
+	assert.NotContains(t, htmlRec.Body.String(), "mod-of-us://join_game/")
+}
+
 func TestRouter_ShareGame_RejectsInvalidServerPort(t *testing.T) {
 	srv := service.NewModService(nil)
-	handler := router(srv, staticVersionInfoProvider{}, "", "")
+	defer srv.Close()
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2")
 
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-
-	part, err := writer.CreateFormFile("aupack", "test.aupack")
-	require.NoError(t, err)
-	_, err = part.Write([]byte("pack-data"))
-	require.NoError(t, err)
-	require.NoError(t, writer.WriteField("server_port", "not-a-number"))
-	require.NoError(t, writer.Close())
-
-	req := httptest.NewRequest(http.MethodPost, "/share_game", body)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	rec := httptest.NewRecorder()
-
-	handler.ServeHTTP(rec, req)
+	rec := postShareGameMultipart(t, handler, "/v2/share_game", map[string]string{
+		"server_port": "not-a-number",
+	}, []byte("pack-data"))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
 func TestJoinGameHTML(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
-		html := joinGameHTML("", "mod-of-us://join_game/v1/test-session?server=http%3A%2F%2Flocalhost%3A8080", true)
+		html := joinGameHTML("", "mod-of-us://join_game/v2/test-session?server=http%3A%2F%2Flocalhost%3A8080", true)
 		assert.Contains(t, html, "参加リンクを開いています...")
 		assert.NotContains(t, html, `class="error"`)
-		assert.Contains(t, html, `href="mod-of-us://join_game/v1/test-session?server=http%3A%2F%2Flocalhost%3A8080"`)
-		assert.Contains(t, html, `const link="mod-of-us:\/\/join_game\/v1\/test-session?server=http%3A%2F%2Flocalhost%3A8080";`)
+		assert.Contains(t, html, `href="mod-of-us://join_game/v2/test-session?server=http%3A%2F%2Flocalhost%3A8080"`)
+		assert.Contains(t, html, `const link="mod-of-us:\/\/join_game\/v2\/test-session?server=http%3A%2F%2Flocalhost%3A8080";`)
 		assert.Contains(t, html, launcherReleaseURL)
 	})
 
@@ -109,48 +330,46 @@ func TestJoinGameHTML(t *testing.T) {
 		assert.Contains(t, html, `href="mod-of-us://join_game/v1/test-session?error_type=invalid_session&amp;server=http%3A%2F%2Flocalhost%3A8080"`)
 		assert.Contains(t, html, launcherReleaseURL)
 	})
+
+	t.Run("deprecated version HTML omits deep link", func(t *testing.T) {
+		html := joinGameHTML("サポートが終了しました。", "", false)
+		assert.Contains(t, html, "サポートが終了しました。")
+		assert.Contains(t, html, "最新版をダウンロード")
+		assert.NotContains(t, html, "window.location.href")
+		assert.Contains(t, html, launcherReleaseURL)
+	})
 }
 
 func TestBuildJoinGameDeepLink(t *testing.T) {
 	assert.Equal(
 		t,
-		"mod-of-us://join_game/v1/test-session?server=http%3A%2F%2Flocalhost%3A8080",
-		buildJoinGameDeepLink("http://localhost:8080", "test-session", ""),
+		"mod-of-us://join_game/v2/test-session?server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv2",
+		buildJoinGameDeepLink("v2", "http://localhost:8080/api/v2", "test-session", ""),
 	)
 	assert.Equal(
 		t,
 		"mod-of-us://join_game/v1/test-session?error_type=invalid_session&server=http%3A%2F%2Flocalhost%3A8080",
-		buildJoinGameDeepLink("http://localhost:8080", "test-session", restcommon.JoinGameErrorInvalidSession),
+		buildJoinGameDeepLink("v1", "http://localhost:8080", "test-session", restcommon.JoinGameErrorInvalidSession),
 	)
 	assert.Equal(
 		t,
 		"mod-of-us://join_game/v1/test-session?error_type=session_not_found&server=http%3A%2F%2Flocalhost%3A8080",
-		buildJoinGameDeepLink("http://localhost:8080", "test-session", restcommon.JoinGameErrorSessionNotFound),
+		buildJoinGameDeepLink("v1", "http://localhost:8080", "test-session", restcommon.JoinGameErrorSessionNotFound),
 	)
 	assert.Equal(
 		t,
-		"mod-of-us://join_game/v1/test-session?error_type=session_expired&server=http%3A%2F%2Flocalhost%3A8080",
-		buildJoinGameDeepLink("http://localhost:8080", "test-session", restcommon.JoinGameErrorSessionExpired),
+		"mod-of-us://join_game/v2/test-session?error_type=session_expired&server=http%3A%2F%2Flocalhost%3A8080",
+		buildJoinGameDeepLink("v2", "http://localhost:8080", "test-session", restcommon.JoinGameErrorSessionExpired),
 	)
 }
 
 func TestRouter_JoinGame_HTML(t *testing.T) {
 	srv := service.NewModService(nil)
-	handler := router(srv, staticVersionInfoProvider{}, "", "")
+	defer srv.Close()
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v1,v2")
 
 	t.Run("valid session returns HTML", func(t *testing.T) {
-		body := &bytes.Buffer{}
-		writer := multipart.NewWriter(body)
-		part, err := writer.CreateFormFile("aupack", "test.aupack")
-		require.NoError(t, err)
-		_, err = part.Write([]byte("pack-data"))
-		require.NoError(t, err)
-		require.NoError(t, writer.Close())
-
-		createReq := httptest.NewRequest(http.MethodPost, "/share_game", body)
-		createReq.Header.Set("Content-Type", writer.FormDataContentType())
-		createRec := httptest.NewRecorder()
-		handler.ServeHTTP(createRec, createReq)
+		createRec := postShareGameMultipart(t, handler, "/v2/share_game", nil, []byte("pack-data"))
 		require.Equal(t, http.StatusOK, createRec.Code)
 
 		var rs struct {
@@ -158,18 +377,18 @@ func TestRouter_JoinGame_HTML(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &rs))
 
-		joinReq := httptest.NewRequest(http.MethodGet, "/join_game?session_id="+rs.SessionID, nil)
+		joinReq := httptest.NewRequest(http.MethodGet, "/v2/join_game?session_id="+rs.SessionID, nil)
 		joinRec := httptest.NewRecorder()
 		handler.ServeHTTP(joinRec, joinReq)
 
 		assert.Equal(t, http.StatusOK, joinRec.Code)
 		assert.Equal(t, "text/html; charset=utf-8", joinRec.Header().Get("Content-Type"))
 		assert.Contains(t, joinRec.Body.String(), "参加リンクを開いています...")
-		assert.Contains(t, joinRec.Body.String(), "mod-of-us://join_game/v1/"+rs.SessionID+"?server=")
+		assert.Contains(t, joinRec.Body.String(), "mod-of-us://join_game/v2/"+rs.SessionID+"?server=")
 	})
 
 	t.Run("non-existent session returns 404 HTML", func(t *testing.T) {
-		joinReq := httptest.NewRequest(http.MethodGet, "/join_game?session_id=nonexistent", nil)
+		joinReq := httptest.NewRequest(http.MethodGet, "/v2/join_game?session_id=nonexistent", nil)
 		joinRec := httptest.NewRecorder()
 		handler.ServeHTTP(joinRec, joinReq)
 
@@ -213,7 +432,7 @@ func readNextSSEStateEvent(t *testing.T, scanner *bufio.Scanner) restcommon.Room
 func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	srv := service.NewModService(nil)
 	defer srv.Close()
-	handler := router(srv, staticVersionInfoProvider{}, "", "", "127.0.0.1", "::1")
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2", "127.0.0.1", "::1")
 	ts := httptest.NewServer(handler)
 	defer ts.Close()
 	client := ts.Client()
@@ -222,13 +441,13 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	// Invalid room key -> 400
 	badBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: "invalid", ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	resp, err := client.Post(ts.URL+"/room_voice/sessions", "application/json", bytes.NewReader(badBody))
+	resp, err := client.Post(ts.URL+"/v2/room_voice/sessions", "application/json", bytes.NewReader(badBody))
 	require.NoError(t, err)
 	resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 
 	// Missing token -> 401
-	req, err := http.NewRequest(http.MethodPut, ts.URL+"/room_voice/state", bytes.NewBufferString(`{"room_key":"`+roomKey+`","enabled":true}`))
+	req, err := http.NewRequest(http.MethodPut, ts.URL+"/v2/room_voice/state", bytes.NewBufferString(`{"room_key":"`+roomKey+`","enabled":true}`))
 	require.NoError(t, err)
 	resp, err = client.Do(req)
 	require.NoError(t, err)
@@ -238,7 +457,7 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	// Host joins.
 	hostJoinBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	req, err = http.NewRequest(http.MethodPost, ts.URL+"/room_voice/sessions", bytes.NewReader(hostJoinBody))
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/v2/room_voice/sessions", bytes.NewReader(hostJoinBody))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Forwarded-For", "203.0.113.1")
@@ -253,7 +472,7 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	assert.False(t, hostRs.Enabled)
 
 	// Duplicate client_id -> 409
-	req, err = http.NewRequest(http.MethodPost, ts.URL+"/room_voice/sessions", bytes.NewReader(hostJoinBody))
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/v2/room_voice/sessions", bytes.NewReader(hostJoinBody))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Forwarded-For", "203.0.113.2")
@@ -265,7 +484,7 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	// Guest joins.
 	guestJoinBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
 	require.NoError(t, err)
-	req, err = http.NewRequest(http.MethodPost, ts.URL+"/room_voice/sessions", bytes.NewReader(guestJoinBody))
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/v2/room_voice/sessions", bytes.NewReader(guestJoinBody))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Forwarded-For", "203.0.113.2")
@@ -281,7 +500,7 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	// Guest cannot enable VC -> 403
 	enableBody, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	require.NoError(t, err)
-	req, err = http.NewRequest(http.MethodPut, ts.URL+"/room_voice/state", bytes.NewReader(enableBody))
+	req, err = http.NewRequest(http.MethodPut, ts.URL+"/v2/room_voice/state", bytes.NewReader(enableBody))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(restcommon.HeaderRoomVoiceToken, guestRs.SessionToken)
@@ -294,7 +513,7 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	// Guest subscribes to SSE events.
 	sseCtx, cancelSSE := context.WithCancel(context.Background())
 	defer cancelSSE()
-	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/room_voice/events?room_key="+roomKey, nil)
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/v2/room_voice/events?room_key="+roomKey, nil)
 	require.NoError(t, err)
 	sseReq.Header.Set(restcommon.HeaderRoomVoiceToken, guestRs.SessionToken)
 	sseResp, err := client.Do(sseReq)
@@ -310,7 +529,7 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	assert.False(t, initEv.IsAuthorizedHost)
 
 	// Host enables VC -> guest receives SSE event immediately.
-	req, err = http.NewRequest(http.MethodPut, ts.URL+"/room_voice/state", bytes.NewReader(enableBody))
+	req, err = http.NewRequest(http.MethodPut, ts.URL+"/v2/room_voice/state", bytes.NewReader(enableBody))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(restcommon.HeaderRoomVoiceToken, hostRs.SessionToken)
@@ -325,7 +544,7 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	assert.False(t, enabledEv.IsAuthorizedHost)
 
 	// Host leaves and guest reports itself as new host -> guest receives IsAuthorizedHost=true.
-	delReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/room_voice/sessions?room_key="+roomKey, nil)
+	delReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/v2/room_voice/sessions?room_key="+roomKey, nil)
 	require.NoError(t, err)
 	delReq.Header.Set(restcommon.HeaderRoomVoiceToken, hostRs.SessionToken)
 	resp, err = client.Do(delReq)
@@ -335,7 +554,7 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 
 	updBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
 	require.NoError(t, err)
-	updReq, err := http.NewRequest(http.MethodPut, ts.URL+"/room_voice/sessions", bytes.NewReader(updBody))
+	updReq, err := http.NewRequest(http.MethodPut, ts.URL+"/v2/room_voice/sessions", bytes.NewReader(updBody))
 	require.NoError(t, err)
 	updReq.Header.Set("Content-Type", "application/json")
 	updReq.Header.Set(restcommon.HeaderRoomVoiceToken, guestRs.SessionToken)
@@ -354,14 +573,14 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
 	srv := service.NewModService(nil)
 	defer srv.Close()
-	handler := router(srv, staticVersionInfoProvider{}, "", "", "192.0.2.10")
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2", "192.0.2.10")
 
 	// Untrusted peer rotating X-Forwarded-For shares a single join bucket and gets rate limited.
 	for i := 0; i < 60; i++ {
 		rk := fmt.Sprintf("%064x", i+1)
 		body, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 1, HostClientID: 1})
 		require.NoError(t, err)
-		req := httptest.NewRequest(http.MethodPost, "/room_voice/sessions", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/v2/room_voice/sessions", bytes.NewReader(body))
 		req.RemoteAddr = "198.51.100.5:1234"
 		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
 		rec := httptest.NewRecorder()
@@ -370,7 +589,7 @@ func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
 	}
 	spoofBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 999), ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	spoofReq := httptest.NewRequest(http.MethodPost, "/room_voice/sessions", bytes.NewReader(spoofBody))
+	spoofReq := httptest.NewRequest(http.MethodPost, "/v2/room_voice/sessions", bytes.NewReader(spoofBody))
 	spoofReq.RemoteAddr = "198.51.100.5:1234"
 	spoofReq.Header.Set("X-Forwarded-For", "203.0.113.250")
 	spoofRec := httptest.NewRecorder()
@@ -382,7 +601,7 @@ func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
 		rk := fmt.Sprintf("%064x", 1000+i)
 		body, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 1, HostClientID: 1})
 		require.NoError(t, err)
-		req := httptest.NewRequest(http.MethodPost, "/room_voice/sessions", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/v2/room_voice/sessions", bytes.NewReader(body))
 		req.RemoteAddr = "192.0.2.10:1234"
 		req.Header.Set("X-Forwarded-For", "203.0.113.50")
 		rec := httptest.NewRecorder()
@@ -391,7 +610,7 @@ func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
 	}
 	otherBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 2000), ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	otherClientReq := httptest.NewRequest(http.MethodPost, "/room_voice/sessions", bytes.NewReader(otherBody))
+	otherClientReq := httptest.NewRequest(http.MethodPost, "/v2/room_voice/sessions", bytes.NewReader(otherBody))
 	otherClientReq.RemoteAddr = "192.0.2.10:1234"
 	otherClientReq.Header.Set("X-Forwarded-For", "203.0.113.51")
 	otherClientRec := httptest.NewRecorder()
@@ -401,20 +620,20 @@ func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
 
 func TestRouter_RoomVoice_CloseTerminatesSSE(t *testing.T) {
 	srv := service.NewModService(nil)
-	handler := router(srv, staticVersionInfoProvider{}, "", "")
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2")
 	ts := httptest.NewServer(handler)
 	defer ts.Close()
 	roomKey := strings.Repeat("abcdef0123456789", 4)
 
 	body, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	resp, err := ts.Client().Post(ts.URL+"/room_voice/sessions", "application/json", bytes.NewReader(body))
+	resp, err := ts.Client().Post(ts.URL+"/v2/room_voice/sessions", "application/json", bytes.NewReader(body))
 	require.NoError(t, err)
 	var rs restcommon.RoomVoiceSessionResponse
 	require.NoError(t, json.UnmarshalRead(resp.Body, &rs))
 	resp.Body.Close()
 
-	req, err := http.NewRequest(http.MethodGet, ts.URL+"/room_voice/events?room_key="+roomKey, nil)
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/v2/room_voice/events?room_key="+roomKey, nil)
 	require.NoError(t, err)
 	req.Header.Set(restcommon.HeaderRoomVoiceToken, rs.SessionToken)
 	sseResp, err := ts.Client().Do(req)
@@ -443,20 +662,9 @@ func TestRouter_RoomVoice_CloseTerminatesSSE(t *testing.T) {
 func TestRouter_ShareGame_RejectsOversizedAupack(t *testing.T) {
 	srv := service.NewModService(nil)
 	defer srv.Close()
-	handler := router(srv, staticVersionInfoProvider{}, "", "")
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2")
 
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-	part, err := writer.CreateFormFile("aupack", "huge.aupack")
-	require.NoError(t, err)
-	_, err = part.Write(bytes.Repeat([]byte("a"), maxShareGameAupackBytes+1))
-	require.NoError(t, err)
-	require.NoError(t, writer.Close())
-
-	req := httptest.NewRequest(http.MethodPost, "/share_game", body)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	rec := postShareGameMultipart(t, handler, "/v2/share_game", nil, bytes.Repeat([]byte("a"), maxShareGameAupackBytes+1))
 	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
 }
 
@@ -465,7 +673,7 @@ func TestRouter_AbsoluteURL_RespectsTrustedProxiesAndScheme(t *testing.T) {
 	defer srv.Close()
 
 	// Without trusted proxies, X-Forwarded-Proto is ignored.
-	untrusted := router(srv, staticVersionInfoProvider{}, "", "")
+	untrusted := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2")
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
 	part, err := writer.CreateFormFile("aupack", "ok.aupack")
@@ -474,7 +682,7 @@ func TestRouter_AbsoluteURL_RespectsTrustedProxiesAndScheme(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 
-	req := httptest.NewRequest(http.MethodPost, "/share_game", body)
+	req := httptest.NewRequest(http.MethodPost, "/v2/share_game", body)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Host = "example.com"
@@ -483,16 +691,16 @@ func TestRouter_AbsoluteURL_RespectsTrustedProxiesAndScheme(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	var rs1 restcommon.ShareGameResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rs1))
-	assert.True(t, strings.HasPrefix(rs1.URL, "http://example.com/"))
+	assert.True(t, strings.HasPrefix(rs1.URL, "http://example.com/v2/join_game"))
 
 	// With trusted proxies, valid https is accepted and invalid schemes are ignored.
-	trusted := router(srv, staticVersionInfoProvider{}, "", "", "192.0.2.10")
+	trusted := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2", "192.0.2.10")
 	for _, tc := range []struct {
 		proto string
 		want  string
 	}{
-		{"https", "https://example.com/"},
-		{"javascript", "http://example.com/"},
+		{"https", "https://example.com/v2/join_game"},
+		{"javascript", "http://example.com/v2/join_game"},
 	} {
 		b := &bytes.Buffer{}
 		w := multipart.NewWriter(b)
@@ -502,7 +710,7 @@ func TestRouter_AbsoluteURL_RespectsTrustedProxiesAndScheme(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, w.Close())
 
-		r := httptest.NewRequest(http.MethodPost, "/share_game", b)
+		r := httptest.NewRequest(http.MethodPost, "/v2/share_game", b)
 		r.RemoteAddr = "192.0.2.10:1234"
 		r.Header.Set("Content-Type", w.FormDataContentType())
 		r.Header.Set("X-Forwarded-Proto", tc.proto)

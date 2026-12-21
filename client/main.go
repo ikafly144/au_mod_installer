@@ -37,7 +37,7 @@ import (
 
 const AppUserModelID = "com.github.ikafly.au_mod_installer"
 
-var DefaultServer = "https://modofus.sabafly.net/api/v1"
+var DefaultServer = "https://modofus.sabafly.net/api/v2"
 var pipeName = `\\.\pipe\au_mod_installer_ipc`
 
 func main() {
@@ -210,6 +210,11 @@ func realMain(sharedURI string, sharedArchive string) error {
 		client = rest.NewClient(server)
 	retry:
 		if _, err := client.GetHealthStatus(); err != nil {
+			if errors.Is(err, rest.ErrAPIVersionDeprecated) {
+				slog.Warn("Server reports this API schema version is deprecated; launching update prompt", "server", server, "error", err)
+				uicommon.RunDeprecatedVersionUpdateWindow(a, client, version)
+				return nil
+			}
 			slog.Error("Failed to connect to server", "error", err)
 			res, winErr := win32.MessageBox(win32.NULL, win32.StrToPwstr(lang.LocalizeKey("error.server_connection_failed", "Failed to connect to server: {{.Error}}\nCheck your connection and try again.", map[string]any{"Error": err})), win32.StrToPwstr(lang.LocalizeKey("error.connection_error", "Connection Error")), win32.MB_ICONERROR|win32.MB_RETRYCANCEL|win32.MB_SETFOREGROUND|win32.MB_TOPMOST)
 			if winErr.NilOrError() != nil {

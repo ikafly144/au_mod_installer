@@ -338,3 +338,47 @@ func TestClientImpl_RoomVoice_RejectsRedirects(t *testing.T) {
 	assert.ErrorIs(t, client.SubscribeRoomVoiceEvents(context.Background(), roomKey, "tok-secret", nil), ErrRoomVoiceInsecureTransport)
 	assert.Zero(t, targetHits)
 }
+
+func TestClientImpl_APIVersionDeprecatedAndRoomVoiceUnavailable(t *testing.T) {
+	roomKey := strings.Repeat("d", 64)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte(`{"error":"deprecated","code":"api_version_deprecated","deprecated_version":"v1","latest_version":"v2"}`))
+		case "/join_game":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte(`{"error":"session expired"}`))
+		case "/room_voice/sessions":
+			w.WriteHeader(http.StatusNotFound)
+		case "/room_voice/events":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte(`{"error":"deprecated","code":"api_version_deprecated","deprecated_version":"v1","latest_version":"v2"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL)
+
+	_, err := client.GetHealthStatus()
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrAPIVersionDeprecated)
+
+	_, err = client.GetJoinGameDownload("expired-session")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrAPIVersionDeprecated)
+
+	_, err = client.JoinRoomVoiceSession(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
+
+	err = client.SubscribeRoomVoiceEvents(context.Background(), roomKey, "tok-1", nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
+	assert.ErrorIs(t, err, ErrAPIVersionDeprecated)
+}

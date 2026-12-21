@@ -748,7 +748,13 @@ func (a *App) ImportSharedProfile(shared *profile.SharedProfile, iconPNG []byte)
 	return &prof, nil
 }
 
+const (
+	JoinGameVersionV1 = "v1"
+	JoinGameVersionV2 = "v2"
+)
+
 type JoinGameLink struct {
+	Version    string
 	SessionID  string
 	ServerBase string
 	ErrorType  string
@@ -764,10 +770,10 @@ func (a *App) ParseJoinGameURI(uri string) (*JoinGameLink, error) {
 		return nil, fmt.Errorf("invalid join game URI")
 	}
 	path := strings.TrimPrefix(parsed.Path, "/")
-	if !strings.HasPrefix(path, "v1/") {
+	version, sessionID, ok := strings.Cut(path, "/")
+	if !ok || sessionID == "" || (version != JoinGameVersionV1 && version != JoinGameVersionV2) {
 		return nil, fmt.Errorf("unsupported join game URI version")
 	}
-	sessionID := strings.TrimPrefix(path, "v1/")
 	values := parsed.Query()
 	serverBase := strings.TrimSpace(values.Get("server"))
 	if serverBase == "" {
@@ -777,6 +783,7 @@ func (a *App) ParseJoinGameURI(uri string) (*JoinGameLink, error) {
 		return nil, fmt.Errorf("invalid join game URI server")
 	}
 	return &JoinGameLink{
+		Version:    version,
 		SessionID:  sessionID,
 		ServerBase: serverBase,
 		ErrorType:  strings.TrimSpace(values.Get("error_type")),

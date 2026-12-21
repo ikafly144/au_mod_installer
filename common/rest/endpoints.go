@@ -6,7 +6,15 @@ import (
 	"strings"
 )
 
-const HeaderRoomVoiceToken = "X-Room-Voice-Token"
+const (
+	HeaderRoomVoiceToken   = "X-Room-Voice-Token"
+	HeaderDeprecation      = "Deprecation"
+	HeaderAPILatestVersion = "X-API-Latest-Version"
+
+	APIVersionV1     = "v1"
+	APIVersionV2     = "v2"
+	APIVersionLatest = APIVersionV2
+)
 
 var (
 	EndpointHealth                 = NewEndpoint("GET", "/health")

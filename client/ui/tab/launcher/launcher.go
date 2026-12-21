@@ -288,7 +288,9 @@ func (l *Launcher) HandleJoinLink(s string) {
 	sessionID := uri.Query().Get("session_id")
 	if sessionID == "" {
 		path := strings.TrimPrefix(uri.Path, "/")
-		if after, ok := strings.CutPrefix(path, "v1/"); ok {
+		if after, ok := strings.CutPrefix(path, "v2/"); ok {
+			sessionID = after
+		} else if after, ok := strings.CutPrefix(path, "v1/"); ok {
 			sessionID = after
 		} else if !strings.Contains(path, "/") && path != "" {
 			sessionID = path

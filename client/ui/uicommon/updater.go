@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/widget"
 
+	"github.com/ikafly144/au_mod_installer/client/rest"
 	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/common/versioning"
 )
@@ -274,4 +276,162 @@ func (s *State) StartPeriodicUpdateChecker(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+const latestReleasePageURL = "https://github.com/ikafly144/au_mod_installer/releases/latest"
+
+func resolveUpdateTagForDeprecatedClient(restClient rest.Client, a fyne.App) (string, error) {
+	if restClient == nil {
+		return "", errors.New("server client is unavailable")
+	}
+	branchName := "stable"
+	if a != nil && a.Preferences() != nil {
+		branchName = a.Preferences().StringWithFallback("core.update_branch", "stable")
+	}
+	branch := versioning.BranchFromString(branchName)
+	info, err := restClient.GetVersionInfo()
+	if err != nil {
+		return "", err
+	}
+	if tag := FindBranchVersion(info, branch.String()); tag != "" {
+		return tag, nil
+	}
+	if tag := FindBranchVersion(info, versioning.BranchStable.String()); tag != "" {
+		return tag, nil
+	}
+	return "", errors.New("no release tag available for update")
+}
+
+// RunDeprecatedVersionUpdateWindow displays a standalone update-only window when the server
+// rejects the client's API schema version as deprecated (HTTP 410, code=api_version_deprecated).
+func RunDeprecatedVersionUpdateWindow(a fyne.App, restClient rest.Client, currentVersion string) {
+	slog.Info("Showing deprecated API version update window", "current_version", currentVersion)
+	w := a.NewWindow(lang.LocalizeKey("update.required_title", "Update Required"))
+	w.SetCloseIntercept(func() {
+		a.Quit()
+	})
+
+	openReleasePage := func() {
+		parsed, err := url.Parse(latestReleasePageURL)
+		if err != nil {
+			slog.Warn("Failed to parse release page URL", "error", err)
+			return
+		}
+		if err := a.OpenURL(parsed); err != nil {
+			slog.Warn("Failed to open release page URL", "error", err)
+		}
+	}
+
+	messageLabel := widget.NewLabel(lang.LocalizeKey(
+		"update.api_deprecated_message",
+		"This version of Mod of Us is no longer supported by the server.\nPlease update to the latest version to continue.",
+	))
+	messageLabel.Wrapping = fyne.TextWrapWord
+
+	statusLabel := widget.NewLabel("")
+	statusLabel.Wrapping = fyne.TextWrapWord
+	statusLabel.Hide()
+
+	progressBar := widget.NewProgressBar()
+	progressBar.SetValue(0)
+	progressBar.Hide()
+
+	var updateBtn *widget.Button
+	var releaseBtn *widget.Button
+	var exitBtn *widget.Button
+
+	releaseBtn = widget.NewButton(lang.LocalizeKey("update.open_release_page", "Open Release Page"), func() {
+		openReleasePage()
+	})
+	releaseBtn.Hide()
+
+	exitBtn = widget.NewButton(lang.LocalizeKey("common.exit", "Exit"), func() {
+		a.Quit()
+	})
+
+	updateBtn = widget.NewButton(lang.LocalizeKey("update.now", "Update Now"), func() {
+		updateBtn.Disable()
+		exitBtn.Disable()
+		releaseBtn.Hide()
+		progressBar.SetValue(0)
+		progressBar.Show()
+		statusLabel.SetText(lang.LocalizeKey("update.checking", "Checking for updates..."))
+		statusLabel.Show()
+
+		go func() {
+			tag, err := resolveUpdateTagForDeprecatedClient(restClient, a)
+			if err != nil {
+				slog.Error("Failed to fetch update info for deprecated client", "error", err)
+				openReleasePage()
+				fyne.Do(func() {
+					progressBar.Hide()
+					statusLabel.SetText(lang.LocalizeKey(
+						"update.api_deprecated_open_release",
+						"Could not fetch update information automatically. The releases page has been opened in your browser. Please download and install the latest version.",
+					))
+					releaseBtn.Show()
+					updateBtn.Enable()
+					exitBtn.Enable()
+				})
+				return
+			}
+
+			installerLaunched, updateErr := versioning.UpdateWithProgress(context.Background(), tag, func(downloaded, total int64) {
+				if total <= 0 {
+					return
+				}
+				ratio := float64(downloaded) / float64(total)
+				if ratio > 1.0 {
+					ratio = 1.0
+				}
+				fyne.Do(func() {
+					progressBar.SetValue(ratio)
+					statusLabel.SetText(fmt.Sprintf("%s (%s / %s)",
+						lang.LocalizeKey("update.downloading", "Downloading and applying update..."),
+						formatBytes(downloaded),
+						formatBytes(total),
+					))
+				})
+			})
+			if updateErr != nil {
+				slog.Error("Failed to update deprecated client", "tag", tag, "error", updateErr)
+				fyne.Do(func() {
+					progressBar.Hide()
+					statusLabel.SetText(lang.LocalizeKey("update.failed", "Update failed: {{.Error}}", map[string]any{"Error": updateErr.Error()}))
+					releaseBtn.Show()
+					updateBtn.Enable()
+					exitBtn.Enable()
+				})
+				return
+			}
+
+			fyne.Do(func() {
+				progressBar.Hide()
+				if installerLaunched {
+					slog.Info("Installer launched for deprecated client update; exiting")
+					a.Quit()
+					return
+				}
+				execCmd := exec.Command(os.Args[0], os.Args[1:]...)
+				execCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+				if err := execCmd.Start(); err != nil {
+					slog.Error("Failed to restart application after update", "error", err)
+				}
+				a.Quit()
+			})
+		}()
+	})
+	updateBtn.Importance = widget.HighImportance
+
+	buttons := container.NewHBox(releaseBtn, exitBtn, updateBtn)
+	content := container.NewPadded(container.NewVBox(
+		messageLabel,
+		statusLabel,
+		progressBar,
+		container.NewCenter(buttons),
+	))
+	w.SetContent(content)
+	w.Resize(fyne.NewSize(460, 220))
+	w.CenterOnScreen()
+	w.ShowAndRun()
 }

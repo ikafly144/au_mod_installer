@@ -20,6 +20,7 @@ a.btn{display:inline-block;padding:10px 14px;background:#2d7ef7;color:#fff;text-
 {{if .Message}}
 <p class="error">{{.Message}}</p>
 {{end}}
+{{if .DeepLink}}
 <p><a class="btn" href="{{.DeepLink}}">ランチャーで開く</a></p>
 <p>自動で開かない場合は上のボタンを押してください。</p>
 <div class="footer">
@@ -31,5 +32,12 @@ a.btn{display:inline-block;padding:10px 14px;background:#2d7ef7;color:#fff;text-
 try{window.location.href=link;}catch(e){}
 })();
 </script>
+{{else}}
+<p><a class="btn" href="{{.ReleaseURL}}" target="_blank" rel="noopener noreferrer">最新版をダウンロード</a></p>
+<div class="footer">
+<p>ダウンロード後にインストーラーを実行して最新版へアップデートしてください。</p>
+</div>
+</div>
+{{end}}
 </body>
 </html>

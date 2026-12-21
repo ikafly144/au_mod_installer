@@ -184,6 +184,8 @@ func mapRoomVoiceError(err error) error {
 			return fmt.Errorf("%w: %w", ErrRoomVoiceConflict, err)
 		case http.StatusTooManyRequests:
 			return fmt.Errorf("%w: %w", ErrRoomVoiceRateLimited, err)
+		case http.StatusNotFound, http.StatusGone:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceUnavailable, err)
 		}
 	}
 	return err
@@ -321,7 +323,7 @@ func (c *clientImpl) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, toke
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return mapRoomVoiceError(&HTTPStatusError{StatusCode: resp.StatusCode})
+		return mapRoomVoiceError(parseHTTPStatusError(resp.StatusCode, resp.Body))
 	}
 	resetIdle()
 

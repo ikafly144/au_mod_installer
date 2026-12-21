@@ -9,6 +9,7 @@ import (
 )
 
 var (
+	ErrAPIVersionDeprecated       = errors.New("api version deprecated")
 	ErrRoomVoiceUnavailable       = errors.New("room voice api unavailable")
 	ErrRoomVoiceInsecureTransport = errors.New("room voice requires https for non-loopback servers")
 	ErrRoomVoiceUnauthorized      = errors.New("room voice session unauthorized")

@@ -18,11 +18,39 @@ const (
 )
 
 type HTTPStatusError struct {
-	StatusCode int
+	StatusCode    int
+	Code          string
+	Message       string
+	LatestVersion string
 }
 
 func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("request failed with status code %d", e.StatusCode)
+}
+
+func (e *HTTPStatusError) Unwrap() error {
+	if e != nil && e.StatusCode == http.StatusGone && e.Code == rest.ErrorCodeAPIVersionDeprecated {
+		return ErrAPIVersionDeprecated
+	}
+	return nil
+}
+
+func parseHTTPStatusError(statusCode int, body io.Reader) *HTTPStatusError {
+	statusErr := &HTTPStatusError{StatusCode: statusCode}
+	if body == nil {
+		return statusErr
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil || len(raw) == 0 {
+		return statusErr
+	}
+	var payload rest.APIErrorResponse
+	if err := json.Unmarshal(raw, &payload); err == nil {
+		statusErr.Code = payload.Code
+		statusErr.Message = payload.Error
+		statusErr.LatestVersion = payload.LatestVersion
+	}
+	return statusErr
 }
 
 type clientImpl struct {
@@ -161,7 +189,7 @@ func (c *clientImpl) doWithClientContextAndHeaders(ctx context.Context, httpClie
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &HTTPStatusError{StatusCode: resp.StatusCode}
+		return parseHTTPStatusError(resp.StatusCode, resp.Body)
 	}
 	if rsBody != nil {
 		switch v := rsBody.(type) {

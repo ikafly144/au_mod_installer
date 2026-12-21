@@ -25,8 +25,18 @@ func TestApp_ParseJoinGameURI(t *testing.T) {
 	t.Run("valid join game URI without error_type", func(t *testing.T) {
 		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v1/test-session-123?server=http%3A%2F%2Flocalhost%3A8080")
 		require.NoError(t, err)
+		assert.Equal(t, JoinGameVersionV1, link.Version)
 		assert.Equal(t, "test-session-123", link.SessionID)
 		assert.Equal(t, "http://localhost:8080", link.ServerBase)
+		assert.Empty(t, link.ErrorType)
+	})
+
+	t.Run("valid v2 join game URI", func(t *testing.T) {
+		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v2/test-session-456?server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv2")
+		require.NoError(t, err)
+		assert.Equal(t, JoinGameVersionV2, link.Version)
+		assert.Equal(t, "test-session-456", link.SessionID)
+		assert.Equal(t, "http://localhost:8080/api/v2", link.ServerBase)
 		assert.Empty(t, link.ErrorType)
 	})
 
@@ -59,7 +69,7 @@ func TestApp_ParseJoinGameURI(t *testing.T) {
 	})
 
 	t.Run("unsupported version", func(t *testing.T) {
-		_, err := app.ParseJoinGameURI("mod-of-us://join_game/v2/test-session-123?server=http%3A%2F%2Flocalhost%3A8080")
+		_, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-session-123?server=http%3A%2F%2Flocalhost%3A8080")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unsupported join game URI version")
 	})
