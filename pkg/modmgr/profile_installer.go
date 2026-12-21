@@ -1,9 +1,11 @@
 package modmgr
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,10 +36,12 @@ func fileDestinationPath(file model.ModVersionFile) string {
 }
 
 // BundledFile describes a launcher-bundled file synchronized directly into a profile directory.
+// When Disabled is true, any launcher-managed copy at RelPath (not owned by ModFiles) is removed.
 type BundledFile struct {
-	RelPath string
-	Data    []byte
-	SHA256  string
+	RelPath  string
+	Data     []byte
+	SHA256   string
+	Disabled bool
 }
 
 type ProfileMetadata struct {
@@ -69,12 +73,37 @@ func GetProfileMetadata(profileDir string) (*ProfileMetadata, error) {
 }
 
 func saveProfileMetadata(profileDir string, meta *ProfileMetadata) error {
-	path := getProfileMetadataPath(profileDir)
 	data, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	tmp, err := os.CreateTemp(profileDir, ".profile_meta.json.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0644); err != nil && !errors.Is(err, os.ErrPermission) {
+		slog.Warn("Failed to set permissions on temporary profile metadata", "path", tmpPath, "error", err)
+	}
+	if err := os.Rename(tmpPath, getProfileMetadataPath(profileDir)); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func modVersionsEqual(a, b []ModVersion) bool {
@@ -389,12 +418,165 @@ func fileSHA256Hex(root *os.Root, relPath string) (string, bool, error) {
 	return hex.EncodeToString(hasher.Sum(nil)), true, nil
 }
 
+func randomTempSuffix() (string, error) {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+func uniqueTempPathInRoot(osRel, ext string) (string, error) {
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(osRel)
+	base := "." + filepath.Base(osRel) + "." + suffix + ext
+	if dir == "." {
+		return base, nil
+	}
+	return filepath.Join(dir, base), nil
+}
+
+func writeTempFileInRoot(root *os.Root, osRel, ext string, data []byte) (string, error) {
+	if err := root.MkdirAll(filepath.Dir(osRel), 0755); err != nil {
+		return "", err
+	}
+	var (
+		f      *os.File
+		tmpRel string
+		err    error
+	)
+	for range 4 {
+		tmpRel, err = uniqueTempPathInRoot(osRel, ext)
+		if err != nil {
+			return "", err
+		}
+		f, err = root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpRel)
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpRel)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmpRel)
+		return "", err
+	}
+	return tmpRel, nil
+}
+
+func copyFileToTempInRoot(root *os.Root, osRel, ext string) (string, error) {
+	src, err := root.Open(osRel)
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	var (
+		dst    *os.File
+		tmpRel string
+	)
+	for range 4 {
+		tmpRel, err = uniqueTempPathInRoot(osRel, ext)
+		if err != nil {
+			return "", err
+		}
+		dst, err = root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = root.Remove(tmpRel)
+		return "", err
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
+		_ = root.Remove(tmpRel)
+		return "", err
+	}
+	if err := dst.Close(); err != nil {
+		_ = root.Remove(tmpRel)
+		return "", err
+	}
+	return tmpRel, nil
+}
+
+func renameAsideInRoot(root *os.Root, osRel, ext string) (string, bool, error) {
+	if _, err := root.Stat(osRel); err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	for range 4 {
+		tmpRel, err := uniqueTempPathInRoot(osRel, ext)
+		if err != nil {
+			return "", false, err
+		}
+		if _, statErr := root.Stat(tmpRel); statErr == nil {
+			continue
+		} else if !os.IsNotExist(statErr) {
+			return "", false, statErr
+		}
+		if err := root.Rename(osRel, tmpRel); err != nil {
+			if os.IsNotExist(err) {
+				return "", false, nil
+			}
+			return "", false, err
+		}
+		return tmpRel, true, nil
+	}
+	return "", false, fmt.Errorf("failed to allocate unique temp name for %s", osRel)
+}
+
+type bundledRollbackKind int
+
+const (
+	bundledRollbackRemove bundledRollbackKind = iota
+	bundledRollbackCreate
+	bundledRollbackReplace
+)
+
+type bundledRollbackAction struct {
+	kind    bundledRollbackKind
+	origRel string
+	tmpRel  string
+}
+
 func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **ProfileMetadata, bundledFiles []BundledFile, modVersions []ModVersion, binaryType aumgr.BinaryType, gameVersion string) error {
 	desired := make(map[string]BundledFile, len(bundledFiles))
+	disabledManaged := make(map[string]bool)
 	for _, bf := range bundledFiles {
 		key, err := validateBundledRelPath(bf.RelPath)
 		if err != nil {
 			return err
+		}
+		if bf.Disabled {
+			disabledManaged[key] = true
+			continue
 		}
 		sum := strings.ToLower(strings.TrimSpace(bf.SHA256))
 		if sum == "" {
@@ -416,60 +598,130 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 		*metaPtr = meta
 	}
 
-	// Remove bundled files that are no longer requested (e.g. toggle switched OFF).
-	for oldKey := range meta.BundledFiles {
-		if _, keep := desired[oldKey]; keep {
+	if len(desired) > 0 {
+		if _, err := os.Stat(filepath.Join(profileDir, "winhttp.dll")); os.IsNotExist(err) {
+			return fmt.Errorf("BepInEx (winhttp.dll) is required for bundled plugins")
+		}
+	}
+
+	modFileSet := make(map[string]bool, len(meta.ModFiles))
+	for _, mf := range meta.ModFiles {
+		if key, err := validateBundledRelPath(mf); err == nil {
+			modFileSet[key] = true
+		}
+	}
+
+	originalBundled := maps.Clone(meta.BundledFiles)
+
+	// Phase 1: Write-Ahead Ownership — record newly managed bundled files before placing them
+	// so a crash between file write and final metadata save still allows cleanup when disabled.
+	var wrotePendingMeta bool
+	var pendingBundled map[string]string
+	for key := range desired {
+		if _, tracked := originalBundled[key]; tracked {
 			continue
 		}
+		if pendingBundled == nil {
+			pendingBundled = maps.Clone(originalBundled)
+			if pendingBundled == nil {
+				pendingBundled = make(map[string]string, len(desired))
+			}
+		}
+		pendingBundled[key] = ""
+	}
+	if pendingBundled != nil {
+		meta.BundledFiles = pendingBundled
+		if err := saveProfileMetadata(profileDir, meta); err != nil {
+			meta.BundledFiles = originalBundled
+			return fmt.Errorf("failed to persist bundled file ownership: %w", err)
+		}
+		wrotePendingMeta = true
+	}
+
+	var rollbackActions []bundledRollbackAction
+	var cleanupTemps []string
+	var removedDirs []string
+	rollback := func() {
+		for i := len(rollbackActions) - 1; i >= 0; i-- {
+			a := rollbackActions[i]
+			switch a.kind {
+			case bundledRollbackRemove, bundledRollbackReplace:
+				if err := profileRoot.Rename(a.tmpRel, a.origRel); err != nil {
+					slog.Warn("Failed to restore bundled file during rollback", "path", a.origRel, "backup", a.tmpRel, "error", err)
+				}
+			case bundledRollbackCreate:
+				if rmErr := profileRoot.Remove(a.origRel); rmErr != nil && !os.IsNotExist(rmErr) {
+					slog.Warn("Failed to remove newly created bundled file during rollback", "path", a.origRel, "error", rmErr)
+				}
+				if dir := filepath.Dir(a.origRel); dir != "." && dir != string(filepath.Separator) {
+					if err := removeEmptyDirs(profileRoot, dir); err != nil {
+						slog.Warn("Failed to remove empty directories during rollback", "dir", dir, "error", err)
+					}
+				}
+			}
+		}
+		if wrotePendingMeta {
+			meta.BundledFiles = originalBundled
+			if err := saveProfileMetadata(profileDir, meta); err != nil {
+				slog.Warn("Failed to roll back bundled file ownership metadata", "error", err)
+			}
+		}
+	}
+
+	// Phase 2: Stage removals by renaming aside (non-.dll suffix) and atomically replace desired files.
+	removeKeySet := make(map[string]bool, len(originalBundled)+len(disabledManaged))
+	for oldKey := range originalBundled {
+		if _, keep := desired[oldKey]; !keep {
+			removeKeySet[oldKey] = true
+		}
+	}
+	for managedKey := range disabledManaged {
+		if _, keep := desired[managedKey]; keep || modFileSet[managedKey] {
+			continue
+		}
+		removeKeySet[managedKey] = true
+	}
+	removeKeys := make([]string, 0, len(removeKeySet))
+	for k := range removeKeySet {
+		removeKeys = append(removeKeys, k)
+	}
+	slices.Sort(removeKeys)
+
+	for _, oldKey := range removeKeys {
 		cleanKey, err := validateBundledRelPath(oldKey)
 		if err != nil {
 			slog.Warn("Skipping invalid previous bundled file path", "path", oldKey, "error", err)
 			continue
 		}
 		osRel := filepath.FromSlash(cleanKey)
-		if err := profileRoot.Remove(osRel); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to remove bundled file %s: %w", cleanKey, err)
+		tmpRel, renamed, err := renameAsideInRoot(profileRoot, osRel, ".rmtmp")
+		if err != nil {
+			rollback()
+			return fmt.Errorf("failed to stage removal of bundled file %s: %w", cleanKey, err)
 		}
-		if dir := filepath.Dir(osRel); dir != "." && dir != string(filepath.Separator) {
-			_ = removeEmptyDirs(profileRoot, dir)
-		}
-	}
-
-	type bundledBackup struct {
-		osRel    string
-		existed  bool
-		prevData []byte
-	}
-	var backups []bundledBackup
-	rollback := func() {
-		for i := len(backups) - 1; i >= 0; i-- {
-			b := backups[i]
-			if !b.existed {
-				if rmErr := profileRoot.Remove(b.osRel); rmErr != nil && !os.IsNotExist(rmErr) {
-					slog.Warn("Failed to roll back bundled file", "path", b.osRel, "error", rmErr)
-				}
-				if dir := filepath.Dir(b.osRel); dir != "." && dir != string(filepath.Separator) {
-					_ = removeEmptyDirs(profileRoot, dir)
-				}
-				continue
+		if renamed {
+			rollbackActions = append(rollbackActions, bundledRollbackAction{
+				kind:    bundledRollbackRemove,
+				origRel: osRel,
+				tmpRel:  tmpRel,
+			})
+			cleanupTemps = append(cleanupTemps, tmpRel)
+			if dir := filepath.Dir(osRel); dir != "." && dir != string(filepath.Separator) {
+				removedDirs = append(removedDirs, dir)
 			}
-			f, openErr := profileRoot.OpenFile(b.osRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-			if openErr != nil {
-				slog.Warn("Failed to reopen bundled file for rollback", "path", b.osRel, "error", openErr)
-				continue
-			}
-			_, _ = f.Write(b.prevData)
-			_ = f.Close()
 		}
 	}
 
 	var nextMeta map[string]string
 	if len(desired) > 0 {
-		if _, err := os.Stat(filepath.Join(profileDir, "winhttp.dll")); os.IsNotExist(err) {
-			return fmt.Errorf("BepInEx (winhttp.dll) is required for bundled plugins")
+		desiredKeys := make([]string, 0, len(desired))
+		for k := range desired {
+			desiredKeys = append(desiredKeys, k)
 		}
+		slices.Sort(desiredKeys)
 		nextMeta = make(map[string]string, len(desired))
-		for key, bf := range desired {
+		for _, key := range desiredKeys {
+			bf := desired[key]
 			osRel := filepath.FromSlash(key)
 			curHash, exists, err := fileSHA256Hex(profileRoot, osRel)
 			if err != nil {
@@ -477,37 +729,46 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 				return fmt.Errorf("failed to hash existing bundled file %s: %w", key, err)
 			}
 			if !exists || curHash != bf.SHA256 {
-				var prevData []byte
+				writeTmpRel, err := writeTempFileInRoot(profileRoot, osRel, ".tmp", bf.Data)
+				if err != nil {
+					rollback()
+					return fmt.Errorf("failed to write temporary bundled file %s: %w", key, err)
+				}
+				var backupRel string
 				if exists {
-					prevData, err = profileRoot.ReadFile(osRel)
+					backupRel, err = copyFileToTempInRoot(profileRoot, osRel, ".baktmp")
 					if err != nil {
+						if rmErr := profileRoot.Remove(writeTmpRel); rmErr != nil && !os.IsNotExist(rmErr) {
+							slog.Warn("Failed to remove temporary bundled file", "path", writeTmpRel, "error", rmErr)
+						}
 						rollback()
 						return fmt.Errorf("failed to back up existing bundled file %s: %w", key, err)
 					}
 				}
-				if err := profileRoot.MkdirAll(filepath.Dir(osRel), 0755); err != nil {
+				if err := profileRoot.Rename(writeTmpRel, osRel); err != nil {
+					if rmErr := profileRoot.Remove(writeTmpRel); rmErr != nil && !os.IsNotExist(rmErr) {
+						slog.Warn("Failed to remove temporary bundled file", "path", writeTmpRel, "error", rmErr)
+					}
+					if backupRel != "" {
+						if rmErr := profileRoot.Remove(backupRel); rmErr != nil && !os.IsNotExist(rmErr) {
+							slog.Warn("Failed to remove backup bundled file", "path", backupRel, "error", rmErr)
+						}
+					}
 					rollback()
-					return fmt.Errorf("failed to create directory for bundled file %s: %w", key, err)
+					return fmt.Errorf("failed to replace bundled file %s: %w", key, err)
 				}
-				dst, err := profileRoot.OpenFile(osRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-				if err != nil {
-					rollback()
-					return fmt.Errorf("failed to write bundled file %s: %w", key, err)
-				}
-				_, writeErr := dst.Write(bf.Data)
-				closeErr := dst.Close()
-				backups = append(backups, bundledBackup{
-					osRel:    osRel,
-					existed:  exists,
-					prevData: prevData,
-				})
-				if writeErr != nil {
-					rollback()
-					return fmt.Errorf("failed to write bundled file %s: %w", key, writeErr)
-				}
-				if closeErr != nil {
-					rollback()
-					return fmt.Errorf("failed to close bundled file %s: %w", key, closeErr)
+				if exists {
+					rollbackActions = append(rollbackActions, bundledRollbackAction{
+						kind:    bundledRollbackReplace,
+						origRel: osRel,
+						tmpRel:  backupRel,
+					})
+					cleanupTemps = append(cleanupTemps, backupRel)
+				} else {
+					rollbackActions = append(rollbackActions, bundledRollbackAction{
+						kind:    bundledRollbackCreate,
+						origRel: osRel,
+					})
 				}
 				shortHash := bf.SHA256[:min(12, len(bf.SHA256))]
 				slog.Info("Synchronized bundled plugin", "path", key, "sha256", shortHash)
@@ -516,13 +777,24 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 		}
 	}
 
+	// Phase 3: Commit final metadata atomically before deleting staged backup/removed files.
 	if !maps.Equal(meta.BundledFiles, nextMeta) {
-		prevBundled := maps.Clone(meta.BundledFiles)
 		meta.BundledFiles = nextMeta
 		if err := saveProfileMetadata(profileDir, meta); err != nil {
-			meta.BundledFiles = prevBundled
+			meta.BundledFiles = originalBundled
 			rollback()
 			return fmt.Errorf("failed to save profile metadata after bundled sync: %w", err)
+		}
+	}
+
+	for _, tmpRel := range cleanupTemps {
+		if rmErr := profileRoot.Remove(tmpRel); rmErr != nil && !os.IsNotExist(rmErr) {
+			slog.Warn("Failed to clean up temporary bundled file", "path", tmpRel, "error", rmErr)
+		}
+	}
+	for _, dir := range removedDirs {
+		if err := removeEmptyDirs(profileRoot, dir); err != nil {
+			slog.Warn("Failed to remove empty directories after bundled file removal", "dir", dir, "error", err)
 		}
 	}
 	return nil

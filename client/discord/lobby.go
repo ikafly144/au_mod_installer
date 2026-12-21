@@ -12,7 +12,11 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/proximity"
 )
 
-const leaveLobbyWaitTimeout = 2 * time.Second
+const (
+	leaveLobbyWaitTimeout     = 2 * time.Second
+	orphanLeaveRetryBaseDelay = 2 * time.Second
+	orphanLeaveMaxRetries     = 3
+)
 
 var _ proximity.LobbyBackend = (*DiscordService)(nil)
 
@@ -65,7 +69,19 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 		return
 	}
 
+	clearPendingForSecret := func() {
+		s.lobbyMu.Lock()
+		s.lobbyGen++
+		for id, entry := range s.pendingCleanupLobbies {
+			if entry.secret == secret {
+				delete(s.pendingCleanupLobbies, id)
+			}
+		}
+		s.lobbyMu.Unlock()
+	}
+
 	doJoin := func() {
+		clearPendingForSecret()
 		lobbyProps, cleanupLobby := discord.PropertiesFromMap(lobbyMeta)
 		defer cleanupLobby()
 		memberProps, cleanupMember := discord.PropertiesFromMap(memberMeta)
@@ -81,6 +97,8 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 				return
 			}
 			s.lobbyMu.Lock()
+			s.lobbyGen++
+			delete(s.pendingCleanupLobbies, lobbyID)
 			s.activeLobbyID = lobbyID
 			s.activeLobbySecret = secret
 			s.lobbyMu.Unlock()
@@ -157,11 +175,7 @@ func (s *DiscordService) UpdateProximityLobbyMetadata(lobbyID uint64, secret str
 			s.lobbyMu.RUnlock()
 			if !stillActive {
 				slog.Warn("Metadata update raced with LeaveLobby; leaving re-joined lobby", "lobbyID", returnedLobbyID)
-				s.client.LeaveLobby(returnedLobbyID, func(leaveRes *discord.ClientResult) {
-					if leaveRes == nil || !leaveRes.Successful() {
-						slog.Warn("Failed to leave re-joined lobby after metadata update race", "lobbyID", returnedLobbyID, "error", clientResultError("leave lobby", leaveRes))
-					}
-				})
+				s.leaveOrphanLobbyWithRetry(returnedLobbyID, secret, orphanLeaveMaxRetries)
 				if cb != nil {
 					cb(ErrNotConnectedToLobby)
 				}
@@ -172,6 +186,93 @@ func (s *DiscordService) UpdateProximityLobbyMetadata(lobbyID uint64, secret str
 			cb(nil)
 		}
 	})
+}
+
+func (s *DiscordService) leaveSDKOrInjectedLobby(lobbyID uint64, cb func(err error)) {
+	if s.leaveLobbyFn != nil {
+		s.leaveLobbyFn(lobbyID, cb)
+		return
+	}
+	if s.client == nil {
+		if cb != nil {
+			cb(ErrNotConnectedToLobby)
+		}
+		return
+	}
+	s.client.LeaveLobby(lobbyID, func(leaveRes *discord.ClientResult) {
+		if leaveRes == nil || !leaveRes.Successful() {
+			if cb != nil {
+				cb(clientResultError("leave lobby", leaveRes))
+			}
+			return
+		}
+		if cb != nil {
+			cb(nil)
+		}
+	})
+}
+
+func (s *DiscordService) orphanRetryDelay() time.Duration {
+	if s.orphanLeaveRetryDelay > 0 {
+		return s.orphanLeaveRetryDelay
+	}
+	return orphanLeaveRetryBaseDelay
+}
+
+func (s *DiscordService) leaveOrphanLobbyWithRetry(lobbyID uint64, secret string, retriesLeft int) {
+	if lobbyID == 0 || !s.IsLoggedIn() {
+		return
+	}
+	s.lobbyMu.Lock()
+	if s.activeLobbyID == lobbyID {
+		s.lobbyMu.Unlock()
+		return
+	}
+	s.lobbyGen++
+	cleanupGen := s.lobbyGen
+	if s.pendingCleanupLobbies == nil {
+		s.pendingCleanupLobbies = make(map[uint64]pendingOrphanLobbyCleanup)
+	}
+	s.pendingCleanupLobbies[lobbyID] = pendingOrphanLobbyCleanup{
+		gen:    cleanupGen,
+		secret: secret,
+	}
+	s.lobbyMu.Unlock()
+
+	var attempt func(remaining int, backoff time.Duration)
+	attempt = func(remaining int, backoff time.Duration) {
+		s.leaveSDKOrInjectedLobby(lobbyID, func(err error) {
+			if err == nil {
+				s.lobbyMu.Lock()
+				if cur, ok := s.pendingCleanupLobbies[lobbyID]; ok && cur.gen == cleanupGen {
+					delete(s.pendingCleanupLobbies, lobbyID)
+				}
+				s.lobbyMu.Unlock()
+				slog.Info("Left re-joined lobby after metadata update race", "lobbyID", lobbyID)
+				return
+			}
+			slog.Warn("Failed to leave re-joined lobby after metadata update race", "lobbyID", lobbyID, "retriesLeft", remaining, "error", err)
+			if remaining <= 0 {
+				s.lobbyMu.Lock()
+				if cur, ok := s.pendingCleanupLobbies[lobbyID]; ok && cur.gen == cleanupGen {
+					delete(s.pendingCleanupLobbies, lobbyID)
+				}
+				s.lobbyMu.Unlock()
+				return
+			}
+			time.AfterFunc(backoff, func() {
+				s.lobbyMu.Lock()
+				cur, ok := s.pendingCleanupLobbies[lobbyID]
+				owned := ok && cur.gen == cleanupGen && s.activeLobbyID != lobbyID
+				s.lobbyMu.Unlock()
+				if !owned || !s.IsLoggedIn() {
+					return
+				}
+				attempt(remaining-1, backoff*2)
+			})
+		})
+	}
+	attempt(retriesLeft, s.orphanRetryDelay())
 }
 
 func (s *DiscordService) LeaveProximityLobby(lobbyID uint64, cb func(err error)) {

@@ -90,6 +90,8 @@ type VoiceDiagnostics struct {
 	LastCallErrorStr  string
 	LastCallErrorCode int32
 	LastError         string
+	LastErrorLobbyID  uint64
+	LastErrorEpoch    uint64
 	InputMode         AudioInputMode
 	VADAuto           bool
 	VADThresholdDB    float32

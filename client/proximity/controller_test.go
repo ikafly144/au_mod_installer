@@ -3308,3 +3308,233 @@ func TestControllerAuthorizedHostTimeoutPreservesNetworkError(t *testing.T) {
 	assert.False(t, ctrl.SnapshotViewState().RoomVCEnabled)
 	assert.Equal(t, "request failed with status code 500", ctrl.SnapshotViewState().LastError)
 }
+
+type blockingJoinRoomVoiceBackend struct {
+	*mockRoomVoiceBackend
+	joinStarted chan string
+	joinRelease map[string]chan RoomVoiceState
+	mu2         sync.Mutex
+	leaveCalls  []string
+}
+
+func newBlockingJoinRoomVoiceBackend() *blockingJoinRoomVoiceBackend {
+	return &blockingJoinRoomVoiceBackend{
+		mockRoomVoiceBackend: newMockRoomVoiceBackend(),
+		joinStarted:          make(chan string, 16),
+		joinRelease:          make(map[string]chan RoomVoiceState),
+	}
+}
+
+func (b *blockingJoinRoomVoiceBackend) releaseChan(key string) chan RoomVoiceState {
+	b.mu2.Lock()
+	defer b.mu2.Unlock()
+	ch, ok := b.joinRelease[key]
+	if !ok {
+		ch = make(chan RoomVoiceState, 1)
+		b.joinRelease[key] = ch
+	}
+	return ch
+}
+
+func (b *blockingJoinRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int, joinNonce string) (RoomVoiceState, error) {
+	b.mu.Lock()
+	b.joinNonces = append(b.joinNonces, joinNonce)
+	b.mu.Unlock()
+	id := roomKey + "|" + joinNonce
+	b.joinStarted <- id
+	st := <-b.releaseChan(id)
+	return st, nil
+}
+
+func (b *blockingJoinRoomVoiceBackend) LeaveRoomVoiceSession(roomKey, token string) error {
+	b.mu2.Lock()
+	b.leaveCalls = append(b.leaveCalls, roomKey+"|"+token)
+	b.mu2.Unlock()
+	return b.mockRoomVoiceBackend.LeaveRoomVoiceSession(roomKey, token)
+}
+
+func TestControllerJoinSeqPreventsCrossRoomClearAndSharedNonceLeave(t *testing.T) {
+	rv := newBlockingJoinRoomVoiceBackend()
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 990}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetRoomVoiceBackend(rv)
+
+	// Start join for room A.
+	ctrl.mu.Lock()
+	ctrl.roomStateGen = 1
+	ctrl.roomKey = "ROOMA"
+	ctrl.mu.Unlock()
+	ctrl.joinRoomVoiceSessionAsync("ROOMA", 1, 1, "nonce-a", 1)
+	callA := <-rv.joinStarted
+
+	// Switch to room B and start join B1.
+	ctrl.mu.Lock()
+	ctrl.detachRoomSessionLocked()
+	ctrl.roomStateGen = 2
+	ctrl.roomKey = "ROOMB"
+	ctrl.lastSnapshot = &GameSnapshot{
+		Version: 2, Connected: true, LobbyCode: "ROOMB", ServerIP: "10.0.0.1", ServerPort: 22023,
+		Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+	}
+	ctrl.lastSnapshotAt = time.Now()
+	ctrl.mu.Unlock()
+	ctrl.joinRoomVoiceSessionAsync("ROOMB", 1, 1, "nonce-b", 2)
+	callB1 := <-rv.joinStarted
+
+	// Delayed response for room A must NOT clear room B's in-flight flag.
+	rv.releaseChan(callA) <- RoomVoiceState{RoomKey: "ROOMA", SessionToken: "tok-a", Version: 1}
+	require.Eventually(t, func() bool {
+		rv.mu2.Lock()
+		defer rv.mu2.Unlock()
+		return len(rv.leaveCalls) == 1 && rv.leaveCalls[0] == "ROOMA|tok-a"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	ctrl.mu.Lock()
+	assert.True(t, ctrl.roomSessionJoinInFlight, "room A response must not clear room B joinInFlight")
+	assert.Equal(t, 1, ctrl.roomSessionJoiningClientID)
+	// Simulate duplicate in-flight B2 sharing the same nonce (force start).
+	ctrl.roomSessionJoinInFlight = false
+	ctrl.mu.Unlock()
+
+	ctrl.joinRoomVoiceSessionAsync("ROOMB", 1, 1, "nonce-b", 2)
+	callB2 := <-rv.joinStarted
+
+	// B1 returns tok-b and is adopted; B2 returns the same tok-b and must NOT leave it!
+	rv.releaseChan(callB1) <- RoomVoiceState{RoomKey: "ROOMB", SessionToken: "tok-b", Version: 1}
+	require.Eventually(t, func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return ctrl.roomSessionToken == "tok-b"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	rv.releaseChan(callB2) <- RoomVoiceState{RoomKey: "ROOMB", SessionToken: "tok-b", Version: 1}
+	time.Sleep(50 * time.Millisecond)
+
+	rv.mu2.Lock()
+	defer rv.mu2.Unlock()
+	assert.Equal(t, []string{"ROOMA|tok-a"}, rv.leaveCalls, "adopted token returned by duplicate nonce response must not be left")
+}
+
+func TestControllerJoinRejectsStaleLocalClientIDInSameRoom(t *testing.T) {
+	rv := newBlockingJoinRoomVoiceBackend()
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 991}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetRoomVoiceBackend(rv)
+	roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "RECON1")
+	snap1 := &GameSnapshot{
+		Version: 2, Connected: true, LobbyCode: "RECON1", ServerIP: "10.0.0.1", ServerPort: 22023,
+		Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+	}
+	ctrl.OnGameSnapshot(snap1)
+	ctrl.mu.Lock()
+	ctrl.roomStateGen = 1
+	ctrl.roomKey = roomKey
+	ctrl.roomJoinNonce = "nonce-cid1"
+	ctrl.roomJoinNonceClientID = 1
+	ctrl.mu.Unlock()
+
+	ctrl.joinRoomVoiceSessionAsync(roomKey, 1, 1, "nonce-cid1", 1)
+	callOld := <-rv.joinStarted
+
+	// Same room reconnect changes LocalClientID from 1 to 2 before old response arrives.
+	snap2 := *snap1
+	snap2.LocalClientID = 2
+	ctrl.OnGameSnapshot(&snap2)
+
+	rv.releaseChan(callOld) <- RoomVoiceState{RoomKey: roomKey, SessionToken: "tok-old-cid", Version: 1}
+	require.Eventually(t, func() bool {
+		rv.mu2.Lock()
+		defer rv.mu2.Unlock()
+		return len(rv.leaveCalls) == 1 && rv.leaveCalls[0] == roomKey+"|tok-old-cid"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	ctrl.mu.Lock()
+	assert.Empty(t, ctrl.roomSessionToken, "stale ClientID response must not be adopted")
+	assert.Empty(t, ctrl.roomJoinNonce, "nonce for stale ClientID must be cleared")
+	ctrl.mu.Unlock()
+}
+
+func TestControllerLeaveBeforeCallStartUsesNonZeroEpoch(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 992}
+	voice := &epochMockVoiceBackend{mockVoiceBackend: mockVoiceBackend{status: CallStatusDisconnected}}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 992
+	ctrl.activeCallEpoch = 0 // leaving before call started
+	lobbyID, endCallLobbyID, endCallEpoch, orphanLobbyID, leaveGen := ctrl.leaveActiveLobbyAndCallLocked()
+	ctrl.mu.Unlock()
+
+	assert.NotZero(t, endCallEpoch, "pre-call leave must not pass epoch 0")
+	// Start a newer call on the same lobby with the next epoch.
+	ctrl.mu.Lock()
+	ctrl.callEpoch++
+	newerEpoch := ctrl.callEpoch
+	ctrl.mu.Unlock()
+	require.NoError(t, ctrl.startVoiceCall(992, newerEpoch))
+
+	ctrl.finishLeaveActiveLobbyAndCall(lobbyID, endCallLobbyID, endCallEpoch, orphanLobbyID, leaveGen)
+	voice.mu.Lock()
+	assert.Equal(t, 1, voice.ignoredEnds)
+	assert.Equal(t, CallStatusConnected, voice.status)
+	assert.Equal(t, newerEpoch, voice.activeEpoch)
+	voice.mu.Unlock()
+}
+
+func TestControllerPreviousRoomCallErrorDoesNotLeakToNewRoom(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 993}
+	voice := &mockVoiceDiagBackend{
+		mockVoiceBackend: mockVoiceBackend{status: CallStatusDisconnected},
+		diag: VoiceDiagnostics{
+			LastError:        "call error: Disconnected (detail=7)",
+			LastErrorLobbyID: 993,
+			LastErrorEpoch:   1,
+		},
+	}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	// Room A started a call at epoch 1 and then host disabled VC and moved to Room B.
+	ctrl.mu.Lock()
+	ctrl.callEpoch = 1
+	ctrl.activeLobbyID = 993
+	ctrl.roomKey = "ROOMA"
+	ctrl.roomVCEnabled = true
+	ctrl.userOptedIn = true
+	ctrl.mu.Unlock()
+
+	assert.Equal(t, "call error: Disconnected (detail=7)", ctrl.SnapshotViewState().LastError)
+
+	// Host disables VC (advancing floor to callEpoch=1) and moves to Room B.
+	snapB := &GameSnapshot{
+		Version: 2, Connected: true, LobbyCode: "ROOMB", ServerIP: "10.0.0.2", ServerPort: 22023,
+		Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+		Players: []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(snapB)
+	ctrl.mu.Lock()
+	_, _, _ = ctrl.resetPerRoomStateLocked(ComputeRoomVoiceKey("", 0, "10.0.0.2", 22023, "ROOMB"), true)
+	ctrl.activeLobbyID = 0
+	ctrl.isLocalHost = true
+	ctrl.mu.Unlock()
+
+	assert.Empty(t, ctrl.SnapshotViewState().LastError, "stale Room A call error must not appear in Room B")
+
+	// Room B host authority failure MUST still appear.
+	ctrl.mu.Lock()
+	ctrl.lastError = ErrRoomVoiceForbidden.Error()
+	ctrl.lastRoomVCSyncErr = true
+	ctrl.mu.Unlock()
+	assert.Equal(t, ErrRoomVoiceForbidden.Error(), ctrl.SnapshotViewState().LastError)
+}

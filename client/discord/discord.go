@@ -19,6 +19,7 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 		relationShipChangedCallbacks: make(map[int]func([]discord.UserHandle)),
 		activityInviteCallbacks:      make(map[int]func(*discord.ActivityInvite)),
 		sentJoinRequests:             make(map[uint64]time.Time),
+		pendingCleanupLobbies:        make(map[uint64]pendingOrphanLobbyCleanup),
 		lobbyChangedCallbacks:        make(map[int]func(uint64)),
 		lobbyDeletedCallbacks:        make(map[int]func(uint64)),
 		deviceChangeCallbacks:        make(map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)),
@@ -81,6 +82,8 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 	})
 	client.SetLobbyDeletedCallback(func(lobbyID uint64) {
 		ds.lobbyMu.Lock()
+		ds.lobbyGen++
+		delete(ds.pendingCleanupLobbies, lobbyID)
 		if ds.activeLobbyID == lobbyID {
 			ds.activeLobbyID = 0
 			ds.activeLobbySecret = ""
@@ -174,9 +177,13 @@ type DiscordService struct {
 	sentJoinRequests   map[uint64]time.Time
 
 	lobbyMu                    sync.RWMutex
+	lobbyGen                   uint64
 	activeLobbyID              uint64
 	activeLobbySecret          string
 	leavingLobbyDone           chan struct{}
+	pendingCleanupLobbies      map[uint64]pendingOrphanLobbyCleanup
+	leaveLobbyFn               func(lobbyID uint64, cb func(err error))
+	orphanLeaveRetryDelay      time.Duration
 	lobbyChangedCallbacks      map[int]func(uint64)
 	nextLobbyCallbackID        int
 	lobbyDeletedCallbacks      map[int]func(uint64)
@@ -192,6 +199,11 @@ type DiscordService struct {
 
 	voiceLogsMu sync.Mutex
 	voiceLogs   []string
+}
+
+type pendingOrphanLobbyCleanup struct {
+	gen    uint64
+	secret string
 }
 
 func (s *DiscordService) AppendVoiceLog(level, msg string) {

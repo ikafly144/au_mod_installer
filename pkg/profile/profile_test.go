@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"encoding/json/v2"
 	"os"
 	"testing"
 	"time"
@@ -205,28 +206,33 @@ func TestProfile_MatchesShared(t *testing.T) {
 		assert.True(t, pWithLegacy.MatchesShared(sharedWithoutLegacy))
 	})
 
-	t.Run("compares explicit LobbyUtils toggle", func(t *testing.T) {
-		tr := true
-		fa := false
+	t.Run("compares feature flags for v2 and migrated v1 profiles", func(t *testing.T) {
 		localOff := p.Clone()
 		localOff.SetLobbyUtilsEnabled(false)
 		sharedOn := SharedProfile{
-			ID:          id,
-			ModVersions: map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
-			LobbyUtils:  &tr,
+			SchemaVersion: SharedProfileSchemaV2,
+			ID:            id,
+			ModVersions:   map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
+			Features:      []ProfileFeature{FeatureLauncherFeatures},
 		}
 		sharedOff := SharedProfile{
-			ID:          id,
-			ModVersions: map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
-			LobbyUtils:  &fa,
+			SchemaVersion: SharedProfileSchemaV2,
+			ID:            id,
+			ModVersions:   map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
+			Features:      []ProfileFeature{},
 		}
-		sharedNil := SharedProfile{
+		sharedNilLegacy := SharedProfile{
 			ID:          id,
 			ModVersions: map[string]string{"mod-a": "1.0.0", "mod-b": "2.0.0"},
 		}
 		assert.False(t, localOff.MatchesShared(sharedOn))
 		assert.True(t, localOff.MatchesShared(sharedOff))
-		assert.True(t, localOff.MatchesShared(sharedNil))
+		assert.True(t, localOff.MatchesShared(sharedNilLegacy))
+
+		localOn := p.Clone()
+		localOn.SetLobbyUtilsEnabled(true)
+		assert.True(t, localOn.MatchesShared(sharedOn))
+		assert.False(t, localOn.MatchesShared(sharedOff))
 	})
 }
 
@@ -247,12 +253,16 @@ func TestProfile_LobbyUtilsToggleAndNormalize(t *testing.T) {
 	// Explicit false overrides modded default
 	modded.SetLobbyUtilsEnabled(false)
 	assert.False(t, modded.IsLobbyUtilsEnabled())
+	require.NotNil(t, modded.Features)
+	assert.Empty(t, modded.Features)
 
-	// Clone deep-copies LobbyUtils pointer
+	// Clone deep-copies Features slice (preserving nil vs non-nil empty)
 	cloned := modded.Clone()
 	cloned.SetLobbyUtilsEnabled(true)
 	assert.False(t, modded.IsLobbyUtilsEnabled())
 	assert.True(t, cloned.IsLobbyUtilsEnabled())
+	assert.Nil(t, empty.Clone().Features)
+	assert.NotNil(t, modded.Clone().Features)
 
 	// Legacy lobby-utils entry enables toggle and gets removed by NormalizeBundledMods
 	legacy := &Profile{
@@ -263,12 +273,103 @@ func TestProfile_LobbyUtilsToggleAndNormalize(t *testing.T) {
 	}
 	assert.True(t, legacy.IsLobbyUtilsEnabled())
 	shared := legacy.MakeShared()
+	assert.Equal(t, SharedProfileSchemaV2, shared.SchemaVersion)
 	assert.NotContains(t, shared.ModVersions, modmgr.ModIDLobbyUtils)
-	require.NotNil(t, shared.LobbyUtils)
-	assert.True(t, *shared.LobbyUtils)
+	assert.Equal(t, []ProfileFeature{FeatureLauncherFeatures}, shared.Features)
+	assert.True(t, shared.IsLobbyUtilsEnabled())
 
 	assert.True(t, legacy.NormalizeBundledMods())
 	assert.NotContains(t, legacy.ModVersions, modmgr.ModIDLobbyUtils)
 	assert.True(t, legacy.IsLobbyUtilsEnabled())
 	assert.False(t, legacy.NormalizeBundledMods())
+}
+
+func TestProfile_FeaturesJSONRoundTrip(t *testing.T) {
+	id := uuid.New()
+
+	t.Run("nil features omitted from JSON", func(t *testing.T) {
+		p := Profile{
+			ID:   id,
+			Name: "Legacy",
+			ModVersions: map[string]modmgr.ModVersion{
+				"mod-a": {ModVersionDetails: model.ModVersionDetails{ModID: "mod-a", VersionID: "1.0.0"}},
+			},
+		}
+		raw, err := json.Marshal(p)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), `"features"`)
+
+		var decoded Profile
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.Nil(t, decoded.Features)
+		assert.True(t, decoded.IsLobbyUtilsEnabled())
+	})
+
+	t.Run("explicit empty features preserved as disabled", func(t *testing.T) {
+		p := Profile{
+			ID:   id,
+			Name: "ExplicitOff",
+			ModVersions: map[string]modmgr.ModVersion{
+				"mod-a": {ModVersionDetails: model.ModVersionDetails{ModID: "mod-a", VersionID: "1.0.0"}},
+			},
+		}
+		p.SetLobbyUtilsEnabled(false)
+		raw, err := json.Marshal(p)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"features":[]`)
+
+		var decoded Profile
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.NotNil(t, decoded.Features)
+		assert.Empty(t, decoded.Features)
+		assert.False(t, decoded.IsLobbyUtilsEnabled())
+	})
+
+	t.Run("enabled feature preserved", func(t *testing.T) {
+		p := Profile{ID: id, Name: "Enabled"}
+		p.SetLobbyUtilsEnabled(true)
+		raw, err := json.Marshal(p)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"features":["launcher_features"]`)
+
+		var decoded Profile
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.Equal(t, []ProfileFeature{FeatureLauncherFeatures}, decoded.Features)
+		assert.True(t, decoded.IsLobbyUtilsEnabled())
+	})
+}
+
+func TestDecodeSharedProfile_V1AndV2(t *testing.T) {
+	id := uuid.New()
+
+	t.Run("v1 with lobby-utils migrates to feature enabled", func(t *testing.T) {
+		raw := []byte(`{"id":"` + id.String() + `","name":"LegacyOn","author":"a","mod_versions":{"mod-a":"1.0.0","lobby-utils":"v1.5.2"}}`)
+		sp, err := DecodeSharedProfileV1(raw)
+		require.NoError(t, err)
+		assert.Equal(t, SharedProfileSchemaV1, sp.SchemaVersion)
+		assert.Equal(t, []ProfileFeature{FeatureLauncherFeatures}, sp.Features)
+		assert.True(t, sp.IsLobbyUtilsEnabled())
+		assert.Equal(t, map[string]string{"mod-a": "1.0.0"}, sp.ModVersions)
+	})
+
+	t.Run("v1 without lobby-utils migrates to explicit disabled", func(t *testing.T) {
+		raw := []byte(`{"id":"` + id.String() + `","name":"LegacyOff","author":"a","mod_versions":{"mod-a":"1.0.0"}}`)
+		sp, err := DecodeSharedProfileV1(raw)
+		require.NoError(t, err)
+		assert.Equal(t, SharedProfileSchemaV1, sp.SchemaVersion)
+		assert.NotNil(t, sp.Features)
+		assert.Empty(t, sp.Features)
+		assert.False(t, sp.IsLobbyUtilsEnabled())
+		assert.Equal(t, map[string]string{"mod-a": "1.0.0"}, sp.ModVersions)
+	})
+
+	t.Run("v2 normalizes duplicate and unsorted features", func(t *testing.T) {
+		raw := []byte(`{"id":"` + id.String() + `","name":"V2","author":"a","mod_versions":{"mod-a":"1.0.0","lobby-utils":"v1.5.2"},"features":["zeta","launcher_features","zeta","  "]}`)
+		sp, err := DecodeSharedProfileV2(raw)
+		require.NoError(t, err)
+		assert.Equal(t, SharedProfileSchemaV2, sp.SchemaVersion)
+		assert.Equal(t, []ProfileFeature{FeatureLauncherFeatures, "zeta"}, sp.Features)
+		assert.Equal(t, map[string]string{"mod-a": "1.0.0"}, sp.ModVersions)
+		assert.True(t, sp.IsLobbyUtilsEnabled())
+	})
 }

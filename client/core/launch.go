@@ -80,7 +80,12 @@ func (a *App) ResolveBundledLobbyUtils() (*lobbyutils.Asset, error) {
 
 func (a *App) bundledFilesForProfile(prof profile.Profile) ([]modmgr.BundledFile, error) {
 	if !prof.IsLobbyUtilsEnabled() {
-		return nil, nil
+		return []modmgr.BundledFile{
+			{
+				RelPath:  lobbyutils.PluginRelPath,
+				Disabled: true,
+			},
+		}, nil
 	}
 	asset, err := a.ResolveBundledLobbyUtils()
 	if err != nil {

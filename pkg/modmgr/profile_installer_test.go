@@ -187,3 +187,107 @@ func TestSyncBundledFilesRollsBackOnMetadataSaveFailure(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "newly created bundled DLL must be rolled back when metadata save fails")
 	assert.Empty(t, meta.BundledFiles)
 }
+
+func TestSyncBundledFilesOverwritesUntrackedExistingDLL(t *testing.T) {
+	profileDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(profileDir, "winhttp.dll"), []byte("bep"), 0644))
+	relPath := "BepInEx/plugins/LobbyUtils.dll"
+	diskPath := filepath.Join(profileDir, filepath.FromSlash(relPath))
+	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0755))
+	require.NoError(t, os.WriteFile(diskPath, []byte("old-untracked"), 0644))
+
+	root, err := os.OpenRoot(profileDir)
+	require.NoError(t, err)
+	defer root.Close()
+
+	meta := &ProfileMetadata{}
+	newData := []byte("bundled-new")
+	err = syncBundledFiles(root, profileDir, &meta, []BundledFile{
+		{RelPath: relPath, Data: newData},
+	}, nil, aumgr.BinaryType64Bit, "2026.9.29")
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(diskPath)
+	require.NoError(t, err)
+	assert.Equal(t, newData, got)
+	assert.Equal(t, testSHA256(newData), meta.BundledFiles[relPath])
+}
+
+func TestSyncBundledFilesDisableRollbackRestoresRemovedDLL(t *testing.T) {
+	profileDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(profileDir, "winhttp.dll"), []byte("bep"), 0644))
+	relPath := "BepInEx/plugins/LobbyUtils.dll"
+	diskPath := filepath.Join(profileDir, filepath.FromSlash(relPath))
+	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0755))
+	dllData := []byte("installed-dll")
+	require.NoError(t, os.WriteFile(diskPath, dllData, 0644))
+	// Make metadata path a directory so final saveProfileMetadata fails during disable.
+	require.NoError(t, os.Mkdir(getProfileMetadataPath(profileDir), 0755))
+
+	root, err := os.OpenRoot(profileDir)
+	require.NoError(t, err)
+	defer root.Close()
+
+	meta := &ProfileMetadata{
+		BundledFiles: map[string]string{relPath: testSHA256(dllData)},
+	}
+	err = syncBundledFiles(root, profileDir, &meta, []BundledFile{
+		{RelPath: relPath, Disabled: true},
+	}, nil, aumgr.BinaryType64Bit, "2026.9.29")
+	require.Error(t, err)
+
+	got, readErr := os.ReadFile(diskPath)
+	require.NoError(t, readErr, "removed bundled DLL must be restored when metadata save fails")
+	assert.Equal(t, dllData, got)
+	assert.Equal(t, testSHA256(dllData), meta.BundledFiles[relPath])
+}
+
+func TestSaveProfileMetadataAtomicPreservesExistingFileOnFailure(t *testing.T) {
+	profileDir := t.TempDir()
+	metaPath := getProfileMetadataPath(profileDir)
+	// Replace destination with a non-empty directory so os.Rename fails while keeping directory intact.
+	require.NoError(t, os.Mkdir(metaPath, 0755))
+	sentinel := filepath.Join(metaPath, "keep")
+	require.NoError(t, os.WriteFile(sentinel, []byte("ok"), 0644))
+
+	err := saveProfileMetadata(profileDir, &ProfileMetadata{GameVersion: "2026.9.29"})
+	require.Error(t, err)
+
+	entries, readDirErr := os.ReadDir(profileDir)
+	require.NoError(t, readDirErr)
+	require.Len(t, entries, 1, "temp files must be cleaned up on atomic save failure")
+	assert.Equal(t, "profile_meta.json", entries[0].Name())
+	_, statErr := os.Stat(sentinel)
+	assert.NoError(t, statErr)
+}
+
+func TestSyncBundledFilesCrashOwnershipAndDisabledCleanup(t *testing.T) {
+	profileDir := t.TempDir()
+	relPath := "BepInEx/plugins/LobbyUtils.dll"
+	diskPath := filepath.Join(profileDir, filepath.FromSlash(relPath))
+	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0755))
+	require.NoError(t, os.WriteFile(diskPath, []byte("crash-leftover"), 0644))
+
+	root, err := os.OpenRoot(profileDir)
+	require.NoError(t, err)
+	defer root.Close()
+
+	// Case 1: Write-Ahead Ownership marker ("") recorded before crash.
+	meta := &ProfileMetadata{BundledFiles: map[string]string{relPath: ""}}
+	require.NoError(t, saveProfileMetadata(profileDir, meta))
+	err = syncBundledFiles(root, profileDir, &meta, nil, nil, aumgr.BinaryType64Bit, "2026.9.29")
+	require.NoError(t, err)
+	_, statErr := os.Stat(diskPath)
+	assert.True(t, os.IsNotExist(statErr))
+	assert.Empty(t, meta.BundledFiles)
+
+	// Case 2: Untracked leftover cleaned up by Disabled:true on pure vanilla profile (no winhttp.dll).
+	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0755))
+	require.NoError(t, os.WriteFile(diskPath, []byte("stale"), 0644))
+	err = syncBundledFiles(root, profileDir, &meta, []BundledFile{
+		{RelPath: relPath, Disabled: true},
+	}, nil, aumgr.BinaryType64Bit, "2026.9.29")
+	require.NoError(t, err)
+	_, statErr = os.Stat(diskPath)
+	assert.True(t, os.IsNotExist(statErr))
+}

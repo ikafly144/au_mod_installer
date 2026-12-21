@@ -46,6 +46,8 @@ type VoiceManager struct {
 	lastCallErrorStr    string
 	lastCallErrorDetail int32
 	lastErrorText       string
+	lastErrorLobbyID    uint64
+	lastErrorEpoch      uint64
 	selfMute            bool
 	selfDeaf            bool
 	inputMode           proximity.AudioInputMode
@@ -231,6 +233,8 @@ func (v *VoiceManager) StartCallWithEpoch(lobbyID, epoch uint64) error {
 			v.startingLobbyID = 0
 			v.startingEpoch = 0
 			v.lastErrorText = err.Error()
+			v.lastErrorLobbyID = lobbyID
+			v.lastErrorEpoch = epoch
 		}
 		v.mu.Unlock()
 		return err
@@ -261,6 +265,8 @@ func (v *VoiceManager) StartCallWithEpoch(lobbyID, epoch uint64) error {
 		v.lastCallErrorDetail = detail
 		if callErr != discord.CallErrorNone {
 			v.lastErrorText = fmt.Sprintf("call error: %s (detail=%d)", errStr, detail)
+			v.lastErrorLobbyID = lobbyID
+			v.lastErrorEpoch = epoch
 		}
 		switch status {
 		case discord.CallStatusConnected:
@@ -268,6 +274,8 @@ func (v *VoiceManager) StartCallWithEpoch(lobbyID, epoch uint64) error {
 			v.lastCallErrorStr = ""
 			v.lastCallErrorDetail = 0
 			v.lastErrorText = ""
+			v.lastErrorLobbyID = 0
+			v.lastErrorEpoch = 0
 			v.appliedTargets = make(map[uint64]appliedTargetState)
 			if v.activeCall != nil && v.activeLobbyID == lobbyID {
 				applyCallAudioStateLocked(v.activeCall, v.selfMute, v.selfDeaf, v.inputMode, v.pttActive, v.pttReleaseDelayMs, v.vadAuto, v.vadThresholdDB)
@@ -354,6 +362,8 @@ func (v *VoiceManager) StartCallWithEpoch(lobbyID, epoch uint64) error {
 	v.lastCallErrorStr = ""
 	v.lastCallErrorDetail = 0
 	v.lastErrorText = ""
+	v.lastErrorLobbyID = 0
+	v.lastErrorEpoch = 0
 	// Apply saved input/mute state to the new call while holding v.mu so it cannot race with EndCall/Drop.
 	applyCallAudioStateLocked(callPtr, v.selfMute, v.selfDeaf, v.inputMode, v.pttActive, v.pttReleaseDelayMs, v.vadAuto, v.vadThresholdDB)
 	v.mu.Unlock()
@@ -637,6 +647,8 @@ func (v *VoiceManager) DiagnosticInfo() proximity.VoiceDiagnostics {
 		LastCallErrorStr:  v.lastCallErrorStr,
 		LastCallErrorCode: v.lastCallErrorDetail,
 		LastError:         v.lastErrorText,
+		LastErrorLobbyID:  v.lastErrorLobbyID,
+		LastErrorEpoch:    v.lastErrorEpoch,
 		InputMode:         v.inputMode,
 		VADAuto:           v.vadAuto,
 		VADThresholdDB:    v.vadThresholdDB,

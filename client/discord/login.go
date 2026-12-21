@@ -277,9 +277,11 @@ func (s *DiscordService) Logout() {
 	if s.voice != nil {
 		s.voice.EndAllCalls()
 	}
-	s.lobbyMu.RLock()
+	s.lobbyMu.Lock()
+	s.lobbyGen++
+	clear(s.pendingCleanupLobbies)
 	activeLobbyID := s.activeLobbyID
-	s.lobbyMu.RUnlock()
+	s.lobbyMu.Unlock()
 	if activeLobbyID != 0 {
 		s.LeaveProximityLobby(activeLobbyID, nil)
 	}

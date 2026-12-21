@@ -7,7 +7,10 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
+
+	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 )
 
 const (
@@ -19,16 +22,26 @@ const (
 )
 
 type sharedArchiveProfileDocument struct {
-	SharedProfile jsontext.Value `json:"sharedprofile"`
+	SchemaVersion int            `json:"schema_version,omitempty"`
+	Profile       jsontext.Value `json:"profile,omitempty"`
+	SharedProfile jsontext.Value `json:"sharedprofile,omitempty"` // legacy v1
 }
 
 func EncodeSharedArchive(shared SharedProfile, iconPNG []byte) ([]byte, error) {
-	sharedJSON, err := json.Marshal(shared)
+	normalized := shared
+	normalized.SchemaVersion = SharedProfileSchemaV2
+	normalized.Features = NormalizeFeatures(shared.Features)
+	if _, hasLegacy := shared.ModVersions[modmgr.ModIDLobbyUtils]; hasLegacy {
+		normalized.ModVersions = maps.Clone(shared.ModVersions)
+		delete(normalized.ModVersions, modmgr.ModIDLobbyUtils)
+	}
+	sharedJSON, err := json.Marshal(normalized)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal shared profile: %w", err)
 	}
 	documentJSON, err := json.Marshal(sharedArchiveProfileDocument{
-		SharedProfile: sharedJSON,
+		SchemaVersion: SharedProfileSchemaV2,
+		Profile:       sharedJSON,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal archive profile document: %w", err)
@@ -97,16 +110,34 @@ func DecodeSharedArchive(reader io.ReaderAt, size int64) (*SharedProfile, []byte
 	if err := json.Unmarshal(profileJSON, &document); err != nil {
 		return nil, nil, fmt.Errorf("failed to parse %s: %w", SharedArchiveProfilePath, err)
 	}
-	if len(document.SharedProfile) == 0 {
-		return nil, nil, fmt.Errorf("sharedprofile is missing in %s", SharedArchiveProfilePath)
+
+	var shared *SharedProfile
+	switch document.SchemaVersion {
+	case SharedProfileSchemaV2:
+		if len(document.Profile) == 0 {
+			return nil, nil, fmt.Errorf("profile is missing in %s", SharedArchiveProfilePath)
+		}
+		shared, err = DecodeSharedProfileV2(document.Profile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to parse profile in %s: %w", SharedArchiveProfilePath, err)
+		}
+	case 0, SharedProfileSchemaV1:
+		payload := document.SharedProfile
+		if len(payload) == 0 && document.SchemaVersion == SharedProfileSchemaV1 {
+			payload = document.Profile
+		}
+		if len(payload) == 0 {
+			return nil, nil, fmt.Errorf("sharedprofile is missing in %s", SharedArchiveProfilePath)
+		}
+		shared, err = DecodeSharedProfileV1(payload)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to parse sharedprofile in %s: %w", SharedArchiveProfilePath, err)
+		}
+	default:
+		return nil, nil, fmt.Errorf("unsupported shared profile schema version: %d", document.SchemaVersion)
 	}
 
-	var shared SharedProfile
-	if err := json.Unmarshal(document.SharedProfile, &shared); err != nil {
-		return nil, nil, fmt.Errorf("failed to parse sharedprofile in %s: %w", SharedArchiveProfilePath, err)
-	}
-
-	return &shared, iconPNG, nil
+	return shared, iconPNG, nil
 }
 
 func normalizeArchivePath(name string) string {

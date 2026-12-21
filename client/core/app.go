@@ -39,9 +39,12 @@ import (
 )
 
 const (
-	ProfileVersion                 = "v1"
+	ProfileVersionV1               = "v1"
+	ProfileVersionV2               = "v2"
+	ProfileVersion                 = ProfileVersionV2
 	ProfileArchiveDownloadTimeout  = 30 * time.Second
 	ProfileArchiveDownloadMaxBytes = int64(64 << 20)
+	maxSharedProfileURIJSONBytes   = int64(1 << 20)
 )
 
 type App struct {
@@ -490,24 +493,42 @@ func (a *App) HandleSharedProfile(uri string) (*profile.SharedProfile, error) {
 	if uri, ok = strings.CutPrefix(uri, "mod-of-us://profile/"); !ok {
 		return nil, fmt.Errorf("invalid profile URI")
 	}
-	if uri, ok = strings.CutPrefix(uri, ProfileVersion+"/"); !ok {
+	version, encoded, ok := strings.Cut(uri, "/")
+	if !ok || encoded == "" {
 		return nil, fmt.Errorf("invalid profile version")
 	}
+	if version != ProfileVersionV1 && version != ProfileVersionV2 {
+		return nil, fmt.Errorf("unsupported profile version: %s", version)
+	}
 
-	reader, err := zlib.NewReader(base64.NewDecoder(base64.RawURLEncoding, strings.NewReader(uri)))
+	reader, err := zlib.NewReader(base64.NewDecoder(base64.RawURLEncoding, strings.NewReader(encoded)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode profile data: %w", err)
 	}
 	defer reader.Close()
 
-	var prof profile.SharedProfile
-	if err := json.UnmarshalRead(reader, &prof); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(reader, maxSharedProfileURIJSONBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read profile JSON: %w", err)
+	}
+	if int64(len(raw)) > maxSharedProfileURIJSONBytes {
+		return nil, fmt.Errorf("profile data is too large")
+	}
+
+	var prof *profile.SharedProfile
+	switch version {
+	case ProfileVersionV2:
+		prof, err = profile.DecodeSharedProfileV2(raw)
+	case ProfileVersionV1:
+		prof, err = profile.DecodeSharedProfileV1(raw)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("failed to decode profile JSON: %w", err)
 	}
 
 	// Reset ID to avoid collision if it's a known one, but maybe better to let user decide?
 	// For now, let's keep it but user should confirm import.
-	return &prof, nil
+	return prof, nil
 }
 
 func (a *App) HandleSharedProfileArchive(reader io.ReaderAt, size int64) (*profile.SharedProfile, []byte, error) {
@@ -535,19 +556,25 @@ func (a *App) HandleSharedProfileArchiveFile(path string) (*profile.SharedProfil
 
 func (a *App) ExportProfile(prof profile.Profile) (string, error) {
 	builder := &strings.Builder{}
-	writer := zlib.NewWriter(base64.NewEncoder(base64.RawURLEncoding, builder))
-	defer writer.Close()
+	b64 := base64.NewEncoder(base64.RawURLEncoding, builder)
+	writer := zlib.NewWriter(b64)
 
 	shared := prof.MakeShared()
 	shared.LauncherVersion = versioning.NormalizeLauncherVersion(a.Version)
 	if err := json.MarshalWrite(writer, shared); err != nil {
+		_ = writer.Close()
+		_ = b64.Close()
 		return "", err
 	}
-	if err := writer.Flush(); err != nil {
+	if err := writer.Close(); err != nil {
+		_ = b64.Close()
+		return "", err
+	}
+	if err := b64.Close(); err != nil {
 		return "", err
 	}
 
-	return "mod-of-us://profile/" + ProfileVersion + "/" + builder.String(), nil
+	return "mod-of-us://profile/" + ProfileVersionV2 + "/" + builder.String(), nil
 }
 
 func (a *App) ExportProfileArchive(prof profile.Profile, iconPNG []byte) ([]byte, error) {
@@ -696,16 +723,11 @@ func (a *App) ImportSharedProfile(shared *profile.SharedProfile, iconPNG []byte)
 		prof.PlayDurationNS = p.PlayDurationNS
 		prof.LastLaunchedAt = p.LastLaunchedAt
 	}
-	if shared.LobbyUtils != nil {
-		prof.SetLobbyUtilsEnabled(*shared.LobbyUtils)
-	}
+	prof.SetFeatures(shared.Features)
 
 	// Fetch mod version infos
 	for modID, versionID := range shared.ModVersions {
 		if modID == modmgr.ModIDLobbyUtils {
-			if prof.LobbyUtils == nil {
-				prof.SetLobbyUtilsEnabled(true)
-			}
 			continue
 		}
 		info, err := a.Rest.GetModVersion(modID, versionID)
