@@ -18,6 +18,7 @@ const endCallWaitTimeout = 2 * time.Second
 
 var (
 	_ proximity.VoiceBackend             = (*VoiceManager)(nil)
+	_ proximity.CallEpochVoiceBackend    = (*VoiceManager)(nil)
 	_ proximity.VoiceDiagnosticsProvider = (*VoiceManager)(nil)
 )
 
@@ -34,7 +35,9 @@ type VoiceManager struct {
 	mu                  sync.Mutex
 	activeCall          *discord.Call
 	activeLobbyID       uint64
+	activeEpoch         uint64
 	startingLobbyID     uint64
+	startingEpoch       uint64
 	callGen             uint64
 	endingDone          chan struct{}
 	status              proximity.VoiceCallStatus
@@ -99,14 +102,25 @@ func (v *VoiceManager) endSDKCallAsync(lobbyID uint64, call *discord.Call, done 
 }
 
 func (v *VoiceManager) StartCall(lobbyID uint64) error {
+	return v.StartCallWithEpoch(lobbyID, 0)
+}
+
+func (v *VoiceManager) StartCallWithEpoch(lobbyID, epoch uint64) error {
 	if v.client == nil {
 		return ErrVoiceCallFailed
 	}
 
 	v.mu.Lock()
+	if epoch != 0 && ((v.activeEpoch != 0 && epoch < v.activeEpoch) || (v.startingEpoch != 0 && epoch < v.startingEpoch)) {
+		v.mu.Unlock()
+		return nil
+	}
 	if v.activeCall != nil && v.activeLobbyID == lobbyID {
 		st := v.activeCall.GetStatus()
 		if st != discord.CallStatusDisconnected && st != discord.CallStatusDisconnecting {
+			if epoch != 0 && epoch > v.activeEpoch {
+				v.activeEpoch = epoch
+			}
 			v.mu.Unlock()
 			return nil
 		}
@@ -118,7 +132,9 @@ func (v *VoiceManager) StartCall(lobbyID uint64) error {
 	startGen := v.callGen
 	v.activeCall = nil
 	v.activeLobbyID = 0
+	v.activeEpoch = 0
 	v.startingLobbyID = lobbyID
+	v.startingEpoch = epoch
 	v.speakingUsers = make(map[uint64]bool)
 	v.appliedTargets = make(map[uint64]appliedTargetState)
 	var oldDone chan struct{}
@@ -176,20 +192,28 @@ func (v *VoiceManager) StartCall(lobbyID uint64) error {
 		if data == nil || samplesPerChannel == 0 || channels == 0 {
 			return
 		}
+		totalSamples := int(samplesPerChannel * channels)
+		samples := unsafe.Slice(data, totalSamples)
 		targetsPtr := v.dspTargets.Load()
 		if targetsPtr == nil {
+			clear(samples)
+			if outShouldMute != nil {
+				*outShouldMute = true
+			}
 			return
 		}
 		target, found := (*targetsPtr)[userId]
 		if !found {
+			clear(samples)
+			if outShouldMute != nil {
+				*outShouldMute = true
+			}
 			return
 		}
 		stateAny, ok := v.dspStates.Load(userId)
 		if !ok {
 			stateAny, _ = v.dspStates.LoadOrStore(userId, &proximity.UserDSPState{})
 		}
-		totalSamples := int(samplesPerChannel * channels)
-		samples := unsafe.Slice(data, totalSamples)
 		shouldMute := proximity.ProcessPCM16InPlace(samples, int(channels), int(sampleRate), target, stateAny.(*proximity.UserDSPState))
 		if shouldMute && outShouldMute != nil {
 			*outShouldMute = true
@@ -201,6 +225,7 @@ func (v *VoiceManager) StartCall(lobbyID uint64) error {
 		v.mu.Lock()
 		if v.callGen == startGen {
 			v.startingLobbyID = 0
+			v.startingEpoch = 0
 			v.lastErrorText = err.Error()
 		}
 		v.mu.Unlock()
@@ -248,6 +273,9 @@ func (v *VoiceManager) StartCall(lobbyID uint64) error {
 			v.callGen++
 			v.activeCall = nil
 			v.activeLobbyID = 0
+			v.activeEpoch = 0
+			v.startingLobbyID = 0
+			v.startingEpoch = 0
 			v.speakingUsers = make(map[uint64]bool)
 			v.appliedTargets = make(map[uint64]appliedTargetState)
 			termDone = make(chan struct{})
@@ -313,7 +341,9 @@ func (v *VoiceManager) StartCall(lobbyID uint64) error {
 	*callPtr = call
 	v.activeCall = callPtr
 	v.activeLobbyID = lobbyID
+	v.activeEpoch = epoch
 	v.startingLobbyID = 0
+	v.startingEpoch = 0
 	v.rawStatus = callPtr.GetStatus()
 	v.status = mapCallStatus(v.rawStatus)
 	v.lastCallError = discord.CallErrorNone
@@ -345,7 +375,15 @@ func applyCallAudioStateLocked(call *discord.Call, selfMute, selfDeaf bool, inpu
 }
 
 func (v *VoiceManager) EndCall(lobbyID uint64) error {
+	return v.EndCallWithEpoch(lobbyID, 0)
+}
+
+func (v *VoiceManager) EndCallWithEpoch(lobbyID, epoch uint64) error {
 	v.mu.Lock()
+	if epoch != 0 && ((v.activeEpoch != 0 && epoch < v.activeEpoch) || (v.startingEpoch != 0 && epoch < v.startingEpoch)) {
+		v.mu.Unlock()
+		return nil
+	}
 	if lobbyID == 0 {
 		lobbyID = v.activeLobbyID
 		if lobbyID == 0 {
@@ -360,7 +398,9 @@ func (v *VoiceManager) EndCall(lobbyID uint64) error {
 		call = v.activeCall
 		v.activeCall = nil
 		v.activeLobbyID = 0
+		v.activeEpoch = 0
 		v.startingLobbyID = 0
+		v.startingEpoch = 0
 		v.rawStatus = discord.CallStatusDisconnected
 		v.status = proximity.CallStatusDisconnected
 		v.speakingUsers = make(map[uint64]bool)
@@ -395,7 +435,9 @@ func (v *VoiceManager) EndAllCalls() {
 	call := v.activeCall
 	v.activeCall = nil
 	v.activeLobbyID = 0
+	v.activeEpoch = 0
 	v.startingLobbyID = 0
+	v.startingEpoch = 0
 	v.rawStatus = discord.CallStatusDisconnected
 	v.status = proximity.CallStatusDisconnected
 	v.speakingUsers = make(map[uint64]bool)

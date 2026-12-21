@@ -21,7 +21,7 @@ const (
 	MemberMetaLauncherVersion = "launcher_ver"
 	MemberMetaMuteList        = "mute_list"
 
-	maxMuteListBytes = 400
+	maxMuteListBytes = 1024
 )
 
 // DefaultRoomConfig returns balanced defaults matching standard Among Us proximity voice expectations.

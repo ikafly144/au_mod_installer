@@ -4,6 +4,7 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image/color"
 	"math"
@@ -230,6 +231,8 @@ type voicePanel struct {
 	activePromptRoom   string
 	activePromptDialog dialog.Dialog
 	activePromptCancel func()
+	lastHiddenErrRoom  string
+	lastHiddenErrText  string
 
 	mu              sync.Mutex
 	expanded        bool
@@ -674,6 +677,24 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 		vp.barState.viewMode = mode
 		vp.barState.initialized = true
 		vp.root.Refresh()
+	}
+
+	if mode != voiceViewControls {
+		if vs.InGameRoom && vs.IsHost && vs.LastError != "" {
+			if vp.lastHiddenErrRoom != vs.RoomKey || vp.lastHiddenErrText != vs.LastError {
+				vp.lastHiddenErrRoom = vs.RoomKey
+				vp.lastHiddenErrText = vs.LastError
+				if vp.launcher != nil && vp.launcher.state != nil {
+					vp.launcher.state.ShowErrorDialog(errors.New(localizeVoiceError(vs.LastError)))
+				}
+			}
+		} else if vs.LastError == "" || vp.lastHiddenErrRoom != vs.RoomKey {
+			vp.lastHiddenErrRoom = ""
+			vp.lastHiddenErrText = ""
+		}
+	} else {
+		vp.lastHiddenErrRoom = ""
+		vp.lastHiddenErrText = ""
 	}
 
 	if mode == voiceViewHidden {

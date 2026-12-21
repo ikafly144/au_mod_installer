@@ -36,11 +36,18 @@ type RoomVoiceState struct {
 
 // RoomVoiceBackend abstracts server-backed per-room VC session signaling and SSE events.
 type RoomVoiceBackend interface {
-	JoinRoomVoiceSession(roomKey string, clientID, hostClientID int) (RoomVoiceState, error)
+	JoinRoomVoiceSession(roomKey string, clientID, hostClientID int, joinNonce string) (RoomVoiceState, error)
 	UpdateRoomVoiceSession(roomKey, token string, clientID, hostClientID int) (RoomVoiceState, error)
 	LeaveRoomVoiceSession(roomKey, token string) error
 	SetRoomVoiceState(roomKey, token string, enabled bool) (RoomVoiceState, error)
 	SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(RoomVoiceState)) error
+}
+
+// CallEpochVoiceBackend is optionally implemented by VoiceBackend implementations
+// to prevent stale EndCall invocations from stopping a newer call that reused the same lobbyID.
+type CallEpochVoiceBackend interface {
+	StartCallWithEpoch(lobbyID, epoch uint64) error
+	EndCallWithEpoch(lobbyID, epoch uint64) error
 }
 
 // LobbyMemberInfo represents a member inside a Discord Lobby.

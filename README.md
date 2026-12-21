@@ -30,6 +30,7 @@ go build ./client
 
 Copy `.env.example` to `.env` and configure the environment variables before running the API server with Docker Compose.
 
+- Create the external `cloudflared` Docker network before the first `docker compose up` (`docker network create cloudflared`). If you are not using Cloudflare Tunnel, remove the `cloudflared` network entries from `docker-compose.yml`.
 - When running behind a reverse proxy such as `nginx` or `cloudflared`, set `TRUSTED_PROXIES` to the comma-separated IP/CIDR list of your proxy servers (for example, `172.16.0.0/12`). If left empty, forwarded IP headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) are ignored and clients share the proxy IP for rate limiting and room-share limits.
 - Room voice event streaming (`GET /room_voice/events`) uses Server-Sent Events (SSE). The server emits `X-Accel-Buffering: no` and 15-second keepalive pings; if using a custom reverse proxy, disable response buffering (`proxy_buffering off`) and allow a read timeout longer than the keepalive interval (see `nginx.conf`).
 

@@ -54,6 +54,7 @@ type RoomVoiceSessionRequest struct {
 	RoomKey      string `json:"room_key"`
 	ClientID     int    `json:"client_id"`
 	HostClientID int    `json:"host_client_id"`
+	JoinNonce    string `json:"join_nonce,omitempty"`
 }
 
 type RoomVoiceSessionResponse struct {

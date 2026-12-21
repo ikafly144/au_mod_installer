@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -188,7 +189,32 @@ func mapRoomVoiceError(err error) error {
 	return err
 }
 
+func validateRoomVoiceURL(rawBaseURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawBaseURL))
+	if err != nil || u.Host == "" {
+		return ErrRoomVoiceInsecureTransport
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" {
+			return nil
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+			return nil
+		}
+		return ErrRoomVoiceInsecureTransport
+	default:
+		return ErrRoomVoiceInsecureTransport
+	}
+}
+
 func (c *clientImpl) JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return nil, err
+	}
 	var rs rest.RoomVoiceSessionResponse
 	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointJoinRoomVoiceSession.Compile(nil), nil, req, &rs); err != nil {
 		return nil, mapRoomVoiceError(err)
@@ -197,6 +223,9 @@ func (c *clientImpl) JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*re
 }
 
 func (c *clientImpl) UpdateRoomVoiceSession(token string, req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return nil, err
+	}
 	var rs rest.RoomVoiceSessionResponse
 	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
 	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointUpdateRoomVoiceSession.Compile(nil), headers, req, &rs); err != nil {
@@ -206,6 +235,9 @@ func (c *clientImpl) UpdateRoomVoiceSession(token string, req rest.RoomVoiceSess
 }
 
 func (c *clientImpl) LeaveRoomVoiceSession(roomKey, token string) error {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return err
+	}
 	values := make(url.Values)
 	values.Set("room_key", roomKey)
 	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
@@ -216,6 +248,9 @@ func (c *clientImpl) LeaveRoomVoiceSession(roomKey, token string) error {
 }
 
 func (c *clientImpl) SetRoomVoiceState(token string, req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceSessionResponse, error) {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return nil, err
+	}
 	var rs rest.RoomVoiceSessionResponse
 	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
 	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointSetRoomVoiceState.Compile(nil), headers, req, &rs); err != nil {
@@ -225,6 +260,9 @@ func (c *clientImpl) SetRoomVoiceState(token string, req rest.SetRoomVoiceStateR
 }
 
 func (c *clientImpl) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(rest.RoomVoiceEvent)) error {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return err
+	}
 	values := make(url.Values)
 	values.Set("room_key", roomKey)
 	endpoint := rest.EndpointRoomVoiceEvents.Compile(values)

@@ -118,10 +118,17 @@ func (s *DiscordService) UpdateProximityLobbyMetadata(lobbyID uint64, secret str
 		}
 		return
 	}
+	s.lobbyMu.RLock()
+	activeID := s.activeLobbyID
 	if secret == "" {
-		s.lobbyMu.RLock()
 		secret = s.activeLobbySecret
-		s.lobbyMu.RUnlock()
+	}
+	s.lobbyMu.RUnlock()
+	if lobbyID != 0 && activeID != lobbyID {
+		if cb != nil {
+			cb(ErrNotConnectedToLobby)
+		}
+		return
 	}
 	if secret == "" {
 		if cb != nil {
@@ -135,7 +142,7 @@ func (s *DiscordService) UpdateProximityLobbyMetadata(lobbyID uint64, secret str
 	memberProps, cleanupMember := discord.PropertiesFromMap(memberMeta)
 	defer cleanupMember()
 
-	s.client.CreateOrJoinLobbyWithMetadata(secret, lobbyProps, memberProps, func(result *discord.ClientResult, _ uint64) {
+	s.client.CreateOrJoinLobbyWithMetadata(secret, lobbyProps, memberProps, func(result *discord.ClientResult, returnedLobbyID uint64) {
 		if result == nil || !result.Successful() {
 			err := clientResultError("update lobby metadata", result)
 			slog.Warn("Failed to update proximity lobby metadata", "lobbyID", lobbyID, "error", err)
@@ -143,6 +150,23 @@ func (s *DiscordService) UpdateProximityLobbyMetadata(lobbyID uint64, secret str
 				cb(err)
 			}
 			return
+		}
+		if returnedLobbyID != 0 {
+			s.lobbyMu.RLock()
+			stillActive := s.activeLobbyID == returnedLobbyID
+			s.lobbyMu.RUnlock()
+			if !stillActive {
+				slog.Warn("Metadata update raced with LeaveLobby; leaving re-joined lobby", "lobbyID", returnedLobbyID)
+				s.client.LeaveLobby(returnedLobbyID, func(leaveRes *discord.ClientResult) {
+					if leaveRes == nil || !leaveRes.Successful() {
+						slog.Warn("Failed to leave re-joined lobby after metadata update race", "lobbyID", returnedLobbyID, "error", clientResultError("leave lobby", leaveRes))
+					}
+				})
+				if cb != nil {
+					cb(ErrNotConnectedToLobby)
+				}
+				return
+			}
 		}
 		if cb != nil {
 			cb(nil)

@@ -353,6 +353,9 @@ type restRoomVoiceBackend struct {
 
 func mapProximityRoomVoiceError(err error) error {
 	switch {
+	case errors.Is(err, rest.ErrRoomVoiceInsecureTransport):
+		slog.Warn("Room voice signaling disabled because server URL uses non-HTTPS external HTTP", "error", err)
+		return proximity.ErrRoomVoiceUnavailable
 	case errors.Is(err, rest.ErrRoomVoiceUnavailable):
 		return proximity.ErrRoomVoiceUnavailable
 	case errors.Is(err, rest.ErrRoomVoiceUnauthorized):
@@ -383,7 +386,7 @@ func roomVoiceStateFromResponse(roomKey string, rs *commonrest.RoomVoiceSessionR
 	}
 }
 
-func (b restRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int) (proximity.RoomVoiceState, error) {
+func (b restRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int, joinNonce string) (proximity.RoomVoiceState, error) {
 	if b.client == nil {
 		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
 	}
@@ -391,6 +394,7 @@ func (b restRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hos
 		RoomKey:      roomKey,
 		ClientID:     clientID,
 		HostClientID: hostClientID,
+		JoinNonce:    joinNonce,
 	})
 	if err != nil {
 		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)

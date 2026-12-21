@@ -30,6 +30,7 @@ go build ./client
 
 Docker Compose で API サーバーを起動する前に、`.env.example` を `.env` にコピーして環境変数を設定してください。
 
+- 初回の `docker compose up` 前に外部ネットワーク `cloudflared` を作成してください（`docker network create cloudflared`）。Cloudflare Tunnel を利用しない場合は、`docker-compose.yml` から `cloudflared` ネットワークの参照を削除してください。
 - `nginx` や `cloudflared` などのリバースプロキシ配下で運用する場合は、`TRUSTED_PROXIES` に信頼するプロキシの IP/CIDR をカンマ区切りで設定してください（例: `172.16.0.0/12`）。未設定の場合、`X-Forwarded-For` / `X-Real-IP` / `CF-Connecting-IP` は無視され、すべてのクライアントがプロキシの IP としてレート制限・招待リンク制限の対象になります。
 - ルーム VC のイベント配信（`GET /room_voice/events`）には Server-Sent Events（SSE）を使用します。サーバーは `X-Accel-Buffering: no` と 15 秒間隔の keepalive を送信するため、独自のリバースプロキシを利用する場合はレスポンスバッファリングを無効化（`proxy_buffering off`）し、keepalive より長い読み取りタイムアウトを設定してください（`nginx.conf` 参照）。
 

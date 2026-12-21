@@ -291,3 +291,24 @@ func TestClientImpl_RoomVoice_TimeoutOnHangingBody(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 2*time.Second)
 }
+
+func TestClientImpl_RoomVoice_RejectsInsecureExternalHTTP(t *testing.T) {
+	roomKey := strings.Repeat("f", 64)
+	client := NewClient("http://example.com")
+
+	_, err := client.JoinRoomVoiceSession(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	assert.ErrorIs(t, err, ErrRoomVoiceInsecureTransport)
+	_, err = client.UpdateRoomVoiceSession("tok-1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	assert.ErrorIs(t, err, ErrRoomVoiceInsecureTransport)
+	assert.ErrorIs(t, client.LeaveRoomVoiceSession(roomKey, "tok-1"), ErrRoomVoiceInsecureTransport)
+	_, err = client.SetRoomVoiceState("tok-1", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	assert.ErrorIs(t, err, ErrRoomVoiceInsecureTransport)
+	assert.ErrorIs(t, client.SubscribeRoomVoiceEvents(context.Background(), roomKey, "tok-1", nil), ErrRoomVoiceInsecureTransport)
+
+	assert.NoError(t, validateRoomVoiceURL("https://example.com/api/v1"))
+	assert.NoError(t, validateRoomVoiceURL("http://localhost:8180"))
+	assert.NoError(t, validateRoomVoiceURL("http://127.0.0.1:8180"))
+	assert.NoError(t, validateRoomVoiceURL("http://[::1]:8180"))
+	assert.ErrorIs(t, validateRoomVoiceURL("http://192.0.2.10:8180"), ErrRoomVoiceInsecureTransport)
+	assert.ErrorIs(t, validateRoomVoiceURL("ftp://example.com"), ErrRoomVoiceInsecureTransport)
+}

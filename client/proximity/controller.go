@@ -2,6 +2,8 @@ package proximity
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"maps"
@@ -64,6 +66,7 @@ type Controller struct {
 	pendingHostEnable          bool
 	wasHostInRoom              bool
 	roomSessionToken           string
+	roomJoinNonce              string
 	roomSessionClientID        int
 	roomSessionHostClientID    int
 	roomSessionVersion         uint64
@@ -80,6 +83,7 @@ type Controller struct {
 	roomSSERetryAt             time.Time
 	roomSSEFailCount           int
 	pendingHostVCIntent        *bool
+	pendingHostVCGen           uint64
 	pendingHostVCRequestedAt   time.Time
 	roomVCSyncInFlight         bool
 	lastRoomVCSyncAttemptAt    time.Time
@@ -106,6 +110,8 @@ type Controller struct {
 	manualJoinSecret         string
 	manualJoinPending        bool
 	callStartedLobbyID       uint64
+	callEpoch                uint64
+	activeCallEpoch          uint64
 	callStartedAt            time.Time
 	callRetryAt              time.Time
 	callFailCount            int
@@ -233,6 +239,7 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 func (c *Controller) Close() {
 	c.mu.Lock()
 	c.sessionGen++
+	c.roomStateGen++
 	leaveGen := c.sessionGen
 	c.joiningSecret = ""
 	c.joiningStartedAt = time.Time{}
@@ -311,11 +318,44 @@ func (c *Controller) SetRoomVoiceBackend(backend RoomVoiceBackend) {
 	c.wakeRunLoop(false)
 }
 
+func generateRoomJoinNonce() string {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(buf[:])
+}
+
+func (c *Controller) hasRoomSessionIDsSourceLocked() bool {
+	return c.v2SessionSeen || c.lastSnapshot != nil
+}
+
+func (c *Controller) startVoiceCall(lobbyID, epoch uint64) error {
+	if c.voice == nil {
+		return nil
+	}
+	if ev, ok := c.voice.(CallEpochVoiceBackend); ok {
+		return ev.StartCallWithEpoch(lobbyID, epoch)
+	}
+	return c.voice.StartCall(lobbyID)
+}
+
+func (c *Controller) endVoiceCall(lobbyID, epoch uint64) error {
+	if c.voice == nil {
+		return nil
+	}
+	if ev, ok := c.voice.(CallEpochVoiceBackend); ok {
+		return ev.EndCallWithEpoch(lobbyID, epoch)
+	}
+	return c.voice.EndCall(lobbyID)
+}
+
 func (c *Controller) detachRoomSessionLocked() (oldRoomKey, oldToken string, cancelSSE context.CancelFunc) {
 	oldRoomKey = c.roomKey
 	oldToken = c.roomSessionToken
 	cancelSSE = c.roomSSECancel
 	c.roomSessionToken = ""
+	c.roomJoinNonce = ""
 	c.roomSessionClientID = 0
 	c.roomSessionHostClientID = 0
 	c.roomSessionVersion = 0
@@ -427,9 +467,10 @@ func (c *Controller) applyHostRoomVoiceLocked(roomKey, secret string, isHost, en
 		oldRoomKey, oldToken, cancelSSE = c.resetPerRoomStateLocked(roomKey, isHost)
 	}
 	c.pendingHostEnable = false
-	if c.roomVoice != nil && !c.roomSessionUnavailable {
+	if c.roomVoice != nil && !c.roomSessionUnavailable && c.hasRoomSessionIDsSourceLocked() {
 		v := enabled
 		c.pendingHostVCIntent = &v
+		c.pendingHostVCGen++
 		c.pendingHostVCRequestedAt = now
 		c.lastRoomVCSyncAttemptAt = time.Time{}
 	}
@@ -896,6 +937,9 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 		c.mu.Unlock()
 		return
 	}
+	endCallEpoch := c.activeCallEpoch
+	c.activeCallEpoch = 0
+	c.callEpoch++
 	c.sessionGen++
 	c.joinAttemptID++
 	c.activeLobbyID = 0
@@ -915,7 +959,7 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 	c.mapper.ResetResolved()
 	if c.voice != nil {
 		go func() {
-			_ = c.voice.EndCall(lobbyID)
+			_ = c.endVoiceCall(lobbyID, endCallEpoch)
 		}()
 	}
 	c.wakeRunLoop(false)
@@ -990,7 +1034,7 @@ func (c *Controller) extractRoomSessionIDsLocked(now time.Time) (localClientID, 
 	return 0, 0
 }
 
-func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen uint64, token string) (shouldLeave, changed, wake bool) {
+func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen uint64, token string, confirmedIntentGen uint64) (shouldLeave, changed, wake bool) {
 	if c.roomStateGen != gen || c.roomKey != state.RoomKey || c.roomSessionToken != token {
 		return false, false, false
 	}
@@ -1003,7 +1047,20 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 	c.roomSessionServerEnabled = state.Enabled
 
 	if c.pendingHostVCIntent != nil {
-		if state.IsAuthorizedHost && state.Enabled == *c.pendingHostVCIntent {
+		if confirmedIntentGen != 0 {
+			if confirmedIntentGen == c.pendingHostVCGen && state.IsAuthorizedHost && state.Enabled == *c.pendingHostVCIntent {
+				c.pendingHostVCIntent = nil
+				c.pendingHostVCRequestedAt = time.Time{}
+				if c.lastRoomVCSyncErr {
+					c.lastError = ""
+					c.lastRoomVCSyncErr = false
+				}
+				return false, true, false
+			}
+			c.lastRoomVCSyncAttemptAt = time.Time{}
+			return false, false, true
+		}
+		if !c.roomVCSyncInFlight && state.IsAuthorizedHost && state.Enabled == *c.pendingHostVCIntent {
 			c.pendingHostVCIntent = nil
 			c.pendingHostVCRequestedAt = time.Time{}
 			if c.lastRoomVCSyncErr {
@@ -1012,7 +1069,7 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 			}
 			return false, true, false
 		}
-		if state.IsAuthorizedHost {
+		if !c.roomVCSyncInFlight && state.IsAuthorizedHost {
 			return false, false, true
 		}
 		return false, false, false
@@ -1037,7 +1094,7 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 	return shouldLeave, changed, false
 }
 
-func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostClientID int, gen uint64) {
+func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostClientID int, joinNonce string, gen uint64) {
 	c.mu.Lock()
 	backend := c.roomVoice
 	if backend == nil || c.roomSessionJoinInFlight || c.roomSessionUnavailable || roomKey == "" {
@@ -1049,7 +1106,7 @@ func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostCli
 	c.mu.Unlock()
 
 	go func() {
-		state, err := backend.JoinRoomVoiceSession(roomKey, clientID, hostClientID)
+		state, err := backend.JoinRoomVoiceSession(roomKey, clientID, hostClientID, joinNonce)
 		var shouldLeave, notify, wake bool
 		var staleToken string
 
@@ -1058,6 +1115,7 @@ func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostCli
 		if err != nil {
 			if errors.Is(err, ErrRoomVoiceUnavailable) {
 				c.roomSessionUnavailable = true
+				c.roomJoinNonce = ""
 				c.pendingHostVCIntent = nil
 				c.pendingHostVCRequestedAt = time.Time{}
 				if c.roomKey == roomKey && c.lastRoomVCSyncErr {
@@ -1085,13 +1143,14 @@ func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostCli
 			return
 		}
 		c.roomSessionToken = state.SessionToken
+		c.roomJoinNonce = ""
 		c.roomSessionClientID = clientID
 		c.roomSessionHostClientID = hostClientID
 		c.roomSessionLastHeartbeatAt = time.Now()
 		c.roomSessionNextAttemptAt = time.Time{}
 		c.roomSSERetryAt = time.Time{}
 		c.roomSSEFailCount = 0
-		shouldLeave, notify, wake = c.applyServerRoomVoiceStateLocked(state, gen, state.SessionToken)
+		shouldLeave, notify, wake = c.applyServerRoomVoiceStateLocked(state, gen, state.SessionToken, 0)
 		if !wake {
 			wake = true // Wake runLoop to start SSE stream safely under c.wg.
 		}
@@ -1166,7 +1225,7 @@ func (c *Controller) updateRoomVoiceSessionAsync(roomKey, token string, clientID
 		}
 		c.roomSessionHostClientID = hostClientID
 		c.roomSessionLastHeartbeatAt = time.Now()
-		shouldLeave, notify, wake = c.applyServerRoomVoiceStateLocked(state, gen, token)
+		shouldLeave, notify, wake = c.applyServerRoomVoiceStateLocked(state, gen, token, 0)
 		c.mu.Unlock()
 
 		if shouldLeave {
@@ -1207,7 +1266,7 @@ func (c *Controller) startRoomVoiceSSELocked(roomKey, token string, gen uint64) 
 			}
 			c.roomSSEConnected = true
 			c.roomSSEFailCount = 0
-			shouldLeave, notify, wake := c.applyServerRoomVoiceStateLocked(ev, gen, token)
+			shouldLeave, notify, wake := c.applyServerRoomVoiceStateLocked(ev, gen, token, 0)
 			c.mu.Unlock()
 
 			if shouldLeave {
@@ -1259,7 +1318,7 @@ func (c *Controller) startRoomVoiceSSELocked(roomKey, token string, gen uint64) 
 	}()
 }
 
-func (c *Controller) syncRoomVoiceStateAsync(roomKey, token string, enabled bool, gen uint64) {
+func (c *Controller) syncRoomVoiceStateAsync(roomKey, token string, enabled bool, intentGen, gen uint64) {
 	c.mu.Lock()
 	backend := c.roomVoice
 	if backend == nil || c.roomVCSyncInFlight || c.roomSessionUnavailable || roomKey == "" || token == "" {
@@ -1297,13 +1356,14 @@ func (c *Controller) syncRoomVoiceStateAsync(roomKey, token string, enabled bool
 				c.roomSSECancel = nil
 				c.roomSSEConnected = false
 				c.roomSessionToken = ""
+				c.roomJoinNonce = ""
 				c.roomSessionVersion = 0
 				c.roomSessionAuthorizedHost = false
 				c.roomSessionNextAttemptAt = time.Time{}
 				wake = true
 			case errors.Is(err, ErrRoomVoiceForbidden):
 				c.roomSessionAuthorizedHost = false
-				if !c.pendingHostVCRequestedAt.IsZero() && time.Since(c.pendingHostVCRequestedAt) >= roomVCHandoverTimeout {
+				if c.pendingHostVCIntent != nil && c.pendingHostVCGen == intentGen && !c.pendingHostVCRequestedAt.IsZero() && time.Since(c.pendingHostVCRequestedAt) >= roomVCHandoverTimeout {
 					prevEnabled := c.roomVCEnabled
 					c.roomVCEnabled = c.roomSessionServerEnabled
 					c.pendingHostVCIntent = nil
@@ -1347,11 +1407,11 @@ func (c *Controller) syncRoomVoiceStateAsync(roomKey, token string, enabled bool
 			c.lastRoomVCSyncErr = false
 			notify = true
 		}
-		if c.pendingHostVCIntent != nil && *c.pendingHostVCIntent != enabled {
+		if c.pendingHostVCIntent != nil && c.pendingHostVCGen != intentGen {
 			c.lastRoomVCSyncAttemptAt = time.Time{}
 			wake = true
 		}
-		sLeave, sNotify, sWake := c.applyServerRoomVoiceStateLocked(state, gen, token)
+		sLeave, sNotify, sWake := c.applyServerRoomVoiceStateLocked(state, gen, token, intentGen)
 		shouldLeave = shouldLeave || sLeave
 		notify = notify || sNotify
 		wake = wake || sWake
@@ -1409,9 +1469,10 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			c.userOptedIn = true
 			c.hostPromptState = RoomDecisionAccepted
 			c.guestDecision = RoomDecisionAccepted
-			if c.roomVoice != nil && !c.roomSessionUnavailable {
+			if c.roomVoice != nil && !c.roomSessionUnavailable && c.hasRoomSessionIDsSourceLocked() {
 				v := true
 				c.pendingHostVCIntent = &v
+				c.pendingHostVCGen++
 				c.pendingHostVCRequestedAt = now
 				c.lastRoomVCSyncAttemptAt = time.Time{}
 			}
@@ -1430,9 +1491,10 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 				c.userOptedIn = true
 				c.hostPromptState = RoomDecisionAccepted
 				c.guestDecision = RoomDecisionAccepted
-				if c.roomVoice != nil && !c.roomSessionUnavailable {
+				if c.roomVoice != nil && !c.roomSessionUnavailable && c.hasRoomSessionIDsSourceLocked() {
 					v := true
 					c.pendingHostVCIntent = &v
+					c.pendingHostVCGen++
 					c.pendingHostVCRequestedAt = now
 					c.lastRoomVCSyncAttemptAt = time.Time{}
 				}
@@ -1445,9 +1507,11 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	var rollbackLeave bool
 	var rollbackNotify bool
 	var needSessionJoin bool
+	var joinNonce string
 	var needSessionUpdate bool
 	var needStateSync bool
 	var stateSyncEnabled bool
+	var stateSyncIntentGen uint64
 	var reJoinDetachKey, reJoinDetachToken string
 	var reJoinDetachCancel context.CancelFunc
 
@@ -1484,12 +1548,23 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 		}
 
 		if localClientID > 0 && hostClientID > 0 {
+			if sessionToken == "" && isHost && c.roomVCEnabled && c.hostPromptState == RoomDecisionAccepted && c.pendingHostVCIntent == nil {
+				v := true
+				c.pendingHostVCIntent = &v
+				c.pendingHostVCGen++
+				c.pendingHostVCRequestedAt = now
+				c.lastRoomVCSyncAttemptAt = time.Time{}
+			}
 			if sessionToken != "" && c.roomSessionClientID != localClientID {
 				reJoinDetachKey, reJoinDetachToken, reJoinDetachCancel = c.detachRoomSessionLocked()
 				sessionToken = ""
 			}
 			if sessionToken == "" {
 				if !c.roomSessionJoinInFlight && (force || c.roomSessionNextAttemptAt.IsZero() || !now.Before(c.roomSessionNextAttemptAt)) {
+					if c.roomJoinNonce == "" {
+						c.roomJoinNonce = generateRoomJoinNonce()
+					}
+					joinNonce = c.roomJoinNonce
 					needSessionJoin = true
 				}
 			} else {
@@ -1503,6 +1578,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 					if force || c.lastRoomVCSyncAttemptAt.IsZero() || now.Sub(c.lastRoomVCSyncAttemptAt) >= roomVCSyncRetryInterval {
 						needStateSync = true
 						stateSyncEnabled = *c.pendingHostVCIntent
+						stateSyncIntentGen = c.pendingHostVCGen
 					}
 				}
 			}
@@ -1576,13 +1652,13 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	// Server-backed room VC session signaling runs even when Discord is logged out so guests
 	// still detect VC-enabled rooms and receive the prompt/login bar.
 	if needSessionJoin {
-		c.joinRoomVoiceSessionAsync(roomKey, localClientID, hostClientID, roomStateGen)
+		c.joinRoomVoiceSessionAsync(roomKey, localClientID, hostClientID, joinNonce, roomStateGen)
 	} else {
 		if needSessionUpdate {
 			c.updateRoomVoiceSessionAsync(roomKey, sessionToken, localClientID, hostClientID, roomStateGen)
 		}
 		if needStateSync {
-			c.syncRoomVoiceStateAsync(roomKey, sessionToken, stateSyncEnabled, roomStateGen)
+			c.syncRoomVoiceStateAsync(roomKey, sessionToken, stateSyncEnabled, stateSyncIntentGen, roomStateGen)
 		}
 	}
 
@@ -1849,9 +1925,15 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 		if callStarted != activeLobbyID && (force || callRetryAt.IsZero() || !now.Before(callRetryAt)) {
 			c.mu.Lock()
 			callGen := c.sessionGen
+			c.callEpoch++
+			callEpoch := c.callEpoch
+			c.activeCallEpoch = callEpoch
 			c.mu.Unlock()
-			if err := c.voice.StartCall(activeLobbyID); err != nil {
+			if err := c.startVoiceCall(activeLobbyID, callEpoch); err != nil {
 				c.mu.Lock()
+				if c.activeCallEpoch == callEpoch {
+					c.activeCallEpoch = 0
+				}
 				c.lastError = err.Error()
 				c.lastRoomVCSyncErr = false
 				c.lastLeaveErrLobbyID = 0
@@ -1876,10 +1958,12 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 					c.lastError = ""
 					c.lastRoomVCSyncErr = false
 					c.lastLeaveErrLobbyID = 0
+				} else if c.activeCallEpoch == callEpoch {
+					c.activeCallEpoch = 0
 				}
 				c.mu.Unlock()
 				if !stillValid {
-					_ = c.voice.EndCall(activeLobbyID)
+					_ = c.endVoiceCall(activeLobbyID, callEpoch)
 					return
 				}
 			}
@@ -2181,9 +2265,12 @@ func (c *Controller) leaveLobbyWithRetry(lobbyID uint64, leaveGen uint64, retrie
 	})
 }
 
-func (c *Controller) leaveActiveLobbyAndCallLocked() (lobbyID, endCallLobbyID, orphanLobbyID, leaveGen uint64) {
+func (c *Controller) leaveActiveLobbyAndCallLocked() (lobbyID, endCallLobbyID, endCallEpoch, orphanLobbyID, leaveGen uint64) {
 	lobbyID = c.activeLobbyID
 	callLobbyID := c.callStartedLobbyID
+	endCallEpoch = c.activeCallEpoch
+	c.activeCallEpoch = 0
+	c.callEpoch++
 	orphanLobbyID = c.orphanLobbyID
 	c.orphanLobbyID = 0
 	c.sessionGen++
@@ -2209,13 +2296,13 @@ func (c *Controller) leaveActiveLobbyAndCallLocked() (lobbyID, endCallLobbyID, o
 	if endCallLobbyID == 0 {
 		endCallLobbyID = lobbyID
 	}
-	return lobbyID, endCallLobbyID, orphanLobbyID, leaveGen
+	return lobbyID, endCallLobbyID, endCallEpoch, orphanLobbyID, leaveGen
 }
 
-func (c *Controller) finishLeaveActiveLobbyAndCall(lobbyID, endCallLobbyID, orphanLobbyID, leaveGen uint64) {
+func (c *Controller) finishLeaveActiveLobbyAndCall(lobbyID, endCallLobbyID, endCallEpoch, orphanLobbyID, leaveGen uint64) {
 	c.mapper.ResetResolved()
 	if c.voice != nil {
-		_ = c.voice.EndCall(endCallLobbyID)
+		_ = c.endVoiceCall(endCallLobbyID, endCallEpoch)
 	}
 	if c.lobby != nil {
 		if lobbyID != 0 {
@@ -2229,9 +2316,9 @@ func (c *Controller) finishLeaveActiveLobbyAndCall(lobbyID, endCallLobbyID, orph
 
 func (c *Controller) leaveActiveLobbyAndCall() {
 	c.mu.Lock()
-	lobbyID, endCallLobbyID, orphanLobbyID, leaveGen := c.leaveActiveLobbyAndCallLocked()
+	lobbyID, endCallLobbyID, endCallEpoch, orphanLobbyID, leaveGen := c.leaveActiveLobbyAndCallLocked()
 	c.mu.Unlock()
-	c.finishLeaveActiveLobbyAndCall(lobbyID, endCallLobbyID, orphanLobbyID, leaveGen)
+	c.finishLeaveActiveLobbyAndCall(lobbyID, endCallLobbyID, endCallEpoch, orphanLobbyID, leaveGen)
 }
 
 func (c *Controller) leaveActiveLobbyAndCallIfRoomGen(expectedRoomGen uint64) {
@@ -2240,9 +2327,9 @@ func (c *Controller) leaveActiveLobbyAndCallIfRoomGen(expectedRoomGen uint64) {
 		c.mu.Unlock()
 		return
 	}
-	lobbyID, endCallLobbyID, orphanLobbyID, leaveGen := c.leaveActiveLobbyAndCallLocked()
+	lobbyID, endCallLobbyID, endCallEpoch, orphanLobbyID, leaveGen := c.leaveActiveLobbyAndCallLocked()
 	c.mu.Unlock()
-	c.finishLeaveActiveLobbyAndCall(lobbyID, endCallLobbyID, orphanLobbyID, leaveGen)
+	c.finishLeaveActiveLobbyAndCall(lobbyID, endCallLobbyID, endCallEpoch, orphanLobbyID, leaveGen)
 }
 
 func playerTrackKey(p PlayerState) (int, bool) {

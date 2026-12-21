@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/subtle"
 	"errors"
 	"strings"
 	"sync"
@@ -10,17 +11,18 @@ import (
 )
 
 const (
-	roomVoiceSessionTTL            = 90 * time.Second
-	roomVoiceSSEDisconnectGrace    = 5 * time.Second
-	RoomVoiceSSEKeepaliveInterval  = 15 * time.Second
-	roomVoiceReapInterval          = 2 * time.Second
-	roomVoiceMaxRooms              = 1000
-	roomVoiceMaxSessionsPerRoom    = 32
-	roomVoiceMaxSessionsPerIPRoom  = 8
-	roomVoiceRateWindow            = 10 * time.Minute
-	roomVoiceMaxWritesPerWindow    = 120
-	roomVoiceMaxJoinsPerWindow     = 60
-	roomVoiceSubscriptionBufferCap = 4
+	roomVoiceSessionTTL              = 90 * time.Second
+	roomVoiceSSEDisconnectGrace      = 5 * time.Second
+	RoomVoiceSSEKeepaliveInterval    = 15 * time.Second
+	roomVoiceReapInterval            = 2 * time.Second
+	roomVoiceMaxRooms                = 1000
+	roomVoiceMaxSessionsPerRoom      = 32
+	roomVoiceMaxSessionsPerIPRoom    = 8
+	roomVoiceRateWindow              = 10 * time.Minute
+	roomVoiceMaxJoinsPerWindow       = 60
+	roomVoiceMaxStateWritesPerWindow = 60
+	roomVoiceMaxHeartbeatsPerWindow  = 320
+	roomVoiceSubscriptionBufferCap   = 4
 )
 
 var (
@@ -52,6 +54,7 @@ func (s *roomVoiceSub) close() {
 
 type roomVoiceSession struct {
 	Token             string
+	JoinNonce         string
 	ClientID          int
 	HostClientID      int
 	IP                string
@@ -81,12 +84,13 @@ type RoomVoiceSubscription struct {
 }
 
 type roomVoiceManager struct {
-	mu            sync.Mutex
-	now           func() time.Time
-	rooms         map[string]*roomVoiceRoom
-	writeRateByIP map[string]*ipRateState
-	joinRateByIP  map[string]*ipRateState
-	nextSubID     uint64
+	mu                sync.Mutex
+	now               func() time.Time
+	rooms             map[string]*roomVoiceRoom
+	joinRateByIP      map[string]*ipRateState
+	stateRateByIP     map[string]*ipRateState
+	heartbeatRateByIP map[string]*ipRateState
+	nextSubID         uint64
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -96,11 +100,12 @@ type roomVoiceManager struct {
 
 func newRoomVoiceManager() *roomVoiceManager {
 	return &roomVoiceManager{
-		now:           time.Now,
-		rooms:         make(map[string]*roomVoiceRoom),
-		writeRateByIP: make(map[string]*ipRateState),
-		joinRateByIP:  make(map[string]*ipRateState),
-		stopCh:        make(chan struct{}),
+		now:               time.Now,
+		rooms:             make(map[string]*roomVoiceRoom),
+		joinRateByIP:      make(map[string]*ipRateState),
+		stateRateByIP:     make(map[string]*ipRateState),
+		heartbeatRateByIP: make(map[string]*ipRateState),
+		stopCh:            make(chan struct{}),
 	}
 }
 
@@ -161,6 +166,19 @@ func isValidRoomKey(key string) bool {
 	return true
 }
 
+func isValidJoinNonce(nonce string) bool {
+	if len(nonce) < 16 || len(nonce) > 128 {
+		return false
+	}
+	for i := 0; i < len(nonce); i++ {
+		c := nonce[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 func isAuthorizedHost(room *roomVoiceRoom, sess *roomVoiceSession) bool {
 	return room != nil && sess != nil &&
 		room.EffectiveHostID > 0 &&
@@ -202,21 +220,37 @@ func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessio
 	if req.ClientID <= 0 || req.HostClientID <= 0 {
 		return nil, ErrRoomVoiceInvalidInput
 	}
+	nonce := strings.TrimSpace(req.JoinNonce)
+	if nonce != "" && !isValidJoinNonce(nonce) {
+		return nil, ErrRoomVoiceInvalidInput
+	}
 
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 
-	if err := allowRateMapLocked(m.writeRateByIP, ip, roomVoiceMaxWritesPerWindow, now); err != nil {
-		return nil, err
-	}
 	if err := allowRateMapLocked(m.joinRateByIP, ip, roomVoiceMaxJoinsPerWindow, now); err != nil {
 		return nil, err
 	}
 
 	room, exists := m.rooms[key]
-	if !exists {
+	if exists {
+		if existing, dup := room.SessionsByClientID[req.ClientID]; dup {
+			if nonce != "" && existing.JoinNonce != "" && existing.IP == ip &&
+				subtle.ConstantTimeCompare([]byte(existing.JoinNonce), []byte(nonce)) == 1 {
+				existing.HostClientID = req.HostClientID
+				existing.ExpiresAt = now.Add(roomVoiceSessionTTL)
+				existing.SSEDisconnectedAt = time.Time{}
+				if recomputeEffectiveHostLocked(room) {
+					room.Version++
+					broadcastRoomLocked(room)
+				}
+				return buildSessionResponse(room, existing, true), nil
+			}
+			return nil, ErrRoomVoiceDuplicateClient
+		}
+	} else {
 		if len(m.rooms) >= roomVoiceMaxRooms {
 			return nil, ErrRoomVoiceCapacity
 		}
@@ -239,9 +273,6 @@ func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessio
 	if ipCount >= roomVoiceMaxSessionsPerIPRoom {
 		return nil, ErrRoomVoiceRoomFull
 	}
-	if _, dup := room.SessionsByClientID[req.ClientID]; dup {
-		return nil, ErrRoomVoiceDuplicateClient
-	}
 
 	token, err := randomURLToken(32)
 	if err != nil {
@@ -253,6 +284,7 @@ func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessio
 
 	sess := &roomVoiceSession{
 		Token:        token,
+		JoinNonce:    nonce,
 		ClientID:     req.ClientID,
 		HostClientID: req.HostClientID,
 		IP:           ip,
@@ -288,7 +320,7 @@ func (m *roomVoiceManager) updateSession(ip, token string, req restcommon.RoomVo
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 
-	if err := allowRateMapLocked(m.writeRateByIP, ip, roomVoiceMaxWritesPerWindow, now); err != nil {
+	if err := allowRateMapLocked(m.heartbeatRateByIP, ip, roomVoiceMaxHeartbeatsPerWindow, now); err != nil {
 		return nil, err
 	}
 
@@ -374,7 +406,7 @@ func (m *roomVoiceManager) setState(ip, token string, req restcommon.SetRoomVoic
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 
-	if err := allowRateMapLocked(m.writeRateByIP, ip, roomVoiceMaxWritesPerWindow, now); err != nil {
+	if err := allowRateMapLocked(m.stateRateByIP, ip, roomVoiceMaxStateWritesPerWindow, now); err != nil {
 		return nil, err
 	}
 
@@ -613,14 +645,19 @@ func allowRateMapLocked(rateMap map[string]*ipRateState, ip string, maxPerWindow
 }
 
 func (m *roomVoiceManager) cleanupLocked(now time.Time) {
-	for ip, state := range m.writeRateByIP {
-		if now.Sub(state.WindowStart) >= roomVoiceRateWindow {
-			delete(m.writeRateByIP, ip)
-		}
-	}
 	for ip, state := range m.joinRateByIP {
 		if now.Sub(state.WindowStart) >= roomVoiceRateWindow {
 			delete(m.joinRateByIP, ip)
+		}
+	}
+	for ip, state := range m.stateRateByIP {
+		if now.Sub(state.WindowStart) >= roomVoiceRateWindow {
+			delete(m.stateRateByIP, ip)
+		}
+	}
+	for ip, state := range m.heartbeatRateByIP {
+		if now.Sub(state.WindowStart) >= roomVoiceRateWindow {
+			delete(m.heartbeatRateByIP, ip)
 		}
 	}
 	for key, room := range m.rooms {

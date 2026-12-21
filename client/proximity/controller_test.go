@@ -283,6 +283,7 @@ func (m *mockVoiceBackend) RemoveCallStateChangedCallback(id int)     {}
 
 type mockRoomSession struct {
 	token        string
+	joinNonce    string
 	roomKey      string
 	clientID     int
 	hostClientID int
@@ -301,6 +302,7 @@ type mockRoomVoiceBackend struct {
 	rooms       map[string]*mockRoomRecord
 	nextTokenID int
 	joinCount   int
+	joinNonces  []string
 	updateCount int
 	leaveCount  int
 	setCount    int
@@ -391,17 +393,31 @@ func (m *mockRoomVoiceBackend) broadcastLocked(roomKey string, r *mockRoomRecord
 	}
 }
 
-func (m *mockRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int) (RoomVoiceState, error) {
+func (m *mockRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int, joinNonce string) (RoomVoiceState, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.joinCount++
+	m.joinNonces = append(m.joinNonces, joinNonce)
 	if m.joinErr != nil {
 		return RoomVoiceState{}, m.joinErr
 	}
 	r := m.ensureRoomLocked(roomKey)
+	for _, existing := range r.sessions {
+		if existing.clientID == clientID {
+			if joinNonce != "" && existing.joinNonce == joinNonce {
+				existing.hostClientID = hostClientID
+				if m.recomputeLocked(r) {
+					r.version++
+					m.broadcastLocked(roomKey, r)
+				}
+				return m.stateForLocked(roomKey, r, existing, true), nil
+			}
+			return RoomVoiceState{}, ErrRoomVoiceConflict
+		}
+	}
 	m.nextTokenID++
 	tok := fmt.Sprintf("mock-tok-%d", m.nextTokenID)
-	s := &mockRoomSession{token: tok, roomKey: roomKey, clientID: clientID, hostClientID: hostClientID}
+	s := &mockRoomSession{token: tok, joinNonce: joinNonce, roomKey: roomKey, clientID: clientID, hostClientID: hostClientID}
 	r.sessions[tok] = s
 	if m.recomputeLocked(r) {
 		r.version++
@@ -2110,7 +2126,7 @@ func TestControllerHostDisableRoomVCDisconnectsAndNotifiesServer(t *testing.T) {
 
 	// Exiting game while VC is enabled must leave the session WITHOUT disabling room VC.
 	// Keep a second guest session registered so the room stays alive after host exits.
-	_, err := rv.JoinRoomVoiceSession(roomKey, 2, 1)
+	_, err := rv.JoinRoomVoiceSession(roomKey, 2, 1, "")
 	require.NoError(t, err)
 	ctrl.SetHostRoomVoiceEnabled(true)
 	require.Eventually(t, func() bool {
@@ -2331,13 +2347,14 @@ func TestControllerMuteListIntersectionAndMemberJoinRefresh(t *testing.T) {
 }
 
 type blockingRoomVoiceBackend struct {
-	mu      sync.Mutex
-	started chan struct{}
-	release chan struct{}
-	resp    RoomVoiceState
+	mu         sync.Mutex
+	started    chan struct{}
+	release    chan struct{}
+	leftTokens chan string
+	resp       RoomVoiceState
 }
 
-func (b *blockingRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int) (RoomVoiceState, error) {
+func (b *blockingRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int, joinNonce string) (RoomVoiceState, error) {
 	b.mu.Lock()
 	started := b.started
 	release := b.release
@@ -2358,6 +2375,12 @@ func (b *blockingRoomVoiceBackend) UpdateRoomVoiceSession(roomKey, token string,
 }
 
 func (b *blockingRoomVoiceBackend) LeaveRoomVoiceSession(roomKey, token string) error {
+	b.mu.Lock()
+	ch := b.leftTokens
+	b.mu.Unlock()
+	if ch != nil {
+		ch <- token
+	}
 	return nil
 }
 
@@ -2373,10 +2396,12 @@ func (b *blockingRoomVoiceBackend) SubscribeRoomVoiceEvents(ctx context.Context,
 func TestControllerStaleJoinSessionDoesNotDisconnectNewRoom(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
+	leftTokens := make(chan string, 4)
 	rv := &blockingRoomVoiceBackend{
-		started: started,
-		release: release,
-		resp:    RoomVoiceState{SessionToken: "stale-tok", Enabled: false, Version: 1},
+		started:    started,
+		release:    release,
+		leftTokens: leftTokens,
+		resp:       RoomVoiceState{SessionToken: "stale-tok", Enabled: false, Version: 1},
 	}
 	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 971}
 	voice := &mockVoiceBackend{status: CallStatusConnected}
@@ -2418,8 +2443,14 @@ func TestControllerStaleJoinSessionDoesNotDisconnectNewRoom(t *testing.T) {
 	lobby.snap = &LobbyStateSnapshot{LobbyID: 971, Members: []LobbyMemberInfo{{UserID: 100}}}
 	lobby.mu.Unlock()
 
-	// Release Room A's stale session response -> Room B must stay active.
+	// Release Room A's stale session response and wait until the stale-token cleanup runs.
 	close(release)
+	select {
+	case tok := <-leftTokens:
+		assert.Equal(t, "stale-tok", tok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stale Room A token cleanup")
+	}
 	require.Eventually(t, func() bool {
 		ctrl.mu.Lock()
 		defer ctrl.mu.Unlock()
@@ -2462,7 +2493,7 @@ func TestControllerRoomVCSyncErrorClearsOnRecoveryWithoutClobberingOtherErrors(t
 		ctrl.mu.Lock()
 		settled := ctrl.activeLobbyID == 972 && ctrl.roomSessionToken != "" && ctrl.pendingHostVCIntent == nil
 		ctrl.mu.Unlock()
-		return settled && voice.status == CallStatusConnected
+		return settled && voice.GetCallStatus() == CallStatusConnected
 	}, 3*time.Second, 20*time.Millisecond)
 
 	// Inject transient sync error and trigger another toggle.
@@ -2629,7 +2660,7 @@ func TestControllerOptimisticHostToggleRetriesAfter403AndRollsBackOnTimeout(t *t
 	roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "OPT001")
 	rv := newMockRoomVoiceBackend()
 	// Old host 1 still holds authority on server.
-	oldTok, err := rv.JoinRoomVoiceSession(roomKey, 1, 1)
+	oldTok, err := rv.JoinRoomVoiceSession(roomKey, 1, 1, "")
 	require.NoError(t, err)
 	_, err = rv.SetRoomVoiceState(roomKey, oldTok.SessionToken, true)
 	require.NoError(t, err)
@@ -2673,7 +2704,7 @@ func TestControllerOptimisticHostToggleRetriesAfter403AndRollsBackOnTimeout(t *t
 	}, 2*time.Second, 20*time.Millisecond)
 
 	// Timeout rollback case: authority never arrives for a new toggle -> rolls back and surfaces error.
-	otherTok, err := rv.JoinRoomVoiceSession(roomKey, 3, 3)
+	otherTok, err := rv.JoinRoomVoiceSession(roomKey, 3, 3, "")
 	require.NoError(t, err)
 	ctrl.mu.Lock()
 	ctrl.roomSessionAuthorizedHost = false
@@ -2954,6 +2985,283 @@ func TestControllerStartCallCompensatesEndCallOnConcurrentExit(t *testing.T) {
 	voice.mu.Lock()
 	assert.Greater(t, voice.endCount, endsBeforeRelease)
 	assert.Equal(t, uint64(976), voice.endedID)
+	assert.Equal(t, CallStatusDisconnected, voice.status)
+	voice.mu.Unlock()
+}
+
+func TestControllerCloseInvalidatesInFlightRoomSessionJoin(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	leftTokens := make(chan string, 2)
+	rv := &blockingRoomVoiceBackend{
+		started:    started,
+		release:    release,
+		leftTokens: leftTokens,
+		resp:       RoomVoiceState{SessionToken: "post-close-tok", Enabled: false, Version: 1},
+	}
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 981}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	ctrl.SetRoomVoiceBackend(rv)
+
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "CLS001",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(snap)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for session join to start")
+	}
+
+	ctrl.Close()
+	close(release)
+
+	select {
+	case tok := <-leftTokens:
+		assert.Equal(t, "post-close-tok", tok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected delayed post-Close session token to be left on server")
+	}
+	ctrl.mu.Lock()
+	assert.Empty(t, ctrl.roomSessionToken)
+	ctrl.mu.Unlock()
+}
+
+type blockingSetStateRoomVoiceBackend struct {
+	mockRoomVoiceBackend
+	setStarted chan bool
+	setRelease chan struct{}
+	setHistory []bool
+}
+
+func (b *blockingSetStateRoomVoiceBackend) SetRoomVoiceState(roomKey, token string, enabled bool) (RoomVoiceState, error) {
+	b.mu.Lock()
+	b.setHistory = append(b.setHistory, enabled)
+	started := b.setStarted
+	release := b.setRelease
+	b.mu.Unlock()
+	if !enabled && started != nil {
+		select {
+		case started <- enabled:
+		default:
+		}
+		if release != nil {
+			<-release
+		}
+	}
+	return b.mockRoomVoiceBackend.SetRoomVoiceState(roomKey, token, enabled)
+}
+
+func TestControllerHostToggleGenerationSurvivesOppositeInFlightAndStaleSSE(t *testing.T) {
+	roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "GEN001")
+	started := make(chan bool, 2)
+	release := make(chan struct{})
+	rv := &blockingSetStateRoomVoiceBackend{
+		mockRoomVoiceBackend: *newMockRoomVoiceBackend(),
+		setStarted:           started,
+		setRelease:           release,
+	}
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 982}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	ctrl.SetRoomVoiceBackend(rv)
+	defer ctrl.Close()
+
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "GEN001",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(snap)
+	ctrl.SetHostRoomVoiceEnabled(true)
+	require.Eventually(t, func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return ctrl.roomSessionToken != "" && ctrl.pendingHostVCIntent == nil && ctrl.roomSessionServerEnabled
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Host toggles OFF (stalls in-flight), then quickly toggles ON again.
+	ctrl.SetHostRoomVoiceEnabled(false)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OFF request to start")
+	}
+	ctrl.SetHostRoomVoiceEnabled(true)
+
+	// Stale SSE snapshot matching the NEW value (true) arrives while OFF is still in flight ->
+	// MUST NOT clear pendingHostVCIntent!
+	ctrl.mu.Lock()
+	gen := ctrl.roomStateGen
+	tok := ctrl.roomSessionToken
+	ver := ctrl.roomSessionVersion
+	ctrl.applyServerRoomVoiceStateLocked(RoomVoiceState{
+		RoomKey:          roomKey,
+		Enabled:          true,
+		EffectiveHostID:  1,
+		IsAuthorizedHost: true,
+		Version:          ver,
+	}, gen, tok, 0)
+	stillPending := ctrl.pendingHostVCIntent != nil && *ctrl.pendingHostVCIntent
+	ctrl.mu.Unlock()
+	assert.True(t, stillPending)
+
+	// Release OFF -> controller MUST resend ON and converge on enabled=true.
+	close(release)
+	require.Eventually(t, func() bool {
+		rv.mu.Lock()
+		defer rv.mu.Unlock()
+		r := rv.rooms[roomKey]
+		return len(rv.setHistory) >= 3 && rv.setHistory[len(rv.setHistory)-1] && r != nil && r.enabled
+	}, 2*time.Second, 20*time.Millisecond)
+	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled)
+}
+
+func TestControllerLegacyIPCFallsBackToLocalOnlyWithoutTimeoutRollback(t *testing.T) {
+	rv := newMockRoomVoiceBackend()
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 983}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetRoomVoiceBackend(rv)
+	ctrl.OnLegacyLobbyInfo(true, "LEG001", "10.0.0.1", 22023, "", 0, "NotStarted", true)
+	ctrl.SetHostRoomVoiceEnabled(true)
+
+	ctrl.mu.Lock()
+	assert.Nil(t, ctrl.pendingHostVCIntent)
+	ctrl.mu.Unlock()
+
+	ctrl.reconcileMembership(time.Now().Add(roomVCHandoverTimeout+5*time.Second), true)
+	vs := ctrl.SnapshotViewState()
+	assert.True(t, vs.RoomVCEnabled)
+	assert.Empty(t, vs.LastError)
+	rv.mu.Lock()
+	assert.Equal(t, 0, rv.joinCount)
+	rv.mu.Unlock()
+}
+
+func TestControllerJoinRoomVoiceReusesJoinNonceOnRetry(t *testing.T) {
+	rv := newMockRoomVoiceBackend()
+	rv.joinErr = errors.New("simulated lost response")
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 984}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetRoomVoiceBackend(rv)
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "NON001",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(snap)
+	ctrl.reconcileMembership(time.Now(), true)
+	require.Eventually(t, func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return !ctrl.roomSessionJoinInFlight
+	}, 2*time.Second, 20*time.Millisecond)
+
+	rv.mu.Lock()
+	rv.joinErr = nil
+	rv.mu.Unlock()
+	ctrl.reconcileMembership(time.Now().Add(roomSessionRetryInterval+time.Second), true)
+	require.Eventually(t, func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return ctrl.roomSessionToken != "" && ctrl.roomJoinNonce == ""
+	}, 2*time.Second, 20*time.Millisecond)
+
+	rv.mu.Lock()
+	require.Len(t, rv.joinNonces, 2)
+	assert.NotEmpty(t, rv.joinNonces[0])
+	assert.Equal(t, rv.joinNonces[0], rv.joinNonces[1])
+	rv.mu.Unlock()
+}
+
+type epochMockVoiceBackend struct {
+	mockVoiceBackend
+	activeEpoch   uint64
+	activeLobbyID uint64
+	ignoredEnds   int
+	effectiveEnds int
+}
+
+func (e *epochMockVoiceBackend) StartCallWithEpoch(lobbyID, epoch uint64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.activeLobbyID = lobbyID
+	e.activeEpoch = epoch
+	e.status = CallStatusConnected
+	return nil
+}
+
+func (e *epochMockVoiceBackend) EndCallWithEpoch(lobbyID, epoch uint64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if epoch != 0 && e.activeEpoch != 0 && epoch < e.activeEpoch {
+		e.ignoredEnds++
+		return nil
+	}
+	e.effectiveEnds++
+	e.activeEpoch = 0
+	e.activeLobbyID = 0
+	e.status = CallStatusDisconnected
+	return nil
+}
+
+func TestControllerStaleEndCallUsesEpochToProtectReusedLobbyID(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 985}
+	voice := &epochMockVoiceBackend{mockVoiceBackend: mockVoiceBackend{status: CallStatusDisconnected}}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	// Start call at epoch 1 on lobby 985.
+	require.NoError(t, ctrl.startVoiceCall(985, 1))
+	// Newer call reuses lobby 985 at epoch 2.
+	require.NoError(t, ctrl.startVoiceCall(985, 2))
+	// Stale EndCall from epoch 1 must be ignored.
+	require.NoError(t, ctrl.endVoiceCall(985, 1))
+
+	voice.mu.Lock()
+	assert.Equal(t, 1, voice.ignoredEnds)
+	assert.Equal(t, 0, voice.effectiveEnds)
+	assert.Equal(t, uint64(2), voice.activeEpoch)
+	assert.Equal(t, CallStatusConnected, voice.status)
+	voice.mu.Unlock()
+
+	// Matching epoch 2 ends the call cleanly.
+	require.NoError(t, ctrl.endVoiceCall(985, 2))
+	voice.mu.Lock()
+	assert.Equal(t, 1, voice.effectiveEnds)
 	assert.Equal(t, CallStatusDisconnected, voice.status)
 	voice.mu.Unlock()
 }

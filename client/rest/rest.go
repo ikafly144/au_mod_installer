@@ -9,11 +9,12 @@ import (
 )
 
 var (
-	ErrRoomVoiceUnavailable  = errors.New("room voice api unavailable")
-	ErrRoomVoiceUnauthorized = errors.New("room voice session unauthorized")
-	ErrRoomVoiceForbidden    = errors.New("caller is not authorized room host")
-	ErrRoomVoiceConflict     = errors.New("room voice client_id already registered")
-	ErrRoomVoiceRateLimited  = errors.New("room voice rate limited")
+	ErrRoomVoiceUnavailable       = errors.New("room voice api unavailable")
+	ErrRoomVoiceInsecureTransport = errors.New("room voice requires https for non-loopback servers")
+	ErrRoomVoiceUnauthorized      = errors.New("room voice session unauthorized")
+	ErrRoomVoiceForbidden         = errors.New("caller is not authorized room host")
+	ErrRoomVoiceConflict          = errors.New("room voice client_id already registered")
+	ErrRoomVoiceRateLimited       = errors.New("room voice rate limited")
 )
 
 type Client interface {

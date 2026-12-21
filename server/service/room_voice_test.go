@@ -363,3 +363,145 @@ func TestRoomVoiceManager_CapacityAndRateLimits(t *testing.T) {
 	_, err = mgr2.joinSession("10.2.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 99999), ClientID: 1, HostClientID: 1})
 	assert.ErrorIs(t, err, ErrRoomVoiceCapacity)
 }
+
+func TestRoomVoiceManager_SeparatedRateLimitsForHeartbeatsAndState(t *testing.T) {
+	mgr := newRoomVoiceManager()
+	defer mgr.close()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return now }
+
+	roomKey := strings.Repeat("2", 64)
+	ip := "10.0.0.50"
+	tokens := make([]string, 0, roomVoiceMaxSessionsPerIPRoom)
+	for i := 0; i < roomVoiceMaxSessionsPerIPRoom; i++ {
+		rs, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+			RoomKey:      roomKey,
+			ClientID:     i + 1,
+			HostClientID: 1,
+		})
+		require.NoError(t, err)
+		tokens = append(tokens, rs.SessionToken)
+	}
+
+	// 8 sessions sending 20 heartbeats each (160 total < 10 min) must NOT starve setState.
+	for round := 0; round < 20; round++ {
+		now = now.Add(20 * time.Second)
+		for i, tok := range tokens {
+			_, err := mgr.updateSession(ip, tok, restcommon.RoomVoiceSessionRequest{
+				RoomKey:      roomKey,
+				ClientID:     i + 1,
+				HostClientID: 1,
+			})
+			require.NoError(t, err)
+		}
+	}
+	st, err := mgr.setState(ip, tokens[0], restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+	assert.True(t, st.Enabled)
+
+	// State write rate limit is still enforced independently.
+	for i := 1; i < roomVoiceMaxStateWritesPerWindow; i++ {
+		_, err = mgr.setState(ip, tokens[0], restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+		require.NoError(t, err)
+	}
+	_, err = mgr.setState(ip, tokens[0], restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	assert.ErrorIs(t, err, ErrRoomVoiceRateLimited)
+
+	// Heartbeat rate limit is still enforced per IP at roomVoiceMaxHeartbeatsPerWindow.
+	now = now.Add(roomVoiceRateWindow)
+	fresh, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     1,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+	for i := 0; i < roomVoiceMaxHeartbeatsPerWindow; i++ {
+		_, err = mgr.updateSession(ip, fresh.SessionToken, restcommon.RoomVoiceSessionRequest{
+			RoomKey:      roomKey,
+			ClientID:     1,
+			HostClientID: 1,
+		})
+		require.NoError(t, err)
+	}
+	_, err = mgr.updateSession(ip, fresh.SessionToken, restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     1,
+		HostClientID: 1,
+	})
+	assert.ErrorIs(t, err, ErrRoomVoiceRateLimited)
+}
+
+func TestRoomVoiceManager_JoinNonceIdempotentRetry(t *testing.T) {
+	mgr := newRoomVoiceManager()
+	defer mgr.close()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return now }
+
+	roomKey := strings.Repeat("3", 64)
+	ip := "10.0.0.60"
+
+	// Invalid nonces are rejected.
+	for _, bad := range []string{"short", "contains spaces 123456", strings.Repeat("z", 129)} {
+		_, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+			RoomKey:      roomKey,
+			ClientID:     1,
+			HostClientID: 1,
+			JoinNonce:    bad,
+		})
+		assert.ErrorIs(t, err, ErrRoomVoiceInvalidInput)
+	}
+
+	// Fill up all 8 slots for this IP; the 8th slot uses a nonce.
+	for i := 0; i < roomVoiceMaxSessionsPerIPRoom-1; i++ {
+		_, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+			RoomKey:      roomKey,
+			ClientID:     i + 1,
+			HostClientID: 1,
+		})
+		require.NoError(t, err)
+	}
+	nonce := "nonce_0123456789abcdef_ABCDEFGH"
+	first, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     8,
+		HostClientID: 1,
+		JoinNonce:    nonce,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, first.SessionToken)
+
+	// Idempotent retry with matching (RoomKey, ClientID, IP, JoinNonce) succeeds even when IP room cap is full.
+	now = now.Add(5 * time.Second)
+	retry, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     8,
+		HostClientID: 1,
+		JoinNonce:    nonce,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, first.SessionToken, retry.SessionToken)
+
+	// Missing nonce, mismatched nonce, or different IP MUST fail with ErrRoomVoiceDuplicateClient.
+	_, err = mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     8,
+		HostClientID: 1,
+	})
+	assert.ErrorIs(t, err, ErrRoomVoiceDuplicateClient)
+
+	_, err = mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     8,
+		HostClientID: 1,
+		JoinNonce:    "other_0123456789abcdef_ABCDEFGH",
+	})
+	assert.ErrorIs(t, err, ErrRoomVoiceDuplicateClient)
+
+	_, err = mgr.joinSession("10.0.0.61", restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     8,
+		HostClientID: 1,
+		JoinNonce:    nonce,
+	})
+	assert.ErrorIs(t, err, ErrRoomVoiceDuplicateClient)
+}
