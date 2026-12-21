@@ -4076,6 +4076,7 @@ func TestControllerUnresolvedHostIDDoesNotLatchWasNonHostInRoom(t *testing.T) {
 	voice := &mockVoiceBackend{status: CallStatusDisconnected}
 	rv := newMockRoomVoiceBackend()
 	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
 	ctrl.SetRoomVoiceBackend(rv)
 	ctrl.SetHostDefaultConfig(true, true)
 	defer ctrl.Close()
@@ -4085,9 +4086,10 @@ func TestControllerUnresolvedHostIDDoesNotLatchWasNonHostInRoom(t *testing.T) {
 		Version: 2, Connected: true, LobbyCode: "HOSTID", ServerIP: "10.0.0.1", ServerPort: 22023,
 		Phase: PhaseLobby, HostClientID: 0, LocalClientID: 1, LocalPlayerID: 0,
 	})
-	time.Sleep(80 * time.Millisecond)
+	ctrl.reconcileMembership(time.Now(), false)
 	ctrl.mu.Lock()
 	assert.False(t, ctrl.wasNonHostInRoom, "unresolved HostClientID must not latch wasNonHostInRoom")
+	assert.False(t, ctrl.roomVCEnabled)
 	ctrl.mu.Unlock()
 
 	// Once HostClientID resolves to the local client, host default auto-enable must still fire.
@@ -4095,8 +4097,9 @@ func TestControllerUnresolvedHostIDDoesNotLatchWasNonHostInRoom(t *testing.T) {
 		Version: 2, Connected: true, LobbyCode: "HOSTID", ServerIP: "10.0.0.1", ServerPort: 22023,
 		Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
 	})
-	require.Eventually(t, func() bool {
-		vs := ctrl.SnapshotViewState()
-		return vs.RoomVCEnabled && vs.UserOptedIn
-	}, 2*time.Second, 20*time.Millisecond)
+	ctrl.reconcileMembership(time.Now(), false)
+	ctrl.mu.Lock()
+	assert.True(t, ctrl.roomVCEnabled)
+	assert.True(t, ctrl.userOptedIn)
+	ctrl.mu.Unlock()
 }

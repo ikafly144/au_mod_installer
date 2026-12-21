@@ -84,16 +84,42 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 		}
 		s.lobbyMu.Lock()
 		if s.joiningSecrets == nil {
-			s.joiningSecrets = make(map[string]int)
+			s.joiningSecrets = make(map[joiningSecretKey]int)
 		}
-		s.joiningSecrets[secret]++
+		s.joiningSecrets[joiningSecretKey{authGen: joinAuthGen, secret: secret}]++
 		s.lobbyMu.Unlock()
 
 		s.createOrJoinSDKOrInjectedLobby(secret, lobbyMeta, memberMeta, func(lobbyID uint64, err error) {
+			type resumeEntry struct {
+				lobbyID     uint64
+				secret      string
+				retriesLeft int
+			}
 			s.signInMu.Lock()
 			sameAuth := s.authGen == joinAuthGen
 			s.signInMu.Unlock()
 			if !sameAuth {
+				var toResume []resumeEntry
+				s.lobbyMu.Lock()
+				s.decrementJoiningSecretLocked(joinAuthGen, secret)
+				if !s.hasJoiningSecretLocked(secret) {
+					for id, entry := range s.pendingCleanupLobbies {
+						if entry.secret == secret && s.activeLobbyID != id {
+							toResume = append(toResume, resumeEntry{
+								lobbyID:     id,
+								secret:      entry.secret,
+								retriesLeft: entry.retriesLeft,
+							})
+						}
+					}
+				}
+				s.lobbyMu.Unlock()
+				for _, entry := range toResume {
+					go s.leaveOrphanLobbyWithRetry(entry.lobbyID, entry.secret, entry.retriesLeft)
+				}
+				if err == nil && lobbyID != 0 && s.IsLoggedIn() {
+					go s.leaveOrphanLobbyWithRetry(lobbyID, secret, orphanLeaveMaxRetries)
+				}
 				if err != nil {
 					if cb != nil {
 						cb(0, err)
@@ -107,19 +133,10 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 			}
 			if err != nil {
 				slog.Warn("Failed to create/join proximity Discord lobby", "error", err)
-				type resumeEntry struct {
-					lobbyID     uint64
-					secret      string
-					retriesLeft int
-				}
 				var toResume []resumeEntry
 				s.lobbyMu.Lock()
-				if n := s.joiningSecrets[secret]; n <= 1 {
-					delete(s.joiningSecrets, secret)
-				} else {
-					s.joiningSecrets[secret] = n - 1
-				}
-				if s.joiningSecrets[secret] == 0 {
+				s.decrementJoiningSecretLocked(joinAuthGen, secret)
+				if !s.hasJoiningSecretLocked(secret) {
 					for id, entry := range s.pendingCleanupLobbies {
 						if entry.secret == secret && s.activeLobbyID != id {
 							toResume = append(toResume, resumeEntry{
@@ -140,11 +157,7 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 				return
 			}
 			s.lobbyMu.Lock()
-			if n := s.joiningSecrets[secret]; n <= 1 {
-				delete(s.joiningSecrets, secret)
-			} else {
-				s.joiningSecrets[secret] = n - 1
-			}
+			s.decrementJoiningSecretLocked(joinAuthGen, secret)
 			s.lobbyGen++
 			delete(s.pendingCleanupLobbies, lobbyID)
 			for id, entry := range s.pendingCleanupLobbies {
@@ -301,6 +314,27 @@ func (s *DiscordService) orphanRetryDelay() time.Duration {
 	return orphanLeaveRetryBaseDelay
 }
 
+func (s *DiscordService) hasJoiningSecretLocked(secret string) bool {
+	if secret == "" {
+		return false
+	}
+	for k, n := range s.joiningSecrets {
+		if k.secret == secret && n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *DiscordService) decrementJoiningSecretLocked(authGen uint64, secret string) {
+	key := joiningSecretKey{authGen: authGen, secret: secret}
+	if n := s.joiningSecrets[key]; n <= 1 {
+		delete(s.joiningSecrets, key)
+	} else {
+		s.joiningSecrets[key] = n - 1
+	}
+}
+
 func (s *DiscordService) leaveOrphanLobbyWithRetry(lobbyID uint64, secret string, retriesLeft int) {
 	if lobbyID == 0 || !s.IsLoggedIn() {
 		return
@@ -320,7 +354,7 @@ func (s *DiscordService) leaveOrphanLobbyWithRetry(lobbyID uint64, secret string
 		secret:      secret,
 		retriesLeft: retriesLeft,
 	}
-	if secret != "" && s.joiningSecrets[secret] > 0 {
+	if s.hasJoiningSecretLocked(secret) {
 		s.lobbyMu.Unlock()
 		return
 	}
@@ -333,7 +367,7 @@ func (s *DiscordService) leaveOrphanLobbyWithRetry(lobbyID uint64, secret string
 		s.lobbyMu.Lock()
 		cur, ok := s.pendingCleanupLobbies[lobbyID]
 		owned := ok && cur.gen == cleanupGen && s.activeLobbyID != lobbyID
-		if owned && cur.secret != "" && s.joiningSecrets[cur.secret] > 0 {
+		if owned && s.hasJoiningSecretLocked(cur.secret) {
 			cur.retriesLeft = remaining
 			s.pendingCleanupLobbies[lobbyID] = cur
 			s.lobbyMu.Unlock()

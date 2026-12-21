@@ -522,10 +522,11 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 				l.setPendingAcceptVoiceDecision(partyID, decision)
 				client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
 					defer clonedInvite.Drop()
-					l.clearPendingAcceptVoiceDecision(partyID)
-					if result.Successful() && secret != "" {
-						l.handleJoinLinkWithVoiceDecision(secret, decision, false)
+					if !result.Successful() || secret == "" {
+						l.clearPendingAcceptVoiceDecision(partyID)
+						return
 					}
+					l.handleJoinLinkWithVoiceDecision(secret, decision, false)
 				})
 			} else {
 				clonedInvite.Drop()
@@ -578,10 +579,11 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 						l.setPendingAcceptVoiceDecision(partyID, decision)
 						client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
 							defer clonedInvite.Drop()
-							l.clearPendingAcceptVoiceDecision(partyID)
-							if result.Successful() && secret != "" {
-								l.handleJoinLinkWithVoiceDecision(secret, decision, false)
+							if !result.Successful() || secret == "" {
+								l.clearPendingAcceptVoiceDecision(partyID)
+								return
 							}
+							l.handleJoinLinkWithVoiceDecision(secret, decision, false)
 						})
 					} else {
 						clonedInvite.Drop()
@@ -2267,15 +2269,19 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 				}
 			}
 
-			if presetDecision == proximity.RoomDecisionUndecided && allowDiscordFallback && joinInfo != nil {
+			if joinInfo != nil {
 				lobbyHash := discord.ComputeLobbyHashHex(joinInfo.MatchMakerIp, int(joinInfo.MatchMakerPort), joinInfo.ServerIP, int(joinInfo.ServerPort), joinInfo.LobbyCode)
-				presetDecision = l.consumePendingAcceptVoiceDecision(lobbyHash)
-				if presetDecision == proximity.RoomDecisionUndecided && l.state != nil && l.state.Core != nil && l.state.Core.DiscordService != nil {
-					if found, joinVC := l.state.Core.DiscordService.ConsumeSentJoinRequestWithVoiceByLobbyHash(lobbyHash); found {
-						if joinVC {
-							presetDecision = proximity.RoomDecisionAccepted
-						} else {
-							presetDecision = proximity.RoomDecisionDeclined
+				if presetDecision != proximity.RoomDecisionUndecided {
+					_ = l.consumePendingAcceptVoiceDecision(lobbyHash)
+				} else if allowDiscordFallback {
+					presetDecision = l.consumePendingAcceptVoiceDecision(lobbyHash)
+					if presetDecision == proximity.RoomDecisionUndecided && l.state != nil && l.state.Core != nil && l.state.Core.DiscordService != nil {
+						if found, joinVC := l.state.Core.DiscordService.ConsumeSentJoinRequestWithVoiceByLobbyHash(lobbyHash); found {
+							if joinVC {
+								presetDecision = proximity.RoomDecisionAccepted
+							} else {
+								presetDecision = proximity.RoomDecisionDeclined
+							}
 						}
 					}
 				}

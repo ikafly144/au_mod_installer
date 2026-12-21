@@ -96,7 +96,7 @@ func TestOrphanCleanupResumesWhenSubsequentJoinFails(t *testing.T) {
 		loggedIn:              true,
 		clientReady:           true,
 		pendingCleanupLobbies: make(map[uint64]pendingOrphanLobbyCleanup),
-		joiningSecrets:        make(map[string]int),
+		joiningSecrets:        make(map[joiningSecretKey]int),
 		orphanLeaveRetryDelay: 30 * time.Millisecond,
 		createOrJoinLobbyFn: func(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
 			joinStarted <- cb
@@ -163,7 +163,7 @@ func TestOrphanCleanupDeferredDuringInFlightJoinAndClearedOnSuccess(t *testing.T
 		loggedIn:              true,
 		clientReady:           true,
 		pendingCleanupLobbies: make(map[uint64]pendingOrphanLobbyCleanup),
-		joiningSecrets:        make(map[string]int),
+		joiningSecrets:        make(map[joiningSecretKey]int),
 		orphanLeaveRetryDelay: 5 * time.Millisecond,
 		createOrJoinLobbyFn: func(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
 			joinStarted <- cb
@@ -219,9 +219,12 @@ func TestStalePreLogoutJoinCallbackDoesNotDecrementNewJoiningSecret(t *testing.T
 		clientReady:           true,
 		authGen:               1,
 		pendingCleanupLobbies: make(map[uint64]pendingOrphanLobbyCleanup),
-		joiningSecrets:        make(map[string]int),
+		joiningSecrets:        make(map[joiningSecretKey]int),
 		createOrJoinLobbyFn: func(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
 			joinStarted <- cb
+		},
+		leaveLobbyFn: func(lobbyID uint64, cb func(err error)) {
+			cb(nil)
 		},
 	}
 
@@ -237,16 +240,82 @@ func TestStalePreLogoutJoinCallbackDoesNotDecrementNewJoiningSecret(t *testing.T
 	ds.signInMu.Unlock()
 	ds.lobbyMu.Lock()
 	clear(ds.joiningSecrets)
-	ds.joiningSecrets["secret-x"] = 1
+	ds.joiningSecrets[joiningSecretKey{authGen: 2, secret: "secret-x"}] = 1
 	ds.lobbyMu.Unlock()
 
 	staleComplete(999, nil)
 	require.ErrorIs(t, <-errCh, proximity.ErrNotLoggedIn)
 
 	ds.lobbyMu.RLock()
-	count := ds.joiningSecrets["secret-x"]
+	newCount := ds.joiningSecrets[joiningSecretKey{authGen: 2, secret: "secret-x"}]
+	oldCount := ds.joiningSecrets[joiningSecretKey{authGen: 1, secret: "secret-x"}]
 	active := ds.activeLobbyID
 	ds.lobbyMu.RUnlock()
-	assert.Equal(t, 1, count, "stale pre-logout join callback must not decrement new session joiningSecrets")
+	assert.Equal(t, 1, newCount, "stale pre-logout join callback must not decrement new session joiningSecrets")
+	assert.Zero(t, oldCount)
 	assert.Zero(t, active, "stale pre-logout join callback must not overwrite activeLobbyID")
+}
+
+func TestStaleAuthGenJoinFailureFinishesOldCountAndResumesCleanup(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		leftLobby  uint64
+		leaveCount int
+	)
+	joinStarted := make(chan func(lobbyID uint64, err error), 1)
+	ds := &DiscordService{
+		loggedIn:              true,
+		clientReady:           true,
+		authGen:               1,
+		pendingCleanupLobbies: make(map[uint64]pendingOrphanLobbyCleanup),
+		joiningSecrets:        make(map[joiningSecretKey]int),
+		orphanLeaveRetryDelay: 5 * time.Millisecond,
+		createOrJoinLobbyFn: func(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
+			joinStarted <- cb
+		},
+		leaveLobbyFn: func(lobbyID uint64, cb func(err error)) {
+			mu.Lock()
+			leftLobby = lobbyID
+			leaveCount++
+			mu.Unlock()
+			cb(nil)
+		},
+	}
+
+	// Start a join under authGen=1.
+	errCh := make(chan error, 1)
+	ds.CreateOrJoinProximityLobby("secret-d", nil, nil, func(_ uint64, err error) {
+		errCh <- err
+	})
+	staleComplete := <-joinStarted
+
+	// Simulate disconnect advancing authGen WITHOUT clearing joiningSecrets, and a paused orphan cleanup.
+	ds.signInMu.Lock()
+	ds.authGen = 2
+	ds.signInMu.Unlock()
+	ds.leaveOrphanLobbyWithRetry(555, "secret-d", 2)
+
+	mu.Lock()
+	assert.Zero(t, leaveCount, "orphan cleanup must stay paused while authGen=1 join is still tracked")
+	mu.Unlock()
+
+	// Failing the stale authGen=1 join must finish its count and resume pending cleanup.
+	staleComplete(0, errors.New("disconnected"))
+	require.Error(t, <-errCh)
+
+	ds.lobbyMu.RLock()
+	oldCount := ds.joiningSecrets[joiningSecretKey{authGen: 1, secret: "secret-d"}]
+	ds.lobbyMu.RUnlock()
+	assert.Zero(t, oldCount, "stale authGen=1 failure must decrement its own joiningSecrets count")
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		gotLobby := leftLobby
+		gotCount := leaveCount
+		mu.Unlock()
+		ds.lobbyMu.RLock()
+		_, stillPending := ds.pendingCleanupLobbies[555]
+		ds.lobbyMu.RUnlock()
+		return gotCount == 1 && gotLobby == 555 && !stillPending
+	}, time.Second, 5*time.Millisecond)
 }

@@ -63,6 +63,9 @@ func (s *DiscordService) Connect() {
 			}
 			s.signInMu.Unlock()
 			if arg0 == discord.ClientStatusDisconnected {
+				s.lobbyMu.Lock()
+				clear(s.pendingCleanupLobbies)
+				s.lobbyMu.Unlock()
 				slog.Info("Discord client disconnected")
 				s.readyOnce.Do(func() {
 					close(s.ready)

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -407,7 +408,7 @@ func TestRoomVoiceManager_SeparatedRateLimitsForHeartbeatsAndState(t *testing.T)
 	_, err = mgr.setState(ip, tokens[0], restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
 	assert.ErrorIs(t, err, ErrRoomVoiceRateLimited)
 
-	// Heartbeat rate limit is still enforced per IP at roomVoiceMaxHeartbeatsPerWindow.
+	// Heartbeat rate limit is enforced per session at roomVoiceMaxHeartbeatsPerWindow.
 	now = now.Add(roomVoiceRateWindow)
 	fresh, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
@@ -429,6 +430,61 @@ func TestRoomVoiceManager_SeparatedRateLimitsForHeartbeatsAndState(t *testing.T)
 		HostClientID: 1,
 	})
 	assert.ErrorIs(t, err, ErrRoomVoiceRateLimited)
+}
+
+func TestRoomVoiceManager_SameIPUnauthorizedSpamDoesNotStarveAuthorizedHost(t *testing.T) {
+	mgr := newRoomVoiceManager()
+	defer mgr.close()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return now }
+
+	roomKey := strings.Repeat("4", 64)
+	ip := "10.0.0.77"
+	host, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     1,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+	guest, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     2,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+
+	st, err := mgr.setState(ip, host.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+	assert.True(t, st.Enabled)
+
+	// Exhaust rejected-auth IP budget using invalid tokens and guest host-only state writes.
+	var sawRateLimited bool
+	for i := 0; i < roomVoiceMaxRejectedAuthPerWindow+10; i++ {
+		if i%2 == 0 {
+			_, err = mgr.setState(ip, "invalid-token", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+		} else {
+			_, err = mgr.setState(ip, guest.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+		}
+		if errors.Is(err, ErrRoomVoiceRateLimited) {
+			sawRateLimited = true
+		} else {
+			require.Error(t, err)
+		}
+	}
+	assert.True(t, sawRateLimited, "unauthorized spam from same IP should hit rejected-auth rate limit")
+
+	// Legitimate host from the same IP must still be able to disable VC and send heartbeats.
+	st, err = mgr.setState(ip, host.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	require.NoError(t, err)
+	assert.False(t, st.Enabled)
+
+	hb, err := mgr.updateSession(ip, host.SessionToken, restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     1,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+	assert.False(t, hb.Enabled)
 }
 
 func TestRoomVoiceManager_JoinNonceIdempotentRetry(t *testing.T) {
