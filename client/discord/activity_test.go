@@ -2,6 +2,7 @@ package discord
 
 import (
 	"testing"
+	"time"
 
 	discord "github.com/ikafly144/discord_social_sdk"
 	"github.com/stretchr/testify/assert"
@@ -109,4 +110,61 @@ func TestSentJoinRequestTracking(t *testing.T) {
 	found, joinVC := service.ConsumeSentJoinRequestWithVoice(userID)
 	assert.True(t, found)
 	assert.True(t, joinVC)
+
+	// Match by senderID first, then by partyID when senderID differs
+	service.RecordSentJoinRequestWithVoiceAndParty(userID, "party-abc", true)
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceForInvite(999999, "party-other")
+	assert.False(t, found)
+	assert.False(t, joinVC)
+
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceForInvite(999999, "party-abc")
+	assert.True(t, found)
+	assert.True(t, joinVC)
+
+	// Already consumed
+	found, _ = service.ConsumeSentJoinRequestWithVoiceForInvite(userID, "party-abc")
+	assert.False(t, found)
+
+	// Prefer senderID match over partyID
+	service.RecordSentJoinRequestWithVoiceAndParty(userID, "party-shared", false)
+	service.RecordSentJoinRequestWithVoiceAndParty(userID+1, "party-shared", true)
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceForInvite(userID, "party-shared")
+	assert.True(t, found)
+	assert.False(t, joinVC)
+
+	// Latest unexpired record
+	service.sentJoinRequestsMu.Lock()
+	service.sentJoinRequests = map[uint64]sentJoinRequestRecord{
+		1: {sentAt: time.Now().Add(-5 * time.Second), joinVC: false, partyID: "p1"},
+		2: {sentAt: time.Now().Add(-1 * time.Second), joinVC: true, partyID: "p2"},
+	}
+	service.sentJoinRequestsMu.Unlock()
+	found, joinVC = service.ConsumeLatestSentJoinRequestWithVoice()
+	assert.True(t, found)
+	assert.True(t, joinVC)
+	found, joinVC = service.ConsumeLatestSentJoinRequestWithVoice()
+	assert.True(t, found)
+	assert.False(t, joinVC)
+	found, _ = service.ConsumeLatestSentJoinRequestWithVoice()
+	assert.False(t, found)
+
+	// Expired records are ignored and purged by both methods
+	service.sentJoinRequestsMu.Lock()
+	service.sentJoinRequests = map[uint64]sentJoinRequestRecord{
+		10: {sentAt: time.Now().Add(-joinRequestTTL - time.Second), joinVC: true, partyID: "expired-p"},
+	}
+	service.sentJoinRequestsMu.Unlock()
+	found, _ = service.ConsumeSentJoinRequestWithVoiceForInvite(10, "expired-p")
+	assert.False(t, found)
+	service.sentJoinRequestsMu.Lock()
+	assert.Empty(t, service.sentJoinRequests)
+	service.sentJoinRequests = map[uint64]sentJoinRequestRecord{
+		11: {sentAt: time.Now().Add(-joinRequestTTL - time.Second), joinVC: true, partyID: "expired-p2"},
+	}
+	service.sentJoinRequestsMu.Unlock()
+	found, _ = service.ConsumeLatestSentJoinRequestWithVoice()
+	assert.False(t, found)
+	service.sentJoinRequestsMu.Lock()
+	assert.Empty(t, service.sentJoinRequests)
+	service.sentJoinRequestsMu.Unlock()
 }

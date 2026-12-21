@@ -207,8 +207,9 @@ type DiscordService struct {
 }
 
 type sentJoinRequestRecord struct {
-	sentAt time.Time
-	joinVC bool
+	sentAt  time.Time
+	joinVC  bool
+	partyID string
 }
 
 type pendingOrphanLobbyCleanup struct {

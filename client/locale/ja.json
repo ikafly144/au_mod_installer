@@ -280,13 +280,13 @@
     "launcher.join_link.server_unavailable": "このモードでは参加リンクを生成できません。",
     "launcher.join_link.no_running_profile": "起動中のプロファイルが見つかりません。",
     "launcher.join_link.join_sent": "Among Us でルームに参加しています...",
-    "launcher.join_link.tray_title": "参加リンク",
+    "launcher.join_link.tray_title": "URL表示",
     "launcher.join_link.placeholder": "現在ルームは共有されていません。",
     "launcher.join_link.error.invalid_session": "この参加リンクは無効です。",
     "launcher.join_link.error.session_not_found": "この参加リンクは見つかりません。",
     "launcher.join_link.error.session_expired": "この参加リンクは有効期限切れです。",
-    "launcher.party.visibility.private": "非公開",
-    "launcher.party.visibility.public": "公開",
+    "launcher.party.visibility.private": "招待のみ",
+    "launcher.party.visibility.public": "誰でも",
     "discord.invite_message": "Mod of Usで{{.Name}}のゲームに参加しませんか？\n\n{{.Link}}",
     "launcher.discord_friends.title": "Discordフレンド",
     "launcher.discord_friends.search_placeholder": "名前で検索...",
@@ -576,5 +576,7 @@
     "voice.join_prompt.checkbox": "近接ボイスチャットが有効な場合は参加する",
     "launcher.discord_friends.join_request_confirm_title": "参加リクエストの送信",
     "launcher.discord_friends.join_request_confirm_message": "{{.Name}} のルームに参加リクエストを送りますか？",
-    "launcher.discord_friends.join_request_send": "リクエストを送る"
+    "launcher.discord_friends.join_request_send": "リクエストを送る",
+    "notification.join_request_auto_accepted.title": "参加リクエストを自動承認",
+    "notification.join_request_auto_accepted.message": "{{.Name}} の参加リクエストを自動承認しました。"
 }

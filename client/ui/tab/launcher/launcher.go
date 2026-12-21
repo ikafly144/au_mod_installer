@@ -61,8 +61,8 @@ type Launcher struct {
 	roomVisibilitySelector  *widget.Select
 	unpublishRoomButton     *widget.Button
 	roomLinkEntry           *widget.Label
-	roomLinkLabel           *widget.Label
 	roomLinkContainer       *fyne.Container
+	roomLinkCompactBar      *fyne.Container
 	roomLinkTray            *fyne.Container
 	roomLinkTrayToggle      *widget.Button
 	roomVoiceToggleCheck    *widget.Check
@@ -87,11 +87,14 @@ type Launcher struct {
 	sortMode          string
 	sortDescending    bool
 
-	joinMu              sync.Mutex
-	inFlightJoinSession string
-	recentJoinSessions  map[string]time.Time
-	lastDirectJoinKey   string
-	lastDirectJoinTime  time.Time
+	joinMu                     sync.Mutex
+	inFlightJoinSession        string
+	recentJoinSessions         map[string]time.Time
+	lastDirectJoinKey          string
+	lastDirectJoinTime         time.Time
+	pendingAcceptVoiceDecision proximity.RoomDecision
+	pendingAcceptVoiceAt       time.Time
+	recentInviteMessages       map[uint64]time.Time
 
 	modThumbMu             sync.Mutex
 	modThumbnailImageCache map[string]image.Image
@@ -137,7 +140,6 @@ const (
 	launcherRunningBadgeGap  = float32(4)
 
 	restoredProcessWatchInterval = 2 * time.Second
-	roomLinkTrayWidth            = float32(320)
 )
 
 var launcherRunningProfileStrokeColor = color.NRGBA{R: 43, G: 138, B: 74, A: 255}
@@ -147,6 +149,8 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 	viewMode := fyne.CurrentApp().Preferences().StringWithFallback(prefLauncherViewMode, viewModeList)
 	sortMode := normalizeSortMode(fyne.CurrentApp().Preferences().StringWithFallback(prefLauncherSortMode, sortModeName))
 	sortDescending := fyne.CurrentApp().Preferences().BoolWithFallback(prefLauncherSortDescending, defaultSortDescendingForMode(sortMode))
+	publicVisibilityLabel := lang.LocalizeKey("launcher.party.visibility.public", "Anyone")
+	privateVisibilityLabel := lang.LocalizeKey("launcher.party.visibility.private", "Invite Only")
 	l = Launcher{
 		state:               s,
 		launchButton:        widget.NewButtonWithIcon(lang.LocalizeKey("launcher.launch", "Launch"), theme.MediaPlayIcon(), l.runLaunch),
@@ -154,24 +158,21 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 		copyRoomLinkButton:  widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.copy", "Copy Link"), theme.ContentCopyIcon(), l.copyRoomLinkToClipboard),
 		inviteFriendsButton: widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.button", "Friend List"), theme.MailComposeIcon(), l.showDiscordFriendsDialog),
 		unpublishRoomButton: widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.unpublish", "Stop Sharing"), theme.MediaStopIcon(), l.unpublishCurrentRoom),
-		roomVisibilitySelector: widget.NewSelect([]string{lang.LocalizeKey("launcher.party.visibility.public", "Public"), lang.LocalizeKey("launcher.party.visibility.private", "Private")}, func(s string) {
-			public := false
-			switch s {
-			case lang.LocalizeKey("launcher.party.visibility.public", "Public"):
-				public = true
-			case lang.LocalizeKey("launcher.party.visibility.private", "Private"):
-				public = false
-			}
+		roomVisibilitySelector: widget.NewSelect([]string{publicVisibilityLabel, privateVisibilityLabel}, func(s string) {
+			public := s == publicVisibilityLabel
 			fyne.CurrentApp().Preferences().SetBool("public_party", public)
+			if l.roomLinkTray != nil && l.state != nil && l.state.Core != nil {
+				l.state.Core.RefreshRichPresence()
+			}
 		}),
 		roomLinkEntry:          widget.NewLabel(""),
-		roomLinkLabel:          widget.NewLabel(lang.LocalizeKey("launcher.join_link.title", "Join Link")),
 		createProfileButton:    widget.NewButtonWithIcon(lang.LocalizeKey("profile.create", "Create Profile"), theme.ContentAddIcon(), l.createProfile),
 		importProfileButton:    widget.NewButtonWithIcon(lang.LocalizeKey("profile.import", "Import"), theme.ContentPasteIcon(), l.showImportDialog),
 		sortMode:               sortMode,
 		sortDescending:         sortDescending,
 		isGridView:             viewMode == viewModeGrid,
 		recentJoinSessions:     map[string]time.Time{},
+		recentInviteMessages:   map[uint64]time.Time{},
 		modThumbnailImageCache: map[string]image.Image{},
 		modThumbnailFetched:    map[string]bool{},
 		modThumbnailLoading:    map[string]bool{},
@@ -247,7 +248,65 @@ func (l *Launcher) finishJoinSession(sessionID string) {
 	}
 }
 
-const directJoinDebounceTTL = 5 * time.Second
+const (
+	directJoinDebounceTTL = 5 * time.Second
+	pendingAcceptVoiceTTL = 30 * time.Second
+	recentInviteMsgTTL    = 60 * time.Second
+)
+
+func (l *Launcher) setPendingAcceptVoiceDecision(decision proximity.RoomDecision) {
+	l.joinMu.Lock()
+	defer l.joinMu.Unlock()
+	if decision == proximity.RoomDecisionUndecided {
+		l.pendingAcceptVoiceDecision = proximity.RoomDecisionUndecided
+		l.pendingAcceptVoiceAt = time.Time{}
+		return
+	}
+	l.pendingAcceptVoiceDecision = decision
+	l.pendingAcceptVoiceAt = time.Now()
+}
+
+func (l *Launcher) clearPendingAcceptVoiceDecision() {
+	l.joinMu.Lock()
+	defer l.joinMu.Unlock()
+	l.pendingAcceptVoiceDecision = proximity.RoomDecisionUndecided
+	l.pendingAcceptVoiceAt = time.Time{}
+}
+
+func (l *Launcher) consumePendingAcceptVoiceDecision() proximity.RoomDecision {
+	l.joinMu.Lock()
+	defer l.joinMu.Unlock()
+	decision := l.pendingAcceptVoiceDecision
+	setAt := l.pendingAcceptVoiceAt
+	l.pendingAcceptVoiceDecision = proximity.RoomDecisionUndecided
+	l.pendingAcceptVoiceAt = time.Time{}
+	if decision == proximity.RoomDecisionUndecided || setAt.IsZero() || time.Since(setAt) > pendingAcceptVoiceTTL {
+		return proximity.RoomDecisionUndecided
+	}
+	return decision
+}
+
+func (l *Launcher) markInviteMessageHandled(msgID uint64) bool {
+	if msgID == 0 {
+		return false
+	}
+	l.joinMu.Lock()
+	defer l.joinMu.Unlock()
+	now := time.Now()
+	if l.recentInviteMessages == nil {
+		l.recentInviteMessages = make(map[uint64]time.Time)
+	}
+	for id, t := range l.recentInviteMessages {
+		if now.Sub(t) > recentInviteMsgTTL {
+			delete(l.recentInviteMessages, id)
+		}
+	}
+	if t, ok := l.recentInviteMessages[msgID]; ok && now.Sub(t) <= recentInviteMsgTTL {
+		return true
+	}
+	l.recentInviteMessages[msgID] = now
+	return false
+}
 
 func (l *Launcher) trySendDirectJoin(pid int, joinInfo core.LaunchJoinInfo) bool {
 	joinKey := fmt.Sprintf("%d:%s:%s:%d", pid, joinInfo.LobbyCode, joinInfo.MatchMakerIp, joinInfo.MatchMakerPort)
@@ -265,7 +324,17 @@ func (l *Launcher) trySendDirectJoin(pid int, joinInfo core.LaunchJoinInfo) bool
 }
 
 func (l *Launcher) HandleJoinLink(s string) {
-	l.handleJoinLinkWithVoiceDecision(s, proximity.RoomDecisionUndecided)
+	decision := l.consumePendingAcceptVoiceDecision()
+	if decision == proximity.RoomDecisionUndecided && l.state != nil && l.state.Core != nil && l.state.Core.DiscordService != nil {
+		if found, joinVC := l.state.Core.DiscordService.ConsumeLatestSentJoinRequestWithVoice(); found {
+			if joinVC {
+				decision = proximity.RoomDecisionAccepted
+			} else {
+				decision = proximity.RoomDecisionDeclined
+			}
+		}
+	}
+	l.handleJoinLinkWithVoiceDecision(s, decision)
 }
 
 func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision proximity.RoomDecision) {
@@ -335,6 +404,21 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 		senderID := clonedInvite.SenderId()
 		senderName := l.getDiscordUserName(senderID)
 
+		if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
+			l.state.Core.DiscordService.SendActivityJoinRequestReply(&clonedInvite, func(err error) {
+				defer clonedInvite.Drop()
+				if err != nil {
+					slog.Warn("Failed to auto-accept Discord join request", "error", err, "senderID", senderID)
+					return
+				}
+				uicommon.Notify(
+					lang.LocalizeKey("notification.join_request_auto_accepted.title", "Join Request Auto-Accepted"),
+					lang.LocalizeKey("notification.join_request_auto_accepted.message", "Automatically accepted {{.Name}}'s join request.", map[string]any{"Name": senderName}),
+				)
+			})
+			return
+		}
+
 		uicommon.Notify(
 			lang.LocalizeKey("notification.join_request.title", "Join Request Received"),
 			lang.LocalizeKey("notification.join_request.message", "{{.Name}} has requested to join your game.", map[string]any{"Name": senderName}),
@@ -359,16 +443,18 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 				title,
 				msg,
 				func(accept bool) {
-					defer clonedInvite.Drop()
-					if accept {
-						l.state.Core.DiscordService.SendActivityJoinRequestReply(&clonedInvite, func(err error) {
-							if err != nil {
-								fyne.Do(func() {
-									l.state.ShowErrorDialog(err)
-								})
-							}
-						})
+					if !accept {
+						clonedInvite.Drop()
+						return
 					}
+					l.state.Core.DiscordService.SendActivityJoinRequestReply(&clonedInvite, func(err error) {
+						defer clonedInvite.Drop()
+						if err != nil {
+							fyne.Do(func() {
+								l.state.ShowErrorDialog(err)
+							})
+						}
+					})
 				},
 				l.state.Window,
 			)
@@ -378,10 +464,15 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 		})
 
 	case discordsdk.ActivityActionTypesJoin:
+		if l.markInviteMessageHandled(clonedInvite.MessageId()) {
+			clonedInvite.Drop()
+			return
+		}
 		senderID := clonedInvite.SenderId()
 		senderName := l.getDiscordUserName(senderID)
+		partyID := strings.TrimSpace(clonedInvite.PartyId())
 
-		if found, joinVC := l.state.Core.DiscordService.ConsumeSentJoinRequestWithVoice(senderID); found {
+		if found, joinVC := l.state.Core.DiscordService.ConsumeSentJoinRequestWithVoiceForInvite(senderID, partyID); found {
 			decision := proximity.RoomDecisionDeclined
 			if joinVC {
 				decision = proximity.RoomDecisionAccepted
@@ -393,8 +484,10 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 
 			client := l.state.Core.DiscordService.Client()
 			if client != nil {
+				l.setPendingAcceptVoiceDecision(decision)
 				client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
 					defer clonedInvite.Drop()
+					l.clearPendingAcceptVoiceDecision()
 					if result.Successful() && secret != "" {
 						l.handleJoinLinkWithVoiceDecision(secret, decision)
 					}
@@ -447,8 +540,10 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 					}
 					client := l.state.Core.DiscordService.Client()
 					if client != nil {
+						l.setPendingAcceptVoiceDecision(decision)
 						client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
 							defer clonedInvite.Drop()
+							l.clearPendingAcceptVoiceDecision()
 							if result.Successful() && secret != "" {
 								l.handleJoinLinkWithVoiceDecision(secret, decision)
 							}
@@ -621,28 +716,30 @@ func (l *Launcher) setupRoomLinkUI() {
 	l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
 	l.copyRoomLinkButton.Disable()
 	l.unpublishRoomButton.Disable()
+	l.unpublishRoomButton.Hide()
+	l.shareRoomButton.Hide()
 	panelBackground := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
 	panelBackground.CornerRadius = theme.InputRadiusSize()
-	panelSizer := canvas.NewRectangle(color.Transparent)
-	panelSizer.SetMinSize(fyne.NewSize(roomLinkTrayWidth, 0))
 	linkBackground := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
 	linkBackground.CornerRadius = theme.InputRadiusSize()
-	l.roomLinkContainer = container.NewStack(
-		panelSizer,
-		panelBackground,
-		container.NewPadded(container.NewVBox(
-			l.roomLinkLabel,
-			container.NewStack(
-				linkBackground,
-				container.NewHScroll(l.roomLinkEntry),
-			),
-			container.NewBorder(nil, nil, nil, l.roomVisibilitySelector, container.NewHBox(l.shareRoomButton, l.copyRoomLinkButton, l.unpublishRoomButton)),
-		)),
+	l.roomLinkContainer = container.NewBorder(
+		nil, nil, nil,
+		l.unpublishRoomButton,
+		container.NewStack(
+			linkBackground,
+			container.NewHScroll(l.roomLinkEntry),
+		),
 	)
-	l.roomLinkTrayToggle = widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.tray_title", "Join Link"), theme.NavigateBackIcon(), func() {
+	l.roomLinkTrayToggle = widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.tray_title", "Show URL"), theme.MoveUpIcon(), func() {
 		l.setRoomLinkTrayExpanded(!l.roomLinkTrayExpanded)
 	})
 	l.roomLinkTrayToggle.Importance = widget.LowImportance
+	l.roomLinkCompactBar = container.NewBorder(
+		nil, nil,
+		container.NewHBox(l.shareRoomButton, l.copyRoomLinkButton, l.roomVisibilitySelector),
+		l.roomLinkTrayToggle,
+	)
+	l.roomLinkCompactBar.Hide()
 	l.roomVoiceToggleCheck = widget.NewCheck(lang.LocalizeKey("voice.host_toggle.label", "Enable proximity VC for this room"), func(checked bool) {
 		if l.updatingRoomVoiceToggle || l.state.Core == nil || l.state.Core.Proximity == nil {
 			return
@@ -669,21 +766,62 @@ func (l *Launcher) setupRoomLinkUI() {
 		})
 	})
 	l.roomVoiceToggleCheck.Hide()
-	trayHeader := container.NewBorder(nil, nil, l.roomLinkTrayToggle, l.roomVoiceToggleCheck)
-	l.roomLinkTray = container.NewVBox(l.roomLinkContainer, trayHeader)
+	l.roomLinkTray = container.NewStack(
+		panelBackground,
+		container.NewPadded(container.NewVBox(
+			l.roomLinkContainer,
+			l.roomLinkCompactBar,
+			l.roomVoiceToggleCheck,
+		)),
+	)
 	l.setRoomLinkTrayExpanded(false)
 	l.roomLinkTray.Hide()
+}
+
+func (l *Launcher) syncRoomLinkActionButtons(hasActiveLink bool) {
+	autoSharing := fyne.CurrentApp().Preferences().BoolWithFallback("auto_sharing", true)
+	if !autoSharing && !hasActiveLink {
+		l.shareRoomButton.Show()
+		if l.hostHasRoomLinkInfo {
+			l.shareRoomButton.Enable()
+		} else {
+			l.shareRoomButton.Disable()
+		}
+		l.copyRoomLinkButton.Disable()
+		l.copyRoomLinkButton.Hide()
+	} else {
+		l.shareRoomButton.Hide()
+		l.copyRoomLinkButton.Show()
+		if hasActiveLink {
+			l.copyRoomLinkButton.Enable()
+		} else {
+			l.copyRoomLinkButton.Disable()
+		}
+	}
+	if !autoSharing && hasActiveLink {
+		l.unpublishRoomButton.Enable()
+		l.unpublishRoomButton.Show()
+	} else {
+		l.unpublishRoomButton.Disable()
+		l.unpublishRoomButton.Hide()
+	}
+	if l.roomLinkCompactBar != nil {
+		l.roomLinkCompactBar.Refresh()
+	}
+	if l.roomLinkContainer != nil {
+		l.roomLinkContainer.Refresh()
+	}
 }
 
 func (l *Launcher) updateRoomLinkTrayVisibility() {
 	if l.roomLinkTray == nil {
 		return
 	}
-	if l.roomLinkTrayToggle != nil {
+	if l.roomLinkCompactBar != nil {
 		if l.hostHasRoomLinkInfo {
-			l.roomLinkTrayToggle.Show()
+			l.roomLinkCompactBar.Show()
 		} else {
-			l.roomLinkTrayToggle.Hide()
+			l.roomLinkCompactBar.Hide()
 			l.setRoomLinkTrayExpanded(false)
 		}
 	}
@@ -701,6 +839,7 @@ func (l *Launcher) updateRoomLinkTrayVisibility() {
 	} else {
 		l.roomLinkTray.Hide()
 	}
+	l.roomLinkTray.Refresh()
 	if wasVisible != shouldShow && l.content != nil {
 		l.content.Refresh()
 	}
@@ -730,10 +869,13 @@ func (l *Launcher) setRoomLinkTrayExpanded(expanded bool) {
 	if expanded {
 		l.roomLinkContainer.Show()
 		l.roomLinkTrayToggle.SetIcon(theme.MoveDownIcon())
-		return
+	} else {
+		l.roomLinkContainer.Hide()
+		l.roomLinkTrayToggle.SetIcon(theme.MoveUpIcon())
 	}
-	l.roomLinkContainer.Hide()
-	l.roomLinkTrayToggle.SetIcon(theme.MoveUpIcon())
+	if l.roomLinkTray != nil {
+		l.roomLinkTray.Refresh()
+	}
 }
 
 func (l *Launcher) refreshProfileHighlights() {
@@ -766,41 +908,37 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 	if !running || !l.state.Core.IsDirectJoinEnabledForRunningProfile() {
 		l.hostHasRoomLinkInfo = false
 		l.setRoomLinkTrayExpanded(false)
-		l.updateRoomLinkTrayVisibility()
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
-		l.copyRoomLinkButton.Disable()
-		l.shareRoomButton.Disable()
-		l.unpublishRoomButton.Disable()
+		l.syncRoomLinkActionButtons(false)
+		l.updateRoomLinkTrayVisibility()
 		return
 	}
 	room, ok := l.state.Core.CurrentRoomInfo(info)
 	if !ok {
 		l.hostHasRoomLinkInfo = false
 		l.setRoomLinkTrayExpanded(false)
-		l.updateRoomLinkTrayVisibility()
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
-		l.copyRoomLinkButton.Disable()
-		l.shareRoomButton.Disable()
-		l.unpublishRoomButton.Disable()
+		l.syncRoomLinkActionButtons(false)
+		l.updateRoomLinkTrayVisibility()
 		l.state.Core.InvalidateCachedRoomShareAsync()
 		return
 	}
 
 	l.hostHasRoomLinkInfo = true
-	l.updateRoomLinkTrayVisibility()
-	l.shareRoomButton.Enable()
 	runningProfileID, _ := l.state.Core.CurrentRunningProfileAndPID()
 	key := core.RoomKeyForCache(room, runningProfileID)
 	cache := l.state.Core.GetSharedRoom()
 	if cache.RoomKey != key {
 		if fyne.CurrentApp().Preferences().BoolWithFallback("auto_sharing", true) {
+			l.syncRoomLinkActionButtons(false)
+			l.updateRoomLinkTrayVisibility()
 			l.state.Core.InvalidateCachedRoomShareAsync()
 			l.shareCurrentRoom(false)
 			return
 		}
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
-		l.copyRoomLinkButton.Disable()
-		l.unpublishRoomButton.Disable()
+		l.syncRoomLinkActionButtons(false)
+		l.updateRoomLinkTrayVisibility()
 		if cache.SessionID != "" {
 			l.state.Core.InvalidateCachedRoomShareAsync()
 		}
@@ -808,25 +946,16 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 	}
 	if cache.URL != "" && cache.ExpiresAt.After(time.Now()) {
 		l.roomLinkEntry.SetText(cache.URL)
-		l.copyRoomLinkButton.Enable()
-		if fyne.CurrentApp().Preferences().BoolWithFallback("auto_sharing", true) {
-			l.unpublishRoomButton.Disable()
-			l.unpublishRoomButton.Hide()
-			l.shareRoomButton.Hide()
-		} else {
-			l.unpublishRoomButton.Enable()
-			l.unpublishRoomButton.Show()
-			l.shareRoomButton.Show()
-		}
+		l.syncRoomLinkActionButtons(true)
 	} else {
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
-		l.copyRoomLinkButton.Disable()
-		l.unpublishRoomButton.Disable()
+		l.syncRoomLinkActionButtons(false)
 	}
+	l.updateRoomLinkTrayVisibility()
 }
 
 func (l *Launcher) copyRoomLinkToClipboard() {
-	link := strings.TrimSpace(l.roomLinkEntry.Text)
+	link := strings.TrimSpace(l.state.Core.GetSharedRoom().URL)
 	if link == "" {
 		return
 	}
@@ -850,8 +979,7 @@ func (l *Launcher) unpublishCurrentRoom() {
 
 	fyne.Do(func() {
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
-		l.copyRoomLinkButton.Disable()
-		l.unpublishRoomButton.Disable()
+		l.syncRoomLinkActionButtons(false)
 	})
 	l.state.ShowInfoDialog(
 		lang.LocalizeKey("common.success", "Success"),
@@ -883,15 +1011,10 @@ func (l *Launcher) shareCurrentRoom(copyToClipboard bool) {
 	cache := l.state.Core.GetSharedRoom()
 	if cache.RoomKey == roomKey && cache.URL != "" && cache.ExpiresAt.After(time.Now()) {
 		fyne.Do(func() {
-			l.roomLinkTray.Show()
-			l.setRoomLinkTrayExpanded(true)
+			l.hostHasRoomLinkInfo = true
 			l.roomLinkEntry.SetText(cache.URL)
-			l.copyRoomLinkButton.Enable()
-			if fyne.CurrentApp().Preferences().BoolWithFallback("auto_sharing", true) {
-				l.unpublishRoomButton.Disable()
-			} else {
-				l.unpublishRoomButton.Enable()
-			}
+			l.syncRoomLinkActionButtons(true)
+			l.updateRoomLinkTrayVisibility()
 		})
 		if copyToClipboard {
 			l.copyRoomLinkToClipboard()
@@ -930,15 +1053,10 @@ func (l *Launcher) shareCurrentRoom(copyToClipboard bool) {
 		ExpiresAt: rs.ExpiresAt,
 	})
 	fyne.Do(func() {
-		l.roomLinkTray.Show()
-		l.setRoomLinkTrayExpanded(true)
+		l.hostHasRoomLinkInfo = true
 		l.roomLinkEntry.SetText(rs.URL)
-		l.copyRoomLinkButton.Enable()
-		if fyne.CurrentApp().Preferences().BoolWithFallback("auto_sharing", true) {
-			l.unpublishRoomButton.Disable()
-		} else {
-			l.unpublishRoomButton.Enable()
-		}
+		l.syncRoomLinkActionButtons(true)
+		l.updateRoomLinkTrayVisibility()
 	})
 	if copyToClipboard {
 		fyne.Do(l.copyRoomLinkToClipboard)
@@ -1139,6 +1257,7 @@ func (l *Launcher) showDiscordFriendsDialog() {
 			joinButton.Importance = widget.HighImportance
 			friendID := entry.UserID
 			friendName := entry.DisplayName
+			friendPartyID := entry.PartyID
 			joinButton.OnTapped = func() {
 				msgLabel := widget.NewLabel(lang.LocalizeKey(
 					"launcher.discord_friends.join_request_confirm_message",
@@ -1160,7 +1279,7 @@ func (l *Launcher) showDiscordFriendsDialog() {
 						if !send {
 							return
 						}
-						ds.SendActivityJoinRequestWithVoice(friendID, joinVCCheck.Checked, func(err error) {
+						ds.SendActivityJoinRequestWithVoiceAndParty(friendID, friendPartyID, joinVCCheck.Checked, func(err error) {
 							fyne.Do(func() {
 								if err != nil {
 									l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.join_request_failed_title", "Failed to Send Join Request")))

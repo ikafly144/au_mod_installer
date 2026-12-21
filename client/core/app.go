@@ -217,6 +217,10 @@ func (a *App) StartActivityPolling(ctx context.Context) {
 	}()
 }
 
+func (a *App) RefreshRichPresence() {
+	go a.updateRichPresence()
+}
+
 func (a *App) updateRichPresence() {
 	if a.DiscordService == nil {
 		return

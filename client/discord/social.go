@@ -23,6 +23,7 @@ type RelationshipEntry struct {
 	Status          discord.StatusType
 	PlayingModOfUs  bool
 	ActivityDetails string
+	PartyID         string
 	CanJoin         bool
 	InSameSession   bool
 	IsDiscordFriend bool
@@ -94,6 +95,7 @@ func buildRelationshipEntry(rel *discord.RelationshipHandle, user *discord.UserH
 				if party, ok := act.Party(); ok {
 					hasParty = true
 					friendPartyID = strings.TrimSpace(party.Id())
+					entry.PartyID = friendPartyID
 					partyMax = party.MaxSize()
 					partyCur = party.CurrentSize()
 					party.Drop()
