@@ -5,19 +5,11 @@ on:
   push:
     branches:
       - master
-    paths:
-      - "**.go"
-      - "**/go.sum"
-      - "**/go.mod"
-      - ".golangci.yml"
+      - "release/**"
   pull_request:
     branches:
       - master
-    paths:
-      - "**.go"
-      - "**/go.sum"
-      - "**/go.mod"
-      - ".golangci.yml"
+      - "release/**"
 
 permissions:
   contents: read
@@ -41,7 +33,6 @@ jobs:
       - name: Stage Discord SDK DLL
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path lib | Out-Null
           $dlls = @(Get-ChildItem -Path mus-libs -Recurse -Filter "discord_partner_sdk.dll" -File)
           if ($dlls.Count -eq 0) {
             Write-Error "discord_partner_sdk.dll not found in mus-libs"
@@ -52,9 +43,8 @@ jobs:
             $dlls | ForEach-Object { $_.FullName }
             exit 1
           }
-          Copy-Item -Path $dlls[0].FullName -Destination "lib\discord_partner_sdk.dll" -Force
           Copy-Item -Path $dlls[0].FullName -Destination "discord_partner_sdk.dll" -Force
-          $libPath = (Get-Item "lib").FullName
+          $libPath = (Get-Item "mus-libs").FullName
           Add-Content -Path $env:GITHUB_PATH -Value $libPath
       - name: Cache golangci-lint cache
         id: cache-golangci-lint
@@ -88,7 +78,6 @@ jobs:
       - name: Stage Discord SDK DLL
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path lib | Out-Null
           $dlls = @(Get-ChildItem -Path mus-libs -Recurse -Filter "discord_partner_sdk.dll" -File)
           if ($dlls.Count -eq 0) {
             Write-Error "discord_partner_sdk.dll not found in mus-libs"
@@ -99,9 +88,8 @@ jobs:
             $dlls | ForEach-Object { $_.FullName }
             exit 1
           }
-          Copy-Item -Path $dlls[0].FullName -Destination "lib\discord_partner_sdk.dll" -Force
           Copy-Item -Path $dlls[0].FullName -Destination "discord_partner_sdk.dll" -Force
-          $libPath = (Get-Item "lib").FullName
+          $libPath = (Get-Item "mus-libs").FullName
           Add-Content -Path $env:GITHUB_PATH -Value $libPath
       - name: Cache Go modules
         id: cache-go-mod
