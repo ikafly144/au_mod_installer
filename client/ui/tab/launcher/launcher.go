@@ -87,14 +87,14 @@ type Launcher struct {
 	sortMode          string
 	sortDescending    bool
 
-	joinMu                     sync.Mutex
-	inFlightJoinSession        string
-	recentJoinSessions         map[string]time.Time
-	lastDirectJoinKey          string
-	lastDirectJoinTime         time.Time
-	pendingAcceptVoiceDecision proximity.RoomDecision
-	pendingAcceptVoiceAt       time.Time
-	recentInviteMessages       map[uint64]time.Time
+	joinMu               sync.Mutex
+	joinAttemptGen       uint64
+	inFlightJoinSession  string
+	recentJoinSessions   map[string]time.Time
+	lastDirectJoinKey    string
+	lastDirectJoinTime   time.Time
+	pendingAcceptVoice   map[string]pendingAcceptVoiceEntry
+	recentInviteMessages map[uint64]time.Time
 
 	modThumbMu             sync.Mutex
 	modThumbnailImageCache map[string]image.Image
@@ -172,6 +172,7 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 		sortDescending:         sortDescending,
 		isGridView:             viewMode == viewModeGrid,
 		recentJoinSessions:     map[string]time.Time{},
+		pendingAcceptVoice:     map[string]pendingAcceptVoiceEntry{},
 		recentInviteMessages:   map[uint64]time.Time{},
 		modThumbnailImageCache: map[string]image.Image{},
 		modThumbnailFetched:    map[string]bool{},
@@ -234,9 +235,16 @@ func (l *Launcher) tryStartJoinSession(sessionID string) bool {
 		return false
 	}
 
+	l.joinAttemptGen++
 	l.inFlightJoinSession = sessionID
 	l.recentJoinSessions[sessionID] = now
 	return true
+}
+
+func (l *Launcher) currentJoinAttemptGen() uint64 {
+	l.joinMu.Lock()
+	defer l.joinMu.Unlock()
+	return l.joinAttemptGen
 }
 
 func (l *Launcher) finishJoinSession(sessionID string) {
@@ -248,42 +256,79 @@ func (l *Launcher) finishJoinSession(sessionID string) {
 	}
 }
 
+type pendingAcceptVoiceEntry struct {
+	decision proximity.RoomDecision
+	setAt    time.Time
+}
+
 const (
 	directJoinDebounceTTL = 5 * time.Second
 	pendingAcceptVoiceTTL = 30 * time.Second
 	recentInviteMsgTTL    = 60 * time.Second
 )
 
-func (l *Launcher) setPendingAcceptVoiceDecision(decision proximity.RoomDecision) {
-	l.joinMu.Lock()
-	defer l.joinMu.Unlock()
-	if decision == proximity.RoomDecisionUndecided {
-		l.pendingAcceptVoiceDecision = proximity.RoomDecisionUndecided
-		l.pendingAcceptVoiceAt = time.Time{}
+func (l *Launcher) setPendingAcceptVoiceDecision(partyID string, decision proximity.RoomDecision) {
+	hash := discord.ExtractLobbyHashFromPartyID(partyID)
+	if hash == "" || decision == proximity.RoomDecisionUndecided {
 		return
 	}
-	l.pendingAcceptVoiceDecision = decision
-	l.pendingAcceptVoiceAt = time.Now()
-}
-
-func (l *Launcher) clearPendingAcceptVoiceDecision() {
 	l.joinMu.Lock()
 	defer l.joinMu.Unlock()
-	l.pendingAcceptVoiceDecision = proximity.RoomDecisionUndecided
-	l.pendingAcceptVoiceAt = time.Time{}
+	now := time.Now()
+	if l.pendingAcceptVoice == nil {
+		l.pendingAcceptVoice = make(map[string]pendingAcceptVoiceEntry)
+	}
+	for k, v := range l.pendingAcceptVoice {
+		if now.Sub(v.setAt) > pendingAcceptVoiceTTL {
+			delete(l.pendingAcceptVoice, k)
+		}
+	}
+	l.pendingAcceptVoice[hash] = pendingAcceptVoiceEntry{
+		decision: decision,
+		setAt:    now,
+	}
 }
 
-func (l *Launcher) consumePendingAcceptVoiceDecision() proximity.RoomDecision {
+func (l *Launcher) clearPendingAcceptVoiceDecision(partyID string) {
+	hash := discord.ExtractLobbyHashFromPartyID(partyID)
+	if hash == "" {
+		return
+	}
 	l.joinMu.Lock()
 	defer l.joinMu.Unlock()
-	decision := l.pendingAcceptVoiceDecision
-	setAt := l.pendingAcceptVoiceAt
-	l.pendingAcceptVoiceDecision = proximity.RoomDecisionUndecided
-	l.pendingAcceptVoiceAt = time.Time{}
-	if decision == proximity.RoomDecisionUndecided || setAt.IsZero() || time.Since(setAt) > pendingAcceptVoiceTTL {
+	delete(l.pendingAcceptVoice, hash)
+}
+
+func (l *Launcher) consumePendingAcceptVoiceDecision(lobbyHash string) proximity.RoomDecision {
+	hash := strings.ToLower(strings.TrimSpace(lobbyHash))
+	if hash == "" {
 		return proximity.RoomDecisionUndecided
 	}
-	return decision
+	l.joinMu.Lock()
+	defer l.joinMu.Unlock()
+	now := time.Now()
+	for k, v := range l.pendingAcceptVoice {
+		if now.Sub(v.setAt) > pendingAcceptVoiceTTL {
+			delete(l.pendingAcceptVoice, k)
+		}
+	}
+	entry, ok := l.pendingAcceptVoice[hash]
+	if !ok {
+		return proximity.RoomDecisionUndecided
+	}
+	delete(l.pendingAcceptVoice, hash)
+	return entry.decision
+}
+
+func sameAPIServerBase(a, b string) bool {
+	pa, errA := url.Parse(strings.TrimSpace(a))
+	pb, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || pa.Scheme == "" || pa.Host == "" || pb.Scheme == "" || pb.Host == "" {
+		return false
+	}
+	return strings.EqualFold(pa.Scheme, pb.Scheme) &&
+		strings.EqualFold(pa.Host, pb.Host) &&
+		strings.TrimRight(pa.Path, "/") == strings.TrimRight(pb.Path, "/")
 }
 
 func (l *Launcher) markInviteMessageHandled(msgID uint64) bool {
@@ -324,20 +369,10 @@ func (l *Launcher) trySendDirectJoin(pid int, joinInfo core.LaunchJoinInfo) bool
 }
 
 func (l *Launcher) HandleJoinLink(s string) {
-	decision := l.consumePendingAcceptVoiceDecision()
-	if decision == proximity.RoomDecisionUndecided && l.state != nil && l.state.Core != nil && l.state.Core.DiscordService != nil {
-		if found, joinVC := l.state.Core.DiscordService.ConsumeLatestSentJoinRequestWithVoice(); found {
-			if joinVC {
-				decision = proximity.RoomDecisionAccepted
-			} else {
-				decision = proximity.RoomDecisionDeclined
-			}
-		}
-	}
-	l.handleJoinLinkWithVoiceDecision(s, decision)
+	l.handleJoinLinkWithVoiceDecision(s, proximity.RoomDecisionUndecided, true)
 }
 
-func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision proximity.RoomDecision) {
+func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision proximity.RoomDecision, allowDiscordFallback bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return
@@ -351,7 +386,7 @@ func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision prox
 		}
 	})
 	if strings.HasPrefix(s, "mod-of-us://") {
-		l.handleJoinGameURIWithVoiceDecision(s, presetDecision)
+		l.handleJoinGameURIWithVoiceDecision(s, presetDecision, allowDiscordFallback)
 		return
 	}
 	uri, err := url.Parse(s)
@@ -377,7 +412,7 @@ func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision prox
 		SessionID:  sessionID,
 		ServerBase: l.state.Rest.ServerBaseURL(),
 	}
-	l.handleGameLinkWithVoiceDecision(gameLink, presetDecision)
+	l.handleGameLinkWithVoiceDecision(gameLink, presetDecision, allowDiscordFallback)
 }
 
 func (l *Launcher) getDiscordUserName(userID uint64) string {
@@ -484,12 +519,12 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 
 			client := l.state.Core.DiscordService.Client()
 			if client != nil {
-				l.setPendingAcceptVoiceDecision(decision)
+				l.setPendingAcceptVoiceDecision(partyID, decision)
 				client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
 					defer clonedInvite.Drop()
-					l.clearPendingAcceptVoiceDecision()
+					l.clearPendingAcceptVoiceDecision(partyID)
 					if result.Successful() && secret != "" {
-						l.handleJoinLinkWithVoiceDecision(secret, decision)
+						l.handleJoinLinkWithVoiceDecision(secret, decision, false)
 					}
 				})
 			} else {
@@ -540,12 +575,12 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 					}
 					client := l.state.Core.DiscordService.Client()
 					if client != nil {
-						l.setPendingAcceptVoiceDecision(decision)
+						l.setPendingAcceptVoiceDecision(partyID, decision)
 						client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
 							defer clonedInvite.Drop()
-							l.clearPendingAcceptVoiceDecision()
+							l.clearPendingAcceptVoiceDecision(partyID)
 							if result.Successful() && secret != "" {
-								l.handleJoinLinkWithVoiceDecision(secret, decision)
+								l.handleJoinLinkWithVoiceDecision(secret, decision, false)
 							}
 						})
 					} else {
@@ -1991,10 +2026,10 @@ func (l *Launcher) joinGameErrorMessage(errorType string) string {
 }
 
 func (l *Launcher) handleJoinGameURI(sharedURI string) {
-	l.handleJoinGameURIWithVoiceDecision(sharedURI, proximity.RoomDecisionUndecided)
+	l.handleJoinGameURIWithVoiceDecision(sharedURI, proximity.RoomDecisionUndecided, false)
 }
 
-func (l *Launcher) handleJoinGameURIWithVoiceDecision(sharedURI string, presetDecision proximity.RoomDecision) {
+func (l *Launcher) handleJoinGameURIWithVoiceDecision(sharedURI string, presetDecision proximity.RoomDecision, allowDiscordFallback bool) {
 	joinURI, err := l.state.Core.ParseJoinGameURI(sharedURI)
 	if err != nil {
 		uicommon.Alert(
@@ -2013,10 +2048,10 @@ func (l *Launcher) handleJoinGameURIWithVoiceDecision(sharedURI string, presetDe
 		l.state.ShowErrorDialog(errors.New(errMsg))
 		return
 	}
-	l.handleGameLinkWithVoiceDecision(joinURI, presetDecision)
+	l.handleGameLinkWithVoiceDecision(joinURI, presetDecision, allowDiscordFallback)
 }
 
-func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, presetDecision proximity.RoomDecision) {
+func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, presetDecision proximity.RoomDecision, allowDiscordFallback bool) {
 	if joinURI == nil || strings.TrimSpace(joinURI.SessionID) == "" {
 		return
 	}
@@ -2024,6 +2059,7 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 	if !l.tryStartJoinSession(joinURI.SessionID) {
 		return
 	}
+	attemptGen := l.currentJoinAttemptGen()
 
 	fyne.Do(func() {
 		if l.state.ShowWindow != nil {
@@ -2158,11 +2194,26 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 				}
 			}
 
+			if presetDecision == proximity.RoomDecisionUndecided && allowDiscordFallback && joinInfo != nil {
+				lobbyHash := discord.ComputeLobbyHashHex(joinInfo.MatchMakerIp, int(joinInfo.MatchMakerPort), joinInfo.LobbyCode)
+				presetDecision = l.consumePendingAcceptVoiceDecision(lobbyHash)
+				if presetDecision == proximity.RoomDecisionUndecided && l.state != nil && l.state.Core != nil && l.state.Core.DiscordService != nil {
+					if found, joinVC := l.state.Core.DiscordService.ConsumeSentJoinRequestWithVoiceByLobbyHash(lobbyHash); found {
+						if joinVC {
+							presetDecision = proximity.RoomDecisionAccepted
+						} else {
+							presetDecision = proximity.RoomDecisionDeclined
+						}
+					}
+				}
+			}
+
 			if presetDecision != proximity.RoomDecisionUndecided {
 				proceedJoin(presetDecision)
 				return
 			}
-			if joinInfo != nil && joinInfo.VoiceEnabled {
+			sameVoiceServer := l.state != nil && l.state.Rest != nil && sameAPIServerBase(joinURI.ServerBase, l.state.Rest.ServerBaseURL())
+			if joinInfo != nil && joinInfo.VoiceEnabled && sameVoiceServer {
 				loggedIn := l.state.Core != nil && l.state.Core.DiscordService != nil && l.state.Core.DiscordService.IsLoggedIn()
 				msgText := lang.LocalizeKey("voice.join_prompt.message", "Proximity voice chat is enabled in this room. Join voice chat when entering?")
 				if !loggedIn {
@@ -2181,6 +2232,9 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 					if modal != nil {
 						modal.Hide()
 					}
+					if l.currentJoinAttemptGen() != attemptGen {
+						return
+					}
 					proceedJoin(proximity.RoomDecisionDeclined)
 				})
 				var primaryBtn fyne.CanvasObject
@@ -2188,6 +2242,9 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 					btn := widget.NewButton(lang.LocalizeKey("voice.join_prompt.with_vc", "Join with VC"), func() {
 						if modal != nil {
 							modal.Hide()
+						}
+						if l.currentJoinAttemptGen() != attemptGen {
+							return
 						}
 						proceedJoin(proximity.RoomDecisionAccepted)
 					})
@@ -2198,8 +2255,14 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 						if modal != nil {
 							modal.Hide()
 						}
+						if l.currentJoinAttemptGen() != attemptGen {
+							return
+						}
 						uicommon.StartDiscordAccountLinking(l.state, func() {
 							fyne.Do(func() {
+								if l.currentJoinAttemptGen() != attemptGen {
+									return
+								}
 								proceedJoin(proximity.RoomDecisionAccepted)
 							})
 						})

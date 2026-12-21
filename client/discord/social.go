@@ -135,6 +135,17 @@ func ComputeLobbyHashHex(matchMakerIP string, matchMakerPort int, lobbyCode stri
 	return hex.EncodeToString(sum[:])
 }
 
+// ExtractLobbyHashFromPartyID extracts the trailing lobby hash segment from a Rich Presence party ID
+// formatted as "<gamestate>/<sha256hex>".
+func ExtractLobbyHashFromPartyID(partyID string) string {
+	trimmed := strings.TrimSpace(partyID)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "/")
+	return strings.ToLower(strings.TrimSpace(parts[len(parts)-1]))
+}
+
 func (s *DiscordService) GetRelationshipsSnapshot(myLobbyHash, myShareURL string) (RelationshipsSnapshot, error) {
 	var snap RelationshipsSnapshot
 	if !s.IsLoggedIn() || s.client == nil {

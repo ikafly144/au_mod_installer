@@ -125,27 +125,54 @@ func TestSentJoinRequestTracking(t *testing.T) {
 	found, _ = service.ConsumeSentJoinRequestWithVoiceForInvite(userID, "party-abc")
 	assert.False(t, found)
 
-	// Prefer senderID match over partyID
+	// Prefer senderID match over partyID when party matches or is empty
 	service.RecordSentJoinRequestWithVoiceAndParty(userID, "party-shared", false)
 	service.RecordSentJoinRequestWithVoiceAndParty(userID+1, "party-shared", true)
 	found, joinVC = service.ConsumeSentJoinRequestWithVoiceForInvite(userID, "party-shared")
 	assert.True(t, found)
 	assert.False(t, joinVC)
 
-	// Latest unexpired record
-	service.sentJoinRequestsMu.Lock()
-	service.sentJoinRequests = map[uint64]sentJoinRequestRecord{
-		1: {sentAt: time.Now().Add(-5 * time.Second), joinVC: false, partyID: "p1"},
-		2: {sentAt: time.Now().Add(-1 * time.Second), joinVC: true, partyID: "p2"},
-	}
-	service.sentJoinRequestsMu.Unlock()
-	found, joinVC = service.ConsumeLatestSentJoinRequestWithVoice()
+	// Do NOT consume senderID record when both saved and invite partyID are non-empty and differ
+	service.RecordSentJoinRequestWithVoiceAndParty(userID, "party-p", true)
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceForInvite(userID, "party-q")
+	assert.False(t, found)
+	assert.False(t, joinVC)
+	// Original record remains intact and matches when party-p arrives
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceForInvite(userID, "party-p")
 	assert.True(t, found)
 	assert.True(t, joinVC)
-	found, joinVC = service.ConsumeLatestSentJoinRequestWithVoice()
+
+	// Empty saved or invite partyID still matches by senderID
+	service.RecordSentJoinRequestWithVoiceAndParty(userID, "party-p", true)
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceForInvite(userID, "")
+	assert.True(t, found)
+	assert.True(t, joinVC)
+	service.RecordSentJoinRequestWithVoiceAndParty(userID, "", false)
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceForInvite(userID, "party-q")
 	assert.True(t, found)
 	assert.False(t, joinVC)
-	found, _ = service.ConsumeLatestSentJoinRequestWithVoice()
+
+	// Match strictly by lobby hash (case-insensitive) and leave other entries untouched
+	service.sentJoinRequestsMu.Lock()
+	service.sentJoinRequests = map[uint64]sentJoinRequestRecord{
+		1: {sentAt: time.Now().Add(-5 * time.Second), joinVC: false, partyID: "joined/AbCdEf12"},
+		2: {sentAt: time.Now().Add(-1 * time.Second), joinVC: true, partyID: "joined/99998888"},
+	}
+	service.sentJoinRequestsMu.Unlock()
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceByLobbyHash("")
+	assert.False(t, found)
+	assert.False(t, joinVC)
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceByLobbyHash("nonexistent")
+	assert.False(t, found)
+	assert.False(t, joinVC)
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceByLobbyHash("abcdef12")
+	assert.True(t, found)
+	assert.False(t, joinVC)
+	// Other entry remains untouched
+	found, joinVC = service.ConsumeSentJoinRequestWithVoiceByLobbyHash("99998888")
+	assert.True(t, found)
+	assert.True(t, joinVC)
+	found, _ = service.ConsumeSentJoinRequestWithVoiceByLobbyHash("99998888")
 	assert.False(t, found)
 
 	// Expired records are ignored and purged by both methods
@@ -159,10 +186,10 @@ func TestSentJoinRequestTracking(t *testing.T) {
 	service.sentJoinRequestsMu.Lock()
 	assert.Empty(t, service.sentJoinRequests)
 	service.sentJoinRequests = map[uint64]sentJoinRequestRecord{
-		11: {sentAt: time.Now().Add(-joinRequestTTL - time.Second), joinVC: true, partyID: "expired-p2"},
+		11: {sentAt: time.Now().Add(-joinRequestTTL - time.Second), joinVC: true, partyID: "joined/expiredhash"},
 	}
 	service.sentJoinRequestsMu.Unlock()
-	found, _ = service.ConsumeLatestSentJoinRequestWithVoice()
+	found, _ = service.ConsumeSentJoinRequestWithVoiceByLobbyHash("expiredhash")
 	assert.False(t, found)
 	service.sentJoinRequestsMu.Lock()
 	assert.Empty(t, service.sentJoinRequests)

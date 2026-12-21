@@ -787,3 +787,73 @@ func TestRouter_AbsoluteURL_RespectsTrustedProxiesAndScheme(t *testing.T) {
 		assert.True(t, strings.HasPrefix(rs.URL, tc.want))
 	}
 }
+
+func TestRouter_SharedGamePerIPCapAndRateLimitAcrossPools(t *testing.T) {
+	srv := service.NewModService(nil)
+	defer srv.Close()
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1,v2")
+
+	postFromIP := func(path, remoteAddr, lobbyCode string, payload []byte) *httptest.ResponseRecorder {
+		b := &bytes.Buffer{}
+		w := multipart.NewWriter(b)
+		require.NoError(t, w.WriteField("lobby_code", lobbyCode))
+		p, err := w.CreateFormFile("aupack", "test.aupack")
+		require.NoError(t, err)
+		_, err = p.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		req := httptest.NewRequest(http.MethodPost, path, b)
+		req.RemoteAddr = remoteAddr
+		req.Host = "example.com"
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// IP1 creates on v1; IP2 creates on v1.
+	ip1V1Rec := postFromIP("/api/v1/share_game", "198.51.100.1:1000", "CODE1A", []byte("pack-1"))
+	require.Equal(t, http.StatusOK, ip1V1Rec.Code)
+	var ip1V1 restcommon.ShareGameResponse
+	require.NoError(t, json.Unmarshal(ip1V1Rec.Body.Bytes(), &ip1V1))
+
+	ip2V1Rec := postFromIP("/api/v1/share_game", "198.51.100.2:1000", "CODE2A", []byte("pack-2"))
+	require.Equal(t, http.StatusOK, ip2V1Rec.Code)
+	var ip2V1 restcommon.ShareGameResponse
+	require.NoError(t, json.Unmarshal(ip2V1Rec.Body.Bytes(), &ip2V1))
+
+	// IP1 creating on v2 evicts IP1's v1 session (shared per-IP cap across pools),
+	// while IP2's v1 session remains active and isolated from v2.
+	ip1V2Rec := postFromIP("/api/v2/share_game", "198.51.100.1:1000", "CODE1B", []byte("pack-3"))
+	require.Equal(t, http.StatusOK, ip1V2Rec.Code)
+	var ip1V2 restcommon.ShareGameResponse
+	require.NoError(t, json.Unmarshal(ip1V2Rec.Body.Bytes(), &ip1V2))
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/join_game?session_id="+ip1V1.SessionID+"&download=1", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code, "IP1 v1 session must be evicted when IP1 creates a v2 session")
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/join_game?session_id="+ip1V2.SessionID+"&download=1", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/join_game?session_id="+ip2V1.SessionID+"&download=1", nil))
+	assert.Equal(t, http.StatusOK, rec.Code, "IP2 v1 session must remain unaffected")
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/join_game?session_id="+ip2V1.SessionID+"&download=1", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code, "IP2 v1 session must remain isolated from v2")
+
+	// Rate limit is shared across v1 and v2 for the same IP (2 already used above; 8 more succeed, 11th -> 429).
+	for i := 0; i < 8; i++ {
+		path := "/api/v1/share_game"
+		if i%2 == 1 {
+			path = "/api/v2/share_game"
+		}
+		r := postFromIP(path, "198.51.100.1:1000", fmt.Sprintf("RATE%02d", i), []byte("pack-r"))
+		require.Equal(t, http.StatusOK, r.Code, "request %d", i+3)
+	}
+	limited := postFromIP("/api/v2/share_game", "198.51.100.1:1000", "RATE99", []byte("pack-r"))
+	assert.Equal(t, http.StatusTooManyRequests, limited.Code)
+}

@@ -72,6 +72,16 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 	doJoin := func() {
 		s.lobbyOpMu.Lock()
 		defer s.lobbyOpMu.Unlock()
+		s.signInMu.Lock()
+		joinAuthGen := s.authGen
+		stillLoggedIn := s.loggedIn && s.clientReady
+		s.signInMu.Unlock()
+		if !stillLoggedIn {
+			if cb != nil {
+				cb(0, proximity.ErrNotLoggedIn)
+			}
+			return
+		}
 		s.lobbyMu.Lock()
 		if s.joiningSecrets == nil {
 			s.joiningSecrets = make(map[string]int)
@@ -80,6 +90,21 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 		s.lobbyMu.Unlock()
 
 		s.createOrJoinSDKOrInjectedLobby(secret, lobbyMeta, memberMeta, func(lobbyID uint64, err error) {
+			s.signInMu.Lock()
+			sameAuth := s.authGen == joinAuthGen
+			s.signInMu.Unlock()
+			if !sameAuth {
+				if err != nil {
+					if cb != nil {
+						cb(0, err)
+					}
+					return
+				}
+				if cb != nil {
+					cb(0, proximity.ErrNotLoggedIn)
+				}
+				return
+			}
 			if err != nil {
 				slog.Warn("Failed to create/join proximity Discord lobby", "error", err)
 				type resumeEntry struct {

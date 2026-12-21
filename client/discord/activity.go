@@ -255,11 +255,13 @@ func (s *DiscordService) ConsumeSentJoinRequestWithVoiceForInvite(senderID uint6
 			delete(s.sentJoinRequests, id)
 		}
 	}
-	if rec, ok := s.sentJoinRequests[senderID]; ok {
-		delete(s.sentJoinRequests, senderID)
-		return true, rec.joinVC
-	}
 	trimmedParty := strings.TrimSpace(partyID)
+	if rec, ok := s.sentJoinRequests[senderID]; ok {
+		if rec.partyID == "" || trimmedParty == "" || rec.partyID == trimmedParty {
+			delete(s.sentJoinRequests, senderID)
+			return true, rec.joinVC
+		}
+	}
 	if trimmedParty == "" {
 		return false, false
 	}
@@ -280,32 +282,36 @@ func (s *DiscordService) ConsumeSentJoinRequestWithVoiceForInvite(senderID uint6
 	return true, matchedRec.joinVC
 }
 
-func (s *DiscordService) ConsumeLatestSentJoinRequestWithVoice() (bool, bool) {
+func (s *DiscordService) ConsumeSentJoinRequestWithVoiceByLobbyHash(lobbyHash string) (bool, bool) {
+	targetHash := strings.ToLower(strings.TrimSpace(lobbyHash))
+	if targetHash == "" {
+		return false, false
+	}
 	s.sentJoinRequestsMu.Lock()
 	defer s.sentJoinRequestsMu.Unlock()
 	if s.sentJoinRequests == nil {
 		return false, false
 	}
 	now := time.Now()
-	var latestID uint64
-	var latestRec sentJoinRequestRecord
+	var matchedID uint64
+	var matchedRec sentJoinRequestRecord
 	found := false
 	for id, rec := range s.sentJoinRequests {
 		if now.Sub(rec.sentAt) > joinRequestTTL {
 			delete(s.sentJoinRequests, id)
 			continue
 		}
-		if !found || rec.sentAt.After(latestRec.sentAt) {
-			latestID = id
-			latestRec = rec
+		if ExtractLobbyHashFromPartyID(rec.partyID) == targetHash && (!found || rec.sentAt.After(matchedRec.sentAt)) {
+			matchedID = id
+			matchedRec = rec
 			found = true
 		}
 	}
 	if !found {
 		return false, false
 	}
-	delete(s.sentJoinRequests, latestID)
-	return true, latestRec.joinVC
+	delete(s.sentJoinRequests, matchedID)
+	return true, matchedRec.joinVC
 }
 
 func (s *DiscordService) SendActivityJoinRequest(userId uint64, callback func(error)) {

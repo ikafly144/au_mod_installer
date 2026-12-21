@@ -83,6 +83,14 @@ type RoomVoiceSubscription struct {
 	Unsubscribe func()
 }
 
+// roomVoiceManager coordinates ephemeral per-room proximity VC signaling state.
+//
+// Trust boundary: Among Us game servers are external, so this server cannot
+// cryptographically attest that a caller owns the claimed in-game client_id.
+// Session isolation relies on roomKey secrecy, (client IP, joinNonce) binding,
+// the 90s session TTL, and host-claim authorization. Stronger identity
+// attestation (e.g. host-signed join tickets or Discord identity verification)
+// is intentionally deferred to a future PR.
 type roomVoiceManager struct {
 	mu                sync.Mutex
 	now               func() time.Time

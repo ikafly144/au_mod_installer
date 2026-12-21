@@ -3665,8 +3665,15 @@ func TestControllerStaleJoinUnavailableDoesNotClobberNewBackendOrRoom(t *testing
 		defer ctrl.Close()
 
 		ctrl.SetRoomVoiceBackend(oldRV)
+		joinDone := make(chan struct{}, 1)
 		roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "UNAVAIL1")
 		ctrl.mu.Lock()
+		ctrl.onRoomVoiceJoinDone = func() {
+			select {
+			case joinDone <- struct{}{}:
+			default:
+			}
+		}
 		ctrl.roomStateGen = 1
 		ctrl.roomKey = roomKey
 		ctrl.mu.Unlock()
@@ -3686,12 +3693,11 @@ func TestControllerStaleJoinUnavailableDoesNotClobberNewBackendOrRoom(t *testing
 		ctrl.mu.Unlock()
 
 		oldRV.joinRelease <- ErrRoomVoiceUnavailable
-		require.Eventually(t, func() bool {
-			ctrl.mu.Lock()
-			defer ctrl.mu.Unlock()
-			return !ctrl.roomSessionUnavailable && ctrl.roomJoinNonce == "nonce-new"
-		}, time.Second, 10*time.Millisecond)
-		time.Sleep(40 * time.Millisecond)
+		select {
+		case <-joinDone:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for stale join completion")
+		}
 
 		ctrl.mu.Lock()
 		assert.False(t, ctrl.roomSessionUnavailable, "stale backend unavailable must not disable new backend")
@@ -3714,7 +3720,14 @@ func TestControllerStaleJoinUnavailableDoesNotClobberNewBackendOrRoom(t *testing
 		defer ctrl.Close()
 
 		ctrl.SetRoomVoiceBackend(rv)
+		joinDone := make(chan struct{}, 1)
 		ctrl.mu.Lock()
+		ctrl.onRoomVoiceJoinDone = func() {
+			select {
+			case joinDone <- struct{}{}:
+			default:
+			}
+		}
 		ctrl.roomStateGen = 1
 		ctrl.roomKey = "ROOMA"
 		ctrl.mu.Unlock()
@@ -3733,7 +3746,11 @@ func TestControllerStaleJoinUnavailableDoesNotClobberNewBackendOrRoom(t *testing
 		ctrl.mu.Unlock()
 
 		rv.joinRelease <- ErrRoomVoiceUnavailable
-		time.Sleep(40 * time.Millisecond)
+		select {
+		case <-joinDone:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for stale join completion")
+		}
 
 		ctrl.mu.Lock()
 		assert.False(t, ctrl.roomSessionUnavailable, "old room unavailable must not disable new room")
@@ -4021,4 +4038,65 @@ func TestControllerPresetGuestVoiceDecision(t *testing.T) {
 		assert.Equal(t, RoomDecisionUndecided, dec)
 		assert.False(t, exists)
 	})
+}
+
+func TestControllerSetPresetGuestVoiceDecisionUsesCurrentHostState(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	roomBKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "HOSTB1")
+	now := time.Now()
+	ctrl.mu.Lock()
+	ctrl.isLocalHost = true // stale cached value from a previous room where user was host
+	ctrl.roomKey = roomBKey
+	ctrl.lastSnapshot = &GameSnapshot{
+		Version: 2, Connected: true, LobbyCode: "HOSTB1", ServerIP: "10.0.0.1", ServerPort: 22023,
+		Phase: PhaseLobby, HostClientID: 1, LocalClientID: 2, LocalPlayerID: 1,
+	}
+	ctrl.lastSnapshotAt = now
+	ctrl.mu.Unlock()
+
+	ctrl.SetPresetGuestVoiceDecision(roomBKey, RoomDecisionAccepted)
+
+	ctrl.mu.Lock()
+	dec := ctrl.guestDecision
+	optedIn := ctrl.userOptedIn
+	_, deferred := ctrl.presetGuestDecisions[roomBKey]
+	ctrl.mu.Unlock()
+	assert.Equal(t, RoomDecisionAccepted, dec)
+	assert.True(t, optedIn)
+	assert.False(t, deferred, "guest decision should apply immediately when current snapshot is non-host")
+}
+
+func TestControllerUnresolvedHostIDDoesNotLatchWasNonHostInRoom(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	rv := newMockRoomVoiceBackend()
+	ctrl := NewController(lobby, voice)
+	ctrl.SetRoomVoiceBackend(rv)
+	ctrl.SetHostDefaultConfig(true, true)
+	defer ctrl.Close()
+
+	// Feed a v2 snapshot where LocalClientID is set but HostClientID is not yet resolved (0).
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version: 2, Connected: true, LobbyCode: "HOSTID", ServerIP: "10.0.0.1", ServerPort: 22023,
+		Phase: PhaseLobby, HostClientID: 0, LocalClientID: 1, LocalPlayerID: 0,
+	})
+	time.Sleep(80 * time.Millisecond)
+	ctrl.mu.Lock()
+	assert.False(t, ctrl.wasNonHostInRoom, "unresolved HostClientID must not latch wasNonHostInRoom")
+	ctrl.mu.Unlock()
+
+	// Once HostClientID resolves to the local client, host default auto-enable must still fire.
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version: 2, Connected: true, LobbyCode: "HOSTID", ServerIP: "10.0.0.1", ServerPort: 22023,
+		Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+	})
+	require.Eventually(t, func() bool {
+		vs := ctrl.SnapshotViewState()
+		return vs.RoomVCEnabled && vs.UserOptedIn
+	}, 2*time.Second, 20*time.Millisecond)
 }

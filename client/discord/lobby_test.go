@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/ikafly144/au_mod_installer/client/proximity"
 )
 
 func TestLeaveOrphanLobbyWithRetry_SucceedsAfterTransientFailures(t *testing.T) {
@@ -89,6 +91,7 @@ func TestOrphanCleanupResumesWhenSubsequentJoinFails(t *testing.T) {
 		fail     = true
 	)
 	joinStarted := make(chan func(lobbyID uint64, err error), 1)
+	firstLeaveCb := make(chan func(error), 1)
 	ds := &DiscordService{
 		loggedIn:              true,
 		clientReady:           true,
@@ -101,8 +104,13 @@ func TestOrphanCleanupResumesWhenSubsequentJoinFails(t *testing.T) {
 		leaveLobbyFn: func(lobbyID uint64, cb func(err error)) {
 			mu.Lock()
 			attempts++
+			n := attempts
 			shouldFail := fail
 			mu.Unlock()
+			if n == 1 {
+				firstLeaveCb <- cb
+				return
+			}
 			if shouldFail {
 				cb(errors.New("transient leave error"))
 				return
@@ -112,18 +120,16 @@ func TestOrphanCleanupResumesWhenSubsequentJoinFails(t *testing.T) {
 	}
 
 	ds.leaveOrphanLobbyWithRetry(777, "secret-a", 3)
-	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return attempts == 1
-	}, time.Second, 5*time.Millisecond)
+	completeFirstLeave := <-firstLeaveCb
 
-	// Start a subsequent join for the same secret while the retry backoff is pending.
+	// Start a subsequent join for the same secret BEFORE triggering retry backoff so
+	// joiningSecrets["secret-a"] is guaranteed active when retry executes.
 	joinErrCh := make(chan error, 1)
 	ds.CreateOrJoinProximityLobby("secret-a", nil, nil, func(_ uint64, err error) {
 		joinErrCh <- err
 	})
 	completeJoin := <-joinStarted
+	completeFirstLeave(errors.New("transient leave error"))
 
 	// While join is in flight, retry must pause instead of leaving the lobby.
 	time.Sleep(70 * time.Millisecond)
@@ -204,4 +210,43 @@ func TestOrphanCleanupDeferredDuringInFlightJoinAndClearedOnSuccess(t *testing.T
 	mu.Lock()
 	assert.Zero(t, attempts)
 	mu.Unlock()
+}
+
+func TestStalePreLogoutJoinCallbackDoesNotDecrementNewJoiningSecret(t *testing.T) {
+	joinStarted := make(chan func(lobbyID uint64, err error), 1)
+	ds := &DiscordService{
+		loggedIn:              true,
+		clientReady:           true,
+		authGen:               1,
+		pendingCleanupLobbies: make(map[uint64]pendingOrphanLobbyCleanup),
+		joiningSecrets:        make(map[string]int),
+		createOrJoinLobbyFn: func(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
+			joinStarted <- cb
+		},
+	}
+
+	errCh := make(chan error, 1)
+	ds.CreateOrJoinProximityLobby("secret-x", nil, nil, func(_ uint64, err error) {
+		errCh <- err
+	})
+	staleComplete := <-joinStarted
+
+	// Simulate logout clearing joiningSecrets and advancing authGen, followed by a new login + join.
+	ds.signInMu.Lock()
+	ds.authGen++
+	ds.signInMu.Unlock()
+	ds.lobbyMu.Lock()
+	clear(ds.joiningSecrets)
+	ds.joiningSecrets["secret-x"] = 1
+	ds.lobbyMu.Unlock()
+
+	staleComplete(999, nil)
+	require.ErrorIs(t, <-errCh, proximity.ErrNotLoggedIn)
+
+	ds.lobbyMu.RLock()
+	count := ds.joiningSecrets["secret-x"]
+	active := ds.activeLobbyID
+	ds.lobbyMu.RUnlock()
+	assert.Equal(t, 1, count, "stale pre-logout join callback must not decrement new session joiningSecrets")
+	assert.Zero(t, active, "stale pre-logout join callback must not overwrite activeLobbyID")
 }

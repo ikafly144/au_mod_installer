@@ -14,34 +14,26 @@ const (
 )
 
 type ModService struct {
-	repo       repository.ModRepository
-	shareGames map[RoomPool]*shareGameManager
-	roomVoice  *roomVoiceManager
+	repo      repository.ModRepository
+	shareGame *shareGameManager
+	roomVoice *roomVoiceManager
 }
 
 func NewModService(repo repository.ModRepository) *ModService {
 	rv := newRoomVoiceManager()
 	rv.startReaper()
 	return &ModService{
-		repo: repo,
-		shareGames: map[RoomPool]*shareGameManager{
-			RoomPoolV1: newShareGameManager(),
-			RoomPoolV2: newShareGameManager(),
-		},
+		repo:      repo,
+		shareGame: newShareGameManager(),
 		roomVoice: rv,
 	}
 }
 
-func (s *ModService) shareGamePool(pool RoomPool) *shareGameManager {
-	if s.shareGames != nil {
-		if m, ok := s.shareGames[pool]; ok && m != nil {
-			return m
-		}
-		if m, ok := s.shareGames[RoomPoolV2]; ok && m != nil {
-			return m
-		}
+func normalizeRoomPool(pool RoomPool) RoomPool {
+	if pool == RoomPoolV1 {
+		return RoomPoolV1
 	}
-	return newShareGameManager()
+	return RoomPoolV2
 }
 
 func (s *ModService) Close() {
@@ -73,23 +65,24 @@ func (s *ModService) GetModVersionDetails(modID, versionID string) (*model.ModVe
 }
 
 func (s *ModService) CreateSharedGame(pool RoomPool, ip string, req restcommon.ShareGameRequest) (*restcommon.ShareGameResponse, error) {
-	return s.shareGamePool(pool).create(ip, req)
+	return s.shareGame.create(normalizeRoomPool(pool), ip, req)
 }
 
 func (s *ModService) DeleteSharedGame(pool RoomPool, sessionID, hostKey string) error {
-	return s.shareGamePool(pool).delete(sessionID, hostKey)
+	return s.shareGame.delete(normalizeRoomPool(pool), sessionID, hostKey)
 }
 
 func (s *ModService) UpdateSharedGameExpiration(pool RoomPool, sessionID, hostKey string) (*restcommon.ShareGameResponse, error) {
-	return s.shareGamePool(pool).updateExpiration(sessionID, hostKey)
+	return s.shareGame.updateExpiration(normalizeRoomPool(pool), sessionID, hostKey)
 }
 
 func (s *ModService) GetJoinGameDownload(pool RoomPool, sessionID string) (*restcommon.JoinGameDownloadResponse, error) {
-	rs, err := s.shareGamePool(pool).getDownload(sessionID)
+	p := normalizeRoomPool(pool)
+	rs, err := s.shareGame.getDownload(p, sessionID)
 	if err != nil {
 		return nil, err
 	}
-	if rs != nil && pool == RoomPoolV2 && s.roomVoice != nil {
+	if rs != nil && p == RoomPoolV2 && s.roomVoice != nil {
 		roomKey := restcommon.ComputeRoomVoiceKey(
 			rs.Room.MatchMakerIp,
 			int(rs.Room.MatchMakerPort),
@@ -103,7 +96,7 @@ func (s *ModService) GetJoinGameDownload(pool RoomPool, sessionID string) (*rest
 }
 
 func (s *ModService) GetJoinGameMeta(pool RoomPool, sessionID string) (*restcommon.RoomInfo, error) {
-	session, err := s.shareGamePool(pool).getSessionMeta(sessionID)
+	session, err := s.shareGame.getSessionMeta(normalizeRoomPool(pool), sessionID)
 	if err != nil {
 		return nil, err
 	}

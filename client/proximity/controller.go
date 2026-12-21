@@ -113,6 +113,7 @@ type Controller struct {
 	lastRoomVCSyncErr          bool
 	roomCallEpochFloor         uint64
 	roomVoiceGen               uint64
+	onRoomVoiceJoinDone        func()
 	pendingStaleLeaves         map[staleRoomSessionKey]int
 	staleLeaveRetryDelay       time.Duration
 
@@ -512,7 +513,7 @@ func (c *Controller) SetPresetGuestVoiceDecision(roomKey string, decision RoomDe
 		}
 		delete(c.presetGuestDecisions, oldestKey)
 	}
-	if c.roomKey == roomKey && !c.isLocalHost {
+	if c.roomKey == roomKey && !c.isLocalHostLocked(now) {
 		secret := c.currentSecret
 		switch decision {
 		case RoomDecisionAccepted:
@@ -1304,9 +1305,15 @@ func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostCli
 	c.roomSessionJoinInFlight = true
 	c.roomSessionJoiningClientID = clientID
 	c.roomSessionNextAttemptAt = time.Now().Add(roomSessionRetryInterval)
+	onDone := c.onRoomVoiceJoinDone
 	c.mu.Unlock()
 
 	go func() {
+		defer func() {
+			if onDone != nil {
+				onDone()
+			}
+		}()
 		state, err := backend.JoinRoomVoiceSession(roomKey, clientID, hostClientID, joinNonce)
 		var shouldLeave, notify, wake bool
 		var staleToken string
@@ -2345,7 +2352,7 @@ func (c *Controller) desiredRoomSessionLocked(now time.Time) (roomKey, secret st
 		secret = ComputeLobbySecret(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
 		isHost = s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
 		memberMeta = encodeLocalMemberMetaWithVersion(s, c.launcherVersion)
-		hasReadyIDs = s.LocalClientID > 0 && s.LocalPlayerID >= 0
+		hasReadyIDs = s.LocalClientID > 0 && s.HostClientID > 0 && s.LocalPlayerID >= 0
 		if isHost && lobbyReady {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				lobbyMeta = attachLobbyLauncherVersion(EncodeLobbyMetadata(c.defaultCfg, uid), c.launcherVersion)
@@ -2361,7 +2368,7 @@ func (c *Controller) desiredRoomSessionLocked(now time.Time) (roomKey, secret st
 		secret = ComputeLobbySecret(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
 		isHost = s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
 		memberMeta = encodeLocalMemberMetaWithVersion(s, c.launcherVersion)
-		hasReadyIDs = s.LocalClientID > 0 && s.LocalPlayerID >= 0
+		hasReadyIDs = s.LocalClientID > 0 && s.HostClientID > 0 && s.LocalPlayerID >= 0
 		if isHost && lobbyReady {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				lobbyMeta = attachLobbyLauncherVersion(EncodeLobbyMetadata(c.defaultCfg, uid), c.launcherVersion)
