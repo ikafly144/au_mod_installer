@@ -1,12 +1,14 @@
 package rest
 
 import (
+	"context"
 	"encoding/json/v2"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -163,4 +165,37 @@ func TestClientImpl_RoomVoice(t *testing.T) {
 	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
 	_, err = fc.SetRoomVoiceState(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
+}
+
+func TestClientImpl_RoomVoice_TimeoutOnHangingBody(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"room_key":`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-release
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	client := NewClient(server.URL)
+	client.roomVoiceTimeout = 100 * time.Millisecond
+	roomKey := strings.Repeat("d", 64)
+
+	start := time.Now()
+	_, err := client.GetRoomVoiceState(roomKey)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 2*time.Second)
+
+	start = time.Now()
+	_, err = client.SetRoomVoiceState(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 2*time.Second)
 }

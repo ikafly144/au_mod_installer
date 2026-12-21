@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	roomVoiceTTL          = 1 * time.Hour
+	roomVoiceTTL          = 15 * time.Minute
 	roomVoiceRateWindow   = 10 * time.Minute
 	roomVoiceMaxPerWindow = 30
 )
@@ -49,6 +49,19 @@ func isValidRoomKey(key string) bool {
 	for i := 0; i < len(key); i++ {
 		c := key[i]
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidHostKey(key string) bool {
+	if len(key) < 16 || len(key) > 128 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '-' && c != '_' {
 			return false
 		}
 	}
@@ -127,9 +140,17 @@ func (m *roomVoiceManager) set(ip string, req restcommon.SetRoomVoiceStateReques
 		}, nil
 	}
 
-	newHostKey, err := randomURLToken(32)
-	if err != nil {
-		return nil, err
+	newHostKey := hostKey
+	if newHostKey != "" {
+		if !isValidHostKey(newHostKey) {
+			return nil, ErrRoomVoiceInvalidKey
+		}
+	} else {
+		var err error
+		newHostKey, err = randomURLToken(32)
+		if err != nil {
+			return nil, err
+		}
 	}
 	entry := &roomVoiceEntry{
 		RoomKey:   key,

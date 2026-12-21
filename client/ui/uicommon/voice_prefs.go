@@ -2,9 +2,12 @@ package uicommon
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json/v2"
 	"log/slog"
 	"strconv"
+	"strings"
 
 	"fyne.io/fyne/v2"
 
@@ -281,8 +284,10 @@ func (s *State) InitVoiceSubsystem(ctx context.Context) {
 	s.ApplyVoicePreferences(vp)
 
 	if s.ProximitySimEnabled && s.Core != nil && s.Core.Proximity != nil {
+		simCode := generateSimulatorLobbyCode()
+		s.Core.Proximity.SetRoomVoiceBackend(nil)
 		s.Core.Proximity.SetHostRoomVoiceEnabled(true)
-		s.VoiceSim = proximity.NewSimulator("SIMVC1")
+		s.VoiceSim = proximity.NewSimulator(simCode)
 		s.VoiceSim.Start(ctx, s.Core.Proximity)
 	}
 
@@ -306,6 +311,14 @@ func (s *State) InitVoiceSubsystem(ctx context.Context) {
 			})
 		}()
 	}
+}
+
+func generateSimulatorLobbyCode() string {
+	var b [3]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "SIMVC1"
+	}
+	return "SIM" + strings.ToUpper(hex.EncodeToString(b[:]))
 }
 
 // ShutdownVoiceSubsystem stops hotkeys, simulator, and disconnects active Discord calls cleanly.

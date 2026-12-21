@@ -244,6 +244,7 @@ func audioClientCurrentPadding(client unsafe.Pointer) (uint32, error) {
 // and short output test chimes on dedicated COM-initialized OS threads.
 type Tester struct {
 	mu           sync.Mutex
+	toneOpMu     sync.Mutex
 	micCancel    context.CancelFunc
 	micDone      chan struct{}
 	toneCancel   context.CancelFunc
@@ -581,15 +582,22 @@ func (t *Tester) PlayTestTone(ctx context.Context, outputDeviceID string, output
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	t.toneOpMu.Lock()
 	if err := ctx.Err(); err != nil {
+		t.toneOpMu.Unlock()
 		return err
 	}
 	t.stopTestTone()
+	if err := ctx.Err(); err != nil {
+		t.toneOpMu.Unlock()
+		return err
+	}
 
 	volScale := outputVolPct / 100.0
 	pcm := GenerateTestChimePCM16(SampleRate, volScale)
 	totalFrames := len(pcm) / 2
 	if totalFrames == 0 {
+		t.toneOpMu.Unlock()
 		return nil
 	}
 
@@ -601,6 +609,7 @@ func (t *Tester) PlayTestTone(ctx context.Context, outputDeviceID string, output
 	t.toneCancel = cancel
 	t.toneDone = done
 	t.mu.Unlock()
+	t.toneOpMu.Unlock()
 
 	go func() {
 		var playErr error

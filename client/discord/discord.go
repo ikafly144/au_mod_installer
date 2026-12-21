@@ -137,6 +137,8 @@ type DiscordService struct {
 
 	idleActivity    *discord.Activity
 	currentActivity *discord.Activity
+	activityGen     uint64
+	activitySendMu  sync.Mutex
 	activityMu      sync.Mutex
 
 	queueMu sync.Mutex

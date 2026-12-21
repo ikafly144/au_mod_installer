@@ -29,7 +29,7 @@ $gameLibsVersion = $gameLibsRef.Version.Trim()
 if ([string]::IsNullOrWhiteSpace($LibsDir)) {
     $LibsDir = Join-Path ([System.IO.Path]::GetTempPath()) "lobby-utils-libs"
 } else {
-    $LibsDir = [System.IO.Path]::GetFullPath($LibsDir)
+    $LibsDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LibsDir)
 }
 $destFull = if ([System.IO.Path]::IsPathRooted($OutputPath)) {
     [System.IO.Path]::GetFullPath($OutputPath)

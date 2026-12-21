@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -267,4 +268,52 @@ func TestRouter_RoomVoice(t *testing.T) {
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+
+	// Spoofing X-Forwarded-For from the same untrusted RemoteAddr must NOT bypass rate limit.
+	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(disableBody))
+	req.RemoteAddr = "192.0.2.99:1234"
+	req.Header.Set("X-Forwarded-For", "203.0.113.200")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+}
+
+func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
+	srv := service.NewModService(nil)
+	handler := router(srv, staticVersionInfoProvider{}, "", "", "192.0.2.10")
+	roomKey := strings.Repeat("fedcba9876543210", 4)
+	body, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	require.NoError(t, err)
+
+	// Untrusted peer rotating X-Forwarded-For shares a single bucket and gets rate limited.
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
+		req.RemoteAddr = "198.51.100.5:1234"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+	}
+	spoofReq := httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
+	spoofReq.RemoteAddr = "198.51.100.5:1234"
+	spoofReq.Header.Set("X-Forwarded-For", "203.0.113.250")
+	spoofRec := httptest.NewRecorder()
+	handler.ServeHTTP(spoofRec, spoofReq)
+	assert.Equal(t, http.StatusTooManyRequests, spoofRec.Code)
+
+	// Trusted proxy separates buckets by X-Forwarded-For client IP.
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
+		req.RemoteAddr = "192.0.2.10:1234"
+		req.Header.Set("X-Forwarded-For", "203.0.113.50")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+	}
+	otherClientReq := httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
+	otherClientReq.RemoteAddr = "192.0.2.10:1234"
+	otherClientReq.Header.Set("X-Forwarded-For", "203.0.113.51")
+	otherClientRec := httptest.NewRecorder()
+	handler.ServeHTTP(otherClientRec, otherClientReq)
+	assert.Equal(t, http.StatusOK, otherClientRec.Code)
 }

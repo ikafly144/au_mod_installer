@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -69,9 +70,18 @@ func realMain(ctx context.Context) error {
 		TTL:        versionInfoTTL,
 	})
 
+	var trustedProxies []string
+	if rawProxies := os.Getenv("TRUSTED_PROXIES"); rawProxies != "" {
+		for _, p := range strings.Split(rawProxies, ",") {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				trustedProxies = append(trustedProxies, trimmed)
+			}
+		}
+	}
+
 	srv := &http.Server{
 		Addr:    *addr,
-		Handler: router(modSrv, versionSvc, *pathPrefix, *basePath),
+		Handler: router(modSrv, versionSvc, *pathPrefix, *basePath, trustedProxies...),
 	}
 
 	go func() {

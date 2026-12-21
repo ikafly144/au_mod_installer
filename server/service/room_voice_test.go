@@ -60,7 +60,7 @@ func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 	assert.ErrorIs(t, err, ErrRoomVoiceUnauthorized)
 
 	// Matching host key refreshes TTL.
-	now = now.Add(20 * time.Minute)
+	now = now.Add(10 * time.Minute)
 	refreshed, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
 		RoomKey: validKey,
 		HostKey: enabled.HostKey,
@@ -97,7 +97,8 @@ func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 	assert.True(t, reEnabled.Enabled)
 	assert.NotEqual(t, enabled.HostKey, reEnabled.HostKey)
 
-	// Expiry clears room state and allows new host claim.
+	// Expiry (15 minutes) clears room state and allows new host claim.
+	assert.Equal(t, 15*time.Minute, roomVoiceTTL)
 	now = now.Add(roomVoiceTTL)
 	got, err = mgr.get(validKey)
 	require.NoError(t, err)
@@ -110,6 +111,65 @@ func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, afterExpiry.Enabled)
 	assert.NotEmpty(t, afterExpiry.HostKey)
+}
+
+func TestRoomVoiceManager_ClientSuppliedHostKeyIdempotentRetry(t *testing.T) {
+	mgr := newRoomVoiceManager()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return now }
+
+	roomKey := strings.Repeat("c", 64)
+	clientHostKey := "client_generated_host_key-0123456789"
+
+	// Invalid client host keys rejected on initial enable.
+	for _, bad := range []string{"short", "contains spaces 123456", strings.Repeat("x", 129)} {
+		_, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
+			RoomKey: roomKey,
+			HostKey: bad,
+			Enabled: true,
+		})
+		assert.ErrorIs(t, err, ErrRoomVoiceInvalidKey)
+	}
+
+	// Initial enable stores client-supplied host key.
+	first, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
+		RoomKey: roomKey,
+		HostKey: clientHostKey,
+		Enabled: true,
+	})
+	require.NoError(t, err)
+	assert.True(t, first.Enabled)
+	assert.Equal(t, clientHostKey, first.HostKey)
+	assert.Equal(t, now.Add(15*time.Minute), first.ExpiresAt)
+
+	// Simulated lost response: retrying with the same client-supplied host key succeeds idempotently.
+	now = now.Add(30 * time.Second)
+	retry, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
+		RoomKey: roomKey,
+		HostKey: clientHostKey,
+		Enabled: true,
+	})
+	require.NoError(t, err)
+	assert.True(t, retry.Enabled)
+	assert.Equal(t, clientHostKey, retry.HostKey)
+	assert.Equal(t, now.Add(15*time.Minute), retry.ExpiresAt)
+
+	// Another client with a different key is rejected.
+	_, err = mgr.set("127.0.0.2", restcommon.SetRoomVoiceStateRequest{
+		RoomKey: roomKey,
+		HostKey: "different_client_host_key-012345",
+		Enabled: true,
+	})
+	assert.ErrorIs(t, err, ErrRoomVoiceUnauthorized)
+
+	// Original client can disable immediately with the same key.
+	disabled, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
+		RoomKey: roomKey,
+		HostKey: clientHostKey,
+		Enabled: false,
+	})
+	require.NoError(t, err)
+	assert.False(t, disabled.Enabled)
 }
 
 func TestRoomVoiceManager_RateLimit(t *testing.T) {

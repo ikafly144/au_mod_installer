@@ -80,6 +80,7 @@ func buildRelationshipEntry(rel *discord.RelationshipHandle, user *discord.UserH
 		IsSpam:          rel.IsSpamRequest(),
 	}
 	if act, ok := user.GameActivity(); ok {
+		defer act.Drop()
 		if appID, hasAppID := act.ApplicationId(); hasAppID {
 			if appID == ApplicationID || (clientAppID != 0 && appID == clientAppID) {
 				entry.PlayingModOfUs = true
@@ -88,8 +89,14 @@ func buildRelationshipEntry(rel *discord.RelationshipHandle, user *discord.UserH
 				}
 				var friendLobbyHash string
 				var friendPartyID string
-				if party, hasParty := act.Party(); hasParty {
+				var partyMax, partyCur int32
+				var hasParty bool
+				if party, ok := act.Party(); ok {
+					hasParty = true
 					friendPartyID = strings.TrimSpace(party.Id())
+					partyMax = party.MaxSize()
+					partyCur = party.CurrentSize()
+					party.Drop()
 					if friendPartyID != "" {
 						parts := strings.Split(friendPartyID, "/")
 						friendLobbyHash = parts[len(parts)-1]
@@ -98,6 +105,7 @@ func buildRelationshipEntry(rel *discord.RelationshipHandle, user *discord.UserH
 				var friendJoinSecret string
 				if secrets, hasSec := act.Secrets(); hasSec {
 					friendJoinSecret = strings.TrimSpace(secrets.Join())
+					secrets.Drop()
 				}
 				if myLobbyHash != "" && friendLobbyHash != "" && strings.EqualFold(myLobbyHash, friendLobbyHash) {
 					entry.InSameSession = true
@@ -107,8 +115,8 @@ func buildRelationshipEntry(rel *discord.RelationshipHandle, user *discord.UserH
 				if !entry.InSameSession {
 					if friendJoinSecret != "" {
 						entry.CanJoin = true
-					} else if party, hasParty := act.Party(); hasParty && friendPartyID != "" {
-						if party.MaxSize() <= 0 || party.CurrentSize() < party.MaxSize() {
+					} else if hasParty && friendPartyID != "" {
+						if partyMax <= 0 || partyCur < partyMax {
 							entry.CanJoin = true
 						}
 					}

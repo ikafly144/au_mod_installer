@@ -341,7 +341,12 @@ func startDiscordOAuth(state *State, onSuccess func()) {
 			if success {
 				go func() {
 					ds.WaitReady()
+					connected := ds.IsLoggedIn() && ds.IsClientReady()
 					fyne.Do(func() {
+						if !connected {
+							showDiscordLoginErrorWithRetry(state, onSuccess)
+							return
+						}
 						state.ApplyVoicePreferences(LoadVoicePreferences())
 						var doneDialog *dialog.CustomDialog
 						msg := widget.NewLabel(lang.LocalizeKey("discord.link_success.message", "You successfully connected your Discord account. You can now use Discord friends and proximity voice chat."))

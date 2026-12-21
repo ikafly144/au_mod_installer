@@ -413,10 +413,13 @@ func (vp *voicePanel) build() {
 	})
 	vp.reconnectJoinBtn.Importance = widget.MediumImportance
 	vp.reconnectLoginBtn = uicommon.NewDiscordBlurpleButton(lang.LocalizeKey("settings.discord_login", "Sign in with Discord"), func() {
+		vp.mu.Lock()
+		targetRoom := vp.latestState.RoomKey
+		vp.mu.Unlock()
 		uicommon.StartDiscordAccountLinking(vp.launcher.state, func() {
 			fyne.Do(func() {
 				if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-					vp.launcher.state.Core.Proximity.AcceptRoomVoice()
+					vp.launcher.state.Core.Proximity.AcceptRoomVoiceForRoom(targetRoom)
 				}
 			})
 		})
@@ -539,11 +542,12 @@ func (vp *voicePanel) syncPrompts(vs proximity.ViewState) {
 					return
 				}
 				// Mark dismissed first so the prompt does not re-open over the Discord login flow.
+				targetRoom := roomKey
 				vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
 				uicommon.StartDiscordAccountLinking(vp.launcher.state, func() {
 					fyne.Do(func() {
 						if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-							vp.launcher.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
+							vp.launcher.state.Core.Proximity.SetHostRoomVoiceEnabledForRoom(targetRoom, true)
 						}
 					})
 				})
@@ -593,11 +597,12 @@ func (vp *voicePanel) syncPrompts(vs proximity.ViewState) {
 					return
 				}
 				// Mark declined first so the prompt does not re-open over the Discord login flow.
+				targetRoom := roomKey
 				vp.launcher.state.Core.Proximity.DeclineRoomVoice()
 				uicommon.StartDiscordAccountLinking(vp.launcher.state, func() {
 					fyne.Do(func() {
 						if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-							vp.launcher.state.Core.Proximity.AcceptRoomVoice()
+							vp.launcher.state.Core.Proximity.AcceptRoomVoiceForRoom(targetRoom)
 						}
 					})
 				})
@@ -1433,21 +1438,32 @@ func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
 	})
 	applyMuteBtn()
 
+	blockedHint := widget.NewLabel(lang.LocalizeKey("voice.participant_dialog.blocked_hint", "Muted because this user is blocked on Discord."))
+	blockedHint.Wrapping = fyne.TextWrapWord
+	blockedHint.Importance = widget.WarningImportance
+	applyBlockedState := func(blocked bool) {
+		if blocked {
+			volSlider.Disable()
+			resetBtn.Disable()
+			localMuteBtn.Disable()
+			blockedHint.Show()
+		} else {
+			volSlider.Enable()
+			resetBtn.Enable()
+			localMuteBtn.Enable()
+			blockedHint.Hide()
+		}
+	}
+	lastBlocked := part.IsBlockedByLocal
+	applyBlockedState(lastBlocked)
+
 	bodyItems := []fyne.CanvasObject{
 		header,
 		widget.NewSeparator(),
 		volHeader,
 		volSlider,
 		localMuteBtn,
-	}
-	if part.IsBlockedByLocal {
-		blockedHint := widget.NewLabel(lang.LocalizeKey("voice.participant_dialog.blocked_hint", "Muted because this user is blocked on Discord."))
-		blockedHint.Wrapping = fyne.TextWrapWord
-		blockedHint.Importance = widget.WarningImportance
-		volSlider.Disable()
-		resetBtn.Disable()
-		localMuteBtn.Disable()
-		bodyItems = append(bodyItems, blockedHint)
+		blockedHint,
 	}
 
 	var d *dialog.CustomDialog
@@ -1475,6 +1491,33 @@ func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
 		body,
 		vp.launcher.state.Window,
 	)
+	if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+		prox := vp.launcher.state.Core.Proximity
+		listenerID := prox.AddViewStateListener(func(nextVS proximity.ViewState) {
+			blocked := false
+			foundNext := false
+			for _, p := range nextVS.Participants {
+				if p.UserID == uid {
+					blocked = p.IsBlockedByLocal
+					foundNext = true
+					break
+				}
+			}
+			if !foundNext {
+				return
+			}
+			fyne.Do(func() {
+				if blocked == lastBlocked {
+					return
+				}
+				lastBlocked = blocked
+				applyBlockedState(blocked)
+			})
+		})
+		d.SetOnClosed(func() {
+			prox.RemoveViewStateListener(listenerID)
+		})
+	}
 	d.Show()
 }
 

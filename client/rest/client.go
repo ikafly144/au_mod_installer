@@ -2,18 +2,30 @@ package rest
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/ikafly144/au_mod_installer/common/rest"
 )
 
+const roomVoiceRequestTimeout = 10 * time.Second
+
 type clientImpl struct {
-	BaseURL    string
-	UserAgent  string
-	HTTPClient *http.Client
+	BaseURL          string
+	UserAgent        string
+	HTTPClient       *http.Client
+	roomVoiceTimeout time.Duration
+}
+
+func (c *clientImpl) effectiveRoomVoiceTimeout() time.Duration {
+	if c.roomVoiceTimeout > 0 {
+		return c.roomVoiceTimeout
+	}
+	return roomVoiceRequestTimeout
 }
 
 type encodedRequestBody struct {
@@ -47,6 +59,16 @@ func (c *clientImpl) ServerBaseURL() string {
 }
 
 func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
+	return c.doWithContext(context.Background(), endpoint, rqBody, rsBody, tries)
+}
+
+func (c *clientImpl) doWithTimeout(timeout time.Duration, endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return c.doWithContext(ctx, endpoint, rqBody, rsBody, tries)
+}
+
+func (c *clientImpl) doWithContext(ctx context.Context, endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
 	var (
 		rawRequestBody []byte
 		err            error
@@ -73,7 +95,7 @@ func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any,
 		}
 	}
 
-	rq, err := http.NewRequest(endpoint.Endpoint.Method, c.BaseURL+endpoint.URL, bytes.NewReader(rawRequestBody))
+	rq, err := http.NewRequestWithContext(ctx, endpoint.Endpoint.Method, c.BaseURL+endpoint.URL, bytes.NewReader(rawRequestBody))
 	if err != nil {
 		return err
 	}

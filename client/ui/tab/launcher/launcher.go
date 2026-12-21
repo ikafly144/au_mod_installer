@@ -631,13 +631,14 @@ func (l *Launcher) setupRoomLinkUI() {
 			l.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
 			return
 		}
+		targetRoom := l.state.Core.Proximity.SnapshotViewState().RoomKey
 		l.updatingRoomVoiceToggle = true
 		l.roomVoiceToggleCheck.SetChecked(false)
 		l.updatingRoomVoiceToggle = false
 		uicommon.StartDiscordAccountLinking(l.state, func() {
 			fyne.Do(func() {
 				if l.state.Core != nil && l.state.Core.Proximity != nil {
-					l.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
+					l.state.Core.Proximity.SetHostRoomVoiceEnabledForRoom(targetRoom, true)
 				}
 			})
 		})

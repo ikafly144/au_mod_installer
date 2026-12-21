@@ -496,14 +496,17 @@ func TestProcessPCM16InPlace(t *testing.T) {
 }
 
 func TestEncodeAndParseMuteList(t *testing.T) {
-	// Prioritizes IDs present in lobby members, deduplicates, sorts deterministically, and respects byte limit.
-	encoded := EncodeMuteList([]uint64{300, 100, 200, 100, 400}, []uint64{400, 200}, 12)
-	assert.Equal(t, "200,400,100", encoded)
+	// Emits only the intersection with lobby members, deduplicates, sorts deterministically, and respects byte limit.
+	encoded := EncodeMuteList([]uint64{300, 100, 200, 100, 400, 500}, []uint64{500, 400, 200}, 7)
+	assert.Equal(t, "200,400", encoded)
 	parsed := ParseMuteList(encoded)
 	assert.True(t, parsed[200])
 	assert.True(t, parsed[400])
-	assert.True(t, parsed[100])
+	assert.False(t, parsed[500])
+	assert.False(t, parsed[100])
 	assert.False(t, parsed[300])
+	assert.Empty(t, EncodeMuteList([]uint64{100, 300}, []uint64{999}, 100))
+	assert.Empty(t, EncodeMuteList([]uint64{100}, nil, 100))
 	assert.Empty(t, EncodeMuteList(nil, []uint64{1}, 100))
 	assert.Nil(t, ParseMuteList("  , bad, 0 "))
 }

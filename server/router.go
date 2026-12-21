@@ -21,8 +21,15 @@ import (
 	"github.com/ikafly144/au_mod_installer/server/service"
 )
 
-func router(srv *service.ModService, versionProvider service.VersionInfoProvider, pathPrefix string, basePath string) http.Handler {
+func router(srv *service.ModService, versionProvider service.VersionInfoProvider, pathPrefix string, basePath string, trustedProxies ...string) http.Handler {
 	r := gin.Default()
+	var proxyList []string
+	if len(trustedProxies) > 0 {
+		proxyList = trustedProxies
+	}
+	if err := r.SetTrustedProxies(proxyList); err != nil {
+		slog.Warn("Failed to configure trusted proxies", "error", err)
+	}
 
 	api := r.Group(basePath)
 	api.GET(rest.EndpointGetModList.Route, func(ctx *gin.Context) {
@@ -348,16 +355,6 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 }
 
 func clientIP(ctx *gin.Context) string {
-	forwarded := strings.TrimSpace(ctx.GetHeader("X-Forwarded-For"))
-	if forwarded != "" {
-		parts := strings.Split(forwarded, ",")
-		if len(parts) > 0 {
-			v := strings.TrimSpace(parts[0])
-			if v != "" {
-				return v
-			}
-		}
-	}
 	return ctx.ClientIP()
 }
 

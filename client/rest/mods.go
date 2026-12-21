@@ -162,7 +162,7 @@ func (c *clientImpl) GetRoomVoiceState(roomKey string) (*rest.RoomVoiceStateResp
 	values := make(url.Values)
 	values.Set("room_key", roomKey)
 	var rs rest.RoomVoiceStateResponse
-	if err := c.do(rest.EndpointGetRoomVoiceState.Compile(values), nil, &rs, 1); err != nil {
+	if err := c.doWithTimeout(c.effectiveRoomVoiceTimeout(), rest.EndpointGetRoomVoiceState.Compile(values), nil, &rs, 1); err != nil {
 		return nil, err
 	}
 	return &rs, nil
@@ -170,7 +170,7 @@ func (c *clientImpl) GetRoomVoiceState(roomKey string) (*rest.RoomVoiceStateResp
 
 func (c *clientImpl) SetRoomVoiceState(req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceStateResponse, error) {
 	var rs rest.RoomVoiceStateResponse
-	if err := c.do(rest.EndpointSetRoomVoiceState.Compile(nil), req, &rs, 1); err != nil {
+	if err := c.doWithTimeout(c.effectiveRoomVoiceTimeout(), rest.EndpointSetRoomVoiceState.Compile(nil), req, &rs, 1); err != nil {
 		return nil, err
 	}
 	return &rs, nil

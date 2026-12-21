@@ -3,6 +3,7 @@ package proximity
 import (
 	"errors"
 	"maps"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1901,6 +1902,14 @@ func TestControllerHostDisableRoomVCDisconnectsAndNotifiesServer(t *testing.T) {
 	}, 2*time.Second, 30*time.Millisecond)
 
 	// Host turns VC off -> disconnects locally and clears server state with host key.
+	rv.mu.Lock()
+	var issuedKey string
+	for _, st := range rv.states {
+		issuedKey = st.HostKey
+	}
+	rv.mu.Unlock()
+	require.NotEmpty(t, issuedKey)
+
 	ctrl.SetHostRoomVoiceEnabled(false)
 	require.Eventually(t, func() bool {
 		rv.mu.Lock()
@@ -1908,7 +1917,7 @@ func TestControllerHostDisableRoomVCDisconnectsAndNotifiesServer(t *testing.T) {
 		lastHK := rv.lastSetReq.hostKey
 		lastEnabled := rv.lastSetReq.enabled
 		rv.mu.Unlock()
-		return empty && !lastEnabled && lastHK == "mock-host-key"
+		return empty && !lastEnabled && lastHK == issuedKey
 	}, 2*time.Second, 30*time.Millisecond)
 
 	vs := ctrl.SnapshotViewState()
@@ -2068,4 +2077,468 @@ func TestControllerUnconnectedPlayersIncludedInParticipantsGrid(t *testing.T) {
 	vs = ctrl.SnapshotViewState()
 	require.Len(t, vs.Participants, 3)
 	assert.True(t, vs.Participants[2].DisplayAsGhost)
+}
+
+func TestControllerMuteListIntersectionAndMemberJoinRefresh(t *testing.T) {
+	lobby := &blockAwareMockLobby{
+		mockLobbyBackend: mockLobbyBackend{
+			loggedIn:    true,
+			uid:         100,
+			nextLobbyID: 970,
+			snap: &LobbyStateSnapshot{
+				LobbyID:           970,
+				VoiceParticipants: []uint64{100},
+				Members: []LobbyMemberInfo{
+					{UserID: 100, DisplayName: "Self", Metadata: map[string]string{MemberMetaClientID: "1"}},
+				},
+			},
+		},
+		blocked: []uint64{200, 999}, // 999 is outside the lobby; 200 joins later.
+	}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "MUTE01",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Self", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(snap)
+	ctrl.SetHostRoomVoiceEnabled(true)
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 970
+	ctrl.currentSecret = ComputeLobbySecret("", 0, "10.0.0.1", 22023, "MUTE01")
+	ctrl.mu.Unlock()
+
+	// Initial sync with only Self in lobby must NOT emit non-lobby blocked UIDs.
+	ctrl.reconcileMembership(time.Now().Add(memberMetaDebounce+time.Second), false)
+	lobby.mu.Lock()
+	assert.Empty(t, lobby.lastMember[MemberMetaMuteList])
+	lobby.mu.Unlock()
+
+	// Blocked user 200 joins live lobby snapshot -> mute_list emits ONLY 200 (never 999).
+	lobby.mu.Lock()
+	lobby.snap.Members = append(lobby.snap.Members, LobbyMemberInfo{UserID: 200, DisplayName: "BlockedMate"})
+	lobby.mu.Unlock()
+	t1 := time.Now().Add(2 * memberMetaDebounce)
+	ctrl.reconcileMembership(t1, false)
+	ctrl.reconcileMembership(t1.Add(memberMetaDebounce+time.Second), false)
+	lobby.mu.Lock()
+	assert.Equal(t, "200", lobby.lastMember[MemberMetaMuteList])
+	lobby.mu.Unlock()
+}
+
+type blockingRoomVoiceBackend struct {
+	mu      sync.Mutex
+	started chan struct{}
+	release chan struct{}
+	getResp RoomVoiceState
+}
+
+func (b *blockingRoomVoiceBackend) GetRoomVoiceState(roomKey string) (RoomVoiceState, error) {
+	b.mu.Lock()
+	started := b.started
+	release := b.release
+	resp := b.getResp
+	b.mu.Unlock()
+	if started != nil {
+		close(started)
+	}
+	if release != nil {
+		<-release
+	}
+	return resp, nil
+}
+
+func (b *blockingRoomVoiceBackend) SetRoomVoiceState(roomKey, hostKey string, enabled bool) (RoomVoiceState, error) {
+	return RoomVoiceState{RoomKey: roomKey, Enabled: enabled, HostKey: hostKey}, nil
+}
+
+func TestControllerStalePollResponseDoesNotDisconnectNewRoom(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	rv := &blockingRoomVoiceBackend{
+		started: started,
+		release: release,
+		getResp: RoomVoiceState{Enabled: false},
+	}
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 971}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetRoomVoiceBackend(rv)
+	roomASnap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "ROOMA1",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  2,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Guest", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(roomASnap)
+	ctrl.reconcileMembership(time.Now(), false)
+	ctrl.mu.Lock()
+	roomAGen := ctrl.roomStateGen
+	roomAKey := ctrl.roomKey
+	ctrl.mu.Unlock()
+	// Start a poll for Room A that stalls before returning Enabled: false.
+	ctrl.pollRoomVoiceAsync(roomAKey, roomAGen)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Room A poll to start")
+	}
+
+	// Switch to Room B and join as host.
+	roomBSnap := *roomASnap
+	roomBSnap.LobbyCode = "ROOMB1"
+	roomBSnap.HostClientID = 1
+	ctrl.OnGameSnapshot(&roomBSnap)
+	ctrl.SetHostRoomVoiceEnabled(true)
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 971
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{LobbyID: 971, Members: []LobbyMemberInfo{{UserID: 100}}}
+	lobby.mu.Unlock()
+
+	// Release Room A's stale Enabled=false response -> Room B must stay active.
+	close(release)
+	require.Eventually(t, func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return !ctrl.roomVCPollInFlight
+	}, 2*time.Second, 20*time.Millisecond)
+
+	assert.Equal(t, uint64(971), ctrl.SnapshotViewState().LobbyID)
+	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled)
+	lobby.mu.Lock()
+	assert.Equal(t, 0, lobby.leaveCount)
+	lobby.mu.Unlock()
+}
+
+func TestControllerRoomVCSyncErrorClearsOnRecoveryWithoutClobberingOtherErrors(t *testing.T) {
+	rv := newMockRoomVoiceBackend()
+	rv.setErr = errors.New("sync transient error")
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 972}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	ctrl.SetRoomVoiceBackend(rv)
+	defer ctrl.Close()
+
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "SYNC01",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(snap)
+	ctrl.SetHostRoomVoiceEnabled(true)
+
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LastError == "sync transient error"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Recover sync -> sync error clears automatically.
+	rv.mu.Lock()
+	rv.setErr = nil
+	rv.mu.Unlock()
+	ctrl.reconcileMembership(time.Now().Add(roomVCSyncRetryInterval+time.Second), true)
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LastError == ""
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Unrelated error must NOT be cleared by a subsequent successful room VC sync.
+	ctrl.mu.Lock()
+	ctrl.lastError = "voice call error"
+	ctrl.lastRoomVCSyncErr = false
+	ctrl.roomVCSyncConfirmedKey = ""
+	ctrl.mu.Unlock()
+	ctrl.reconcileMembership(time.Now().Add(2*roomVCSyncRetryInterval+time.Second), true)
+	require.Eventually(t, func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return !ctrl.roomVCSyncInFlight && ctrl.roomVCSyncConfirmedKey != ""
+	}, 2*time.Second, 20*time.Millisecond)
+	assert.Equal(t, "voice call error", ctrl.SnapshotViewState().LastError)
+}
+
+func TestControllerClientHostKeyIdempotentRetryAndMigrationHandoff(t *testing.T) {
+	roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "MIG001")
+	rv := newMockRoomVoiceBackend()
+
+	// Part 1: Simulate server storing client-supplied HostKey while HTTP response is lost.
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 973}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetRoomVoiceBackend(rv)
+	hostSnap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "MIG001",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(hostSnap)
+	ctrl.SetHostRoomVoiceEnabled(true)
+	ctrl.mu.Lock()
+	clientHostKey := ctrl.hostKeys[roomKey]
+	ctrl.mu.Unlock()
+	require.NotEmpty(t, clientHostKey)
+	rv.states[roomKey] = RoomVoiceState{RoomKey: roomKey, Enabled: true, HostKey: clientHostKey}
+
+	// Retry succeeds with the same pre-generated key.
+	ctrl.reconcileMembership(time.Now(), true)
+	require.Eventually(t, func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return ctrl.roomVCSyncConfirmedKey == roomKey+":on"
+	}, 2*time.Second, 20*time.Millisecond)
+	assert.Empty(t, ctrl.SnapshotViewState().LastError)
+
+	// Host metadata carries prox_rv_key.
+	ctrl.mu.Lock()
+	_, _, lobbyMeta, memberMeta, _, _ := ctrl.desiredRoomSessionLocked(time.Now())
+	ctrl.mu.Unlock()
+	assert.Equal(t, clientHostKey, lobbyMeta[MetaKeyRoomVoiceHostKey])
+	assert.Equal(t, clientHostKey, memberMeta[MetaKeyRoomVoiceHostKey])
+
+	// Part 2: New host inherits prox_rv_key from previous host metadata and redacts it in diagnostics.
+	guestLobby := &mockLobbyBackend{loggedIn: true, uid: 200, nextLobbyID: 974}
+	guestVoice := &mockVoiceBackend{status: CallStatusConnected}
+	guestCtrl := NewController(guestLobby, guestVoice)
+	stopControllerLoop(guestCtrl)
+	defer guestCtrl.Close()
+	guestCtrl.SetRoomVoiceBackend(rv)
+
+	guestSnap := *hostSnap
+	guestSnap.HostClientID = 1
+	guestSnap.LocalClientID = 2
+	guestSnap.LocalPlayerID = 1
+	guestSnap.Players = []PlayerState{
+		{ClientID: 1, PlayerID: 0, Name: "OldHost"},
+		{ClientID: 2, PlayerID: 1, Name: "NewHost", IsLocal: true},
+	}
+	guestLobby.snap = &LobbyStateSnapshot{
+		LobbyID:           974,
+		Metadata:          map[string]string{MetaKeyRoomVoiceHostKey: clientHostKey},
+		VoiceParticipants: []uint64{100, 200},
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "OldHost", Metadata: map[string]string{MemberMetaClientID: "1", MetaKeyRoomVoiceHostKey: clientHostKey}},
+			{UserID: 200, DisplayName: "NewHost", Metadata: map[string]string{MemberMetaClientID: "2"}},
+		},
+	}
+	guestCtrl.OnGameSnapshot(&guestSnap)
+	guestCtrl.mu.Lock()
+	guestCtrl.roomKey = roomKey
+	guestCtrl.roomVCEnabled = true
+	guestCtrl.userOptedIn = true
+	guestCtrl.activeLobbyID = 974
+	guestCtrl.mu.Unlock()
+	guestCtrl.evaluateStep(time.Now())
+
+	// Diagnostics MUST redact prox_rv_key.
+	diag := guestCtrl.SnapshotDiagnostics()
+	assert.Equal(t, "<redacted>", diag.LobbyMetadata[MetaKeyRoomVoiceHostKey])
+	for _, m := range diag.Members {
+		if m.UserID == 100 {
+			assert.Equal(t, "<redacted>", m.RawMetadata[MetaKeyRoomVoiceHostKey])
+		}
+	}
+
+	// Host migration happens -> new host disables VC and server clears state using inherited key.
+	migratedSnap := guestSnap
+	migratedSnap.HostClientID = 2
+	guestCtrl.OnGameSnapshot(&migratedSnap)
+	guestCtrl.SetHostRoomVoiceEnabled(false)
+	guestCtrl.reconcileMembership(time.Now(), true)
+	require.Eventually(t, func() bool {
+		rv.mu.Lock()
+		defer rv.mu.Unlock()
+		return len(rv.states) == 0 && rv.lastSetReq.hostKey == clientHostKey && !rv.lastSetReq.enabled
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestControllerRoomScopedActivationGuards(t *testing.T) {
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 975}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	// Out of room: SetHostRoomVoiceEnabledForRoom returns false and does NOT queue pendingHostEnable.
+	assert.False(t, ctrl.SetHostRoomVoiceEnabledForRoom(strings.Repeat("a", 64), true))
+	ctrl.mu.Lock()
+	assert.False(t, ctrl.pendingHostEnable)
+	ctrl.mu.Unlock()
+
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "SCOP01",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(snap)
+	roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "SCOP01")
+	wrongKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "OTHER1")
+
+	// Wrong room key rejected.
+	assert.False(t, ctrl.SetHostRoomVoiceEnabledForRoom(wrongKey, true))
+	assert.False(t, ctrl.SnapshotViewState().RoomVCEnabled)
+
+	// Correct room key as host succeeds.
+	assert.True(t, ctrl.SetHostRoomVoiceEnabledForRoom(roomKey, true))
+	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled)
+
+	// Losing host role causes SetHostRoomVoiceEnabledForRoom to return false.
+	guestSnap := *snap
+	guestSnap.HostClientID = 2
+	ctrl.OnGameSnapshot(&guestSnap)
+	assert.False(t, ctrl.SetHostRoomVoiceEnabledForRoom(roomKey, false))
+	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled)
+
+	// AcceptRoomVoiceForRoom rejects wrong key and accepts matching VC-enabled room.
+	ctrl.DeclineRoomVoice()
+	assert.False(t, ctrl.AcceptRoomVoiceForRoom(wrongKey))
+	assert.False(t, ctrl.SnapshotViewState().UserOptedIn)
+	assert.True(t, ctrl.AcceptRoomVoiceForRoom(roomKey))
+	assert.True(t, ctrl.SnapshotViewState().UserOptedIn)
+}
+
+type blockingStartVoiceBackend struct {
+	mockVoiceBackend
+	started chan struct{}
+	release chan struct{}
+	endedID uint64
+}
+
+func (b *blockingStartVoiceBackend) StartCall(lobbyID uint64) error {
+	b.mu.Lock()
+	started := b.started
+	release := b.release
+	b.startCount++
+	b.startedLobby = lobbyID
+	b.mu.Unlock()
+	if started != nil {
+		close(started)
+	}
+	if release != nil {
+		<-release
+	}
+	b.mu.Lock()
+	b.status = CallStatusConnected
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *blockingStartVoiceBackend) EndCall(lobbyID uint64) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.endCount++
+	b.endedID = lobbyID
+	b.status = CallStatusDisconnected
+	return nil
+}
+
+func TestControllerStartCallCompensatesEndCallOnConcurrentExit(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 976}
+	voice := &blockingStartVoiceBackend{
+		mockVoiceBackend: mockVoiceBackend{status: CallStatusDisconnected},
+		started:          started,
+		release:          release,
+	}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "RACE01",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(snap)
+	ctrl.SetHostRoomVoiceEnabled(true)
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 976
+	ctrl.currentSecret = ComputeLobbySecret("", 0, "10.0.0.1", 22023, "RACE01")
+	ctrl.mu.Unlock()
+	lobby.mu.Lock()
+	lobby.snap = &LobbyStateSnapshot{LobbyID: 976, Members: []LobbyMemberInfo{{UserID: 100}}}
+	lobby.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctrl.reconcileMembership(time.Now(), true)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StartCall to begin")
+	}
+
+	// Exit game while StartCall is in flight.
+	ctrl.OnGameExited()
+	voice.mu.Lock()
+	endsBeforeRelease := voice.endCount
+	voice.mu.Unlock()
+
+	// Let StartCall succeed after exit -> Controller must invoke compensating EndCall(976).
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reconcileMembership to finish")
+	}
+
+	voice.mu.Lock()
+	assert.Greater(t, voice.endCount, endsBeforeRelease)
+	assert.Equal(t, uint64(976), voice.endedID)
+	assert.Equal(t, CallStatusDisconnected, voice.status)
+	voice.mu.Unlock()
 }

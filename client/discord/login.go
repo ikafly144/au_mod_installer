@@ -46,16 +46,7 @@ func (s *DiscordService) Connect() {
 			s.readyOnce.Do(func() {
 				close(s.ready)
 			})
-			s.activityMu.Lock()
-			actToResend := s.currentActivity
-			s.activityMu.Unlock()
-			if actToResend != nil {
-				s.SetActivity(actToResend, func(res *discord.ClientResult) {
-					if res != nil && !res.Successful() {
-						slog.Warn("Failed to re-send Rich Presence on reconnect", "error", res.ErrorCode())
-					}
-				})
-			}
+			s.resendCurrentActivity(gen)
 			for _, cb := range readyCbs {
 				go cb()
 			}
@@ -293,13 +284,16 @@ func (s *DiscordService) Logout() {
 		s.LeaveProximityLobby(activeLobbyID, nil)
 	}
 
+	s.activitySendMu.Lock()
 	s.activityMu.Lock()
 	s.currentActivity = nil
 	s.idleActivity = nil
+	s.activityGen++
 	s.activityMu.Unlock()
 	if s.client != nil {
 		s.client.ClearRichPresence()
 	}
+	s.activitySendMu.Unlock()
 
 	if err := s.clearCredentials(); err != nil {
 		slog.Error("Failed to clear Discord credentials from storage", "error", err)

@@ -9,11 +9,12 @@ import (
 )
 
 const (
-	MetaKeyVersion         = "prox_ver"
-	MetaKeyHostUID         = "prox_host_uid"
-	MetaKeyRoomConfig      = "prox_cfg"
-	MetaKeyLauncherVersion = "prox_launcher_ver"
-	MetaSchemaVersion      = "1"
+	MetaKeyVersion          = "prox_ver"
+	MetaKeyHostUID          = "prox_host_uid"
+	MetaKeyRoomConfig       = "prox_cfg"
+	MetaKeyLauncherVersion  = "prox_launcher_ver"
+	MetaKeyRoomVoiceHostKey = "prox_rv_key"
+	MetaSchemaVersion       = "1"
 
 	MemberMetaClientID        = "au_client_id"
 	MemberMetaPlayerID        = "au_player_id"
@@ -121,10 +122,11 @@ func DecodeHostConfigFromMember(members []LobbyMemberInfo, hostClientID int, map
 	return DefaultRoomConfig(), mappedHostUID, false
 }
 
-// EncodeMuteList formats blocked Discord user IDs as a compact comma-separated
-// metadata string, prioritizing IDs present in lobbyMemberIDs and capping at maxBytes.
+// EncodeMuteList formats blocked Discord user IDs that are currently in lobbyMemberIDs
+// as a compact comma-separated metadata string, capped at maxBytes.
+// Non-lobby blocked UIDs are never included to avoid exposing unrelated block relationships.
 func EncodeMuteList(blocked, lobbyMemberIDs []uint64, maxBytes int) string {
-	if len(blocked) == 0 || maxBytes <= 0 {
+	if len(blocked) == 0 || len(lobbyMemberIDs) == 0 || maxBytes <= 0 {
 		return ""
 	}
 	inLobby := make(map[uint64]bool, len(lobbyMemberIDs))
@@ -134,47 +136,33 @@ func EncodeMuteList(blocked, lobbyMemberIDs []uint64, maxBytes int) string {
 		}
 	}
 	seen := make(map[uint64]bool, len(blocked))
-	prioritized := make([]uint64, 0, len(blocked))
-	others := make([]uint64, 0)
+	intersection := make([]uint64, 0, len(blocked))
 	for _, id := range blocked {
-		if id == 0 || seen[id] {
+		if id == 0 || seen[id] || !inLobby[id] {
 			continue
 		}
 		seen[id] = true
-		if inLobby[id] {
-			prioritized = append(prioritized, id)
-		} else {
-			others = append(others, id)
-		}
+		intersection = append(intersection, id)
 	}
-	sort.Slice(prioritized, func(i, j int) bool { return prioritized[i] < prioritized[j] })
-	sort.Slice(others, func(i, j int) bool { return others[i] < others[j] })
+	if len(intersection) == 0 {
+		return ""
+	}
+	sort.Slice(intersection, func(i, j int) bool { return intersection[i] < intersection[j] })
 
 	var b strings.Builder
-	appendID := func(id uint64) bool {
+	for _, id := range intersection {
 		s := strconv.FormatUint(id, 10)
 		extra := len(s)
 		if b.Len() > 0 {
 			extra++
 		}
 		if b.Len()+extra > maxBytes {
-			return false
+			break
 		}
 		if b.Len() > 0 {
 			b.WriteByte(',')
 		}
 		b.WriteString(s)
-		return true
-	}
-	for _, id := range prioritized {
-		if !appendID(id) {
-			return b.String()
-		}
-	}
-	for _, id := range others {
-		if !appendID(id) {
-			return b.String()
-		}
 	}
 	return b.String()
 }
