@@ -4,8 +4,7 @@ package launcher
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -18,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +38,9 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/client/core"
 	"github.com/ikafly144/au_mod_installer/client/discord"
+	clientrest "github.com/ikafly144/au_mod_installer/client/rest"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 	"github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
@@ -81,11 +81,12 @@ type Launcher struct {
 	sortMode          string
 	sortDescending    bool
 
-	joinMu              sync.Mutex
-	inFlightJoinSession string
-	recentJoinSessions  map[string]time.Time
-	lastDirectJoinKey   string
-	lastDirectJoinTime  time.Time
+	joinMu               sync.Mutex
+	inFlightJoinSession  string
+	recentJoinSessions   map[string]time.Time
+	recentInviteMessages map[uint64]time.Time
+	lastDirectJoinKey    string
+	lastDirectJoinTime   time.Time
 
 	modThumbMu             sync.Mutex
 	modThumbnailImageCache map[string]image.Image
@@ -251,7 +252,102 @@ func (l *Launcher) finishJoinSession(sessionID string) {
 	}
 }
 
-const directJoinDebounceTTL = 5 * time.Second
+const (
+	directJoinDebounceTTL = 5 * time.Second
+	recentInviteMsgTTL    = 2 * time.Minute
+)
+
+func (l *Launcher) markInviteMessageHandled(msgID uint64) bool {
+	if msgID == 0 {
+		return false
+	}
+	l.joinMu.Lock()
+	defer l.joinMu.Unlock()
+	now := time.Now()
+	if l.recentInviteMessages == nil {
+		l.recentInviteMessages = make(map[uint64]time.Time)
+	}
+	for id, t := range l.recentInviteMessages {
+		if now.Sub(t) > recentInviteMsgTTL {
+			delete(l.recentInviteMessages, id)
+		}
+	}
+	if t, ok := l.recentInviteMessages[msgID]; ok && now.Sub(t) <= recentInviteMsgTTL {
+		return true
+	}
+	l.recentInviteMessages[msgID] = now
+	return false
+}
+
+func (l *Launcher) showUpdateRequiredDialog(title, message string) {
+	if l.state == nil || l.state.Window == nil {
+		return
+	}
+	fyne.Do(func() {
+		if l.state.ShowWindow != nil {
+			l.state.ShowWindow()
+		} else {
+			l.state.Window.Show()
+			l.state.Window.RequestFocus()
+		}
+		d := dialog.NewConfirm(
+			title,
+			message,
+			func(check bool) {
+				if check {
+					go l.state.CheckForUpdates(context.Background(), true)
+				}
+			},
+			l.state.Window,
+		)
+		d.SetConfirmText(lang.LocalizeKey("update.check", "Check for Updates"))
+		d.SetDismissText(lang.LocalizeKey("common.close", "Close"))
+		d.Show()
+	})
+}
+
+func (l *Launcher) showAPIDeprecatedDialog() {
+	l.showUpdateRequiredDialog(
+		lang.LocalizeKey("update.api_deprecated_dialog_title", "Update Required"),
+		lang.LocalizeKey(
+			"update.api_deprecated_dialog_message",
+			"This version of Mod of Us is no longer supported by the server. Please update to the latest version.",
+		),
+	)
+}
+
+func (l *Launcher) showProfileRequiresUpdateDialog() {
+	l.showUpdateRequiredDialog(
+		lang.LocalizeKey("profile.error.v2_requires_update_title", "Update Required"),
+		lang.LocalizeKey(
+			"profile.error.v2_requires_update_message",
+			"This shared profile was created with a newer version of Mod of Us (v2 or later). Please update the launcher to import it.",
+		),
+	)
+}
+
+func (l *Launcher) showJoinGameRequiresUpdateDialog() {
+	l.showUpdateRequiredDialog(
+		lang.LocalizeKey("launcher.error.v2_join_requires_update_title", "Update Required"),
+		lang.LocalizeKey(
+			"launcher.error.v2_join_requires_update_message",
+			"This join link was created with a newer version of Mod of Us (v2 or later). Please update the launcher to join this room.",
+		),
+	)
+}
+
+func (l *Launcher) isFriendInSameSession(friendID uint64) bool {
+	if friendID == 0 || l.state == nil || l.state.Core == nil || l.state.Core.DiscordService == nil {
+		return false
+	}
+	myLobby := l.state.Core.GetLobbyInfo()
+	var myLobbyHash string
+	if myLobby != nil && myLobby.IsConnected && myLobby.LobbyCode != "" {
+		myLobbyHash = discord.ComputeLobbyHashHex(myLobby.MatchMakerIp, myLobby.MatchMakerPort, myLobby.ServerIP, myLobby.ServerPort, myLobby.LobbyCode)
+	}
+	myShareURL := strings.TrimSpace(l.state.Core.GetSharedRoom().URL)
+	return l.state.Core.DiscordService.IsUserInSameSession(friendID, myLobbyHash, myShareURL)
+}
 
 func (l *Launcher) trySendDirectJoin(pid int, joinInfo core.LaunchJoinInfo) bool {
 	joinKey := fmt.Sprintf("%d:%s:%s:%d", pid, joinInfo.LobbyCode, joinInfo.MatchMakerIp, joinInfo.MatchMakerPort)
@@ -283,6 +379,10 @@ func (l *Launcher) HandleJoinLink(s string) {
 	})
 	if strings.HasPrefix(s, "mod-of-us://") {
 		l.handleJoinGameURI(s)
+		return
+	}
+	if core.IsJoinLinkRequiringUpdate(s) {
+		l.showJoinGameRequiresUpdateDialog()
 		return
 	}
 	uri, err := url.Parse(s)
@@ -325,6 +425,9 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 	if invite == nil {
 		return
 	}
+	if l.markInviteMessageHandled(invite.MessageId()) {
+		return
+	}
 	var clonedInvite discordsdk.ActivityInvite
 	clonedInvite.Clone(invite)
 
@@ -357,16 +460,18 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 				title,
 				msg,
 				func(accept bool) {
-					defer clonedInvite.Drop()
 					if accept {
 						l.state.Core.DiscordService.SendActivityJoinRequestReply(&clonedInvite, func(err error) {
+							clonedInvite.Drop()
 							if err != nil {
 								fyne.Do(func() {
 									l.state.ShowErrorDialog(err)
 								})
 							}
 						})
+						return
 					}
+					clonedInvite.Drop()
 				},
 				l.state.Window,
 			)
@@ -423,17 +528,19 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 				title,
 				msg,
 				func(accept bool) {
-					defer clonedInvite.Drop()
 					if accept {
 						client := l.state.Core.DiscordService.Client()
 						if client != nil {
 							client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
+								defer clonedInvite.Drop()
 								if result.Successful() && secret != "" {
 									l.HandleJoinLink(secret)
 								}
 							})
+							return
 						}
 					}
+					clonedInvite.Drop()
 				},
 				l.state.Window,
 			)
@@ -630,25 +737,14 @@ func (l *Launcher) refreshProfileHighlights() {
 }
 
 func (l *Launcher) newRunningProfileBadge() *fyne.Container {
-	bg := canvas.NewCircle(launcherRunningProfileStrokeColor)
-	bg.StrokeColor = theme.Color(theme.ColorNameBackground)
-	bg.StrokeWidth = 1
-	bg.Resize(fyne.NewSquareSize(launcherRunningBadgeSize))
-	bg.Move(fyne.NewPos(launcherRunningBadgeGap, launcherRunningBadgeGap))
-
-	icon := widget.NewIcon(theme.MediaPlayIcon())
-	iconSize := launcherRunningBadgeSize * 0.62
-	icon.Resize(fyne.NewSquareSize(iconSize))
-	icon.Move(fyne.NewPos(
-		launcherRunningBadgeGap+(launcherRunningBadgeSize-iconSize)/2,
-		launcherRunningBadgeGap+(launcherRunningBadgeSize-iconSize)/2,
-	))
-
-	return container.NewWithoutLayout(bg, icon)
+	badge := uitheme.NewIndicatorBadge(launcherRunningProfileStrokeColor, theme.MediaPlayIcon(), launcherRunningBadgeSize)
+	badge.Resize(fyne.NewSquareSize(launcherRunningBadgeSize))
+	badge.Move(fyne.NewPos(launcherRunningBadgeGap, launcherRunningBadgeGap))
+	return container.NewWithoutLayout(badge)
 }
 
 func (l *Launcher) applyProfileBorderStyle(bg *canvas.Rectangle, profileID uuid.UUID) {
-	bg.StrokeColor = theme.Color(theme.ColorNameButton)
+	bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 	bg.StrokeWidth = 1
 	if l.state.Core.IsProfileRunning(profileID) {
 		bg.StrokeColor = launcherRunningProfileStrokeColor
@@ -824,6 +920,10 @@ func (l *Launcher) shareCurrentRoom(copyToClipboard bool) {
 	}
 	rs, err := l.state.Rest.ShareGame(aupack, room)
 	if err != nil {
+		if errors.Is(err, clientrest.ErrAPIVersionDeprecated) {
+			l.showAPIDeprecatedDialog()
+			return
+		}
 		l.state.ShowErrorDialog(err)
 		return
 	}
@@ -1056,6 +1156,14 @@ func (l *Launcher) showDiscordFriendsDialog() {
 			inviteButton.Disable()
 		}
 		inviteButton.OnTapped = func() {
+			if l.isFriendInSameSession(friend.id) {
+				inviteButton.Disable()
+				l.state.ShowInfoDialog(
+					lang.LocalizeKey("launcher.discord_friends.invite_unavailable_title", "Invite Unavailable"),
+					lang.LocalizeKey("launcher.discord_friends.in_same_session", "In Same Room"),
+				)
+				return
+			}
 			if !l.canSendDiscordInvite() {
 				l.state.ShowInfoDialog(
 					lang.LocalizeKey("launcher.discord_friends.invite_unavailable_title", "Invite Unavailable"),
@@ -1071,7 +1179,7 @@ func (l *Launcher) showDiscordFriendsDialog() {
 		itemContent := container.NewBorder(nil, nil, avatarContainer, rightContainer, container.NewPadded(container.NewVBox(name)))
 
 		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.StrokeColor = theme.Color(theme.ColorNameButton)
+		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 		bg.StrokeWidth = 1
 		bg.CornerRadius = theme.InputRadiusSize()
 
@@ -1166,8 +1274,7 @@ func (l *Launcher) showDiscordFriendsDialog() {
 			myLobby := l.state.Core.GetLobbyInfo()
 			var myLobbyHash string
 			if myLobby != nil && myLobby.IsConnected && myLobby.LobbyCode != "" {
-				hashBytes := sha256.Sum256([]byte(myLobby.MatchMakerIp + ":" + strconv.Itoa(myLobby.MatchMakerPort) + "@" + myLobby.LobbyCode))
-				myLobbyHash = hex.EncodeToString(hashBytes[:])
+				myLobbyHash = discord.ComputeLobbyHashHex(myLobby.MatchMakerIp, myLobby.MatchMakerPort, myLobby.ServerIP, myLobby.ServerPort, myLobby.LobbyCode)
 			}
 			mySharedRoom := l.state.Core.GetSharedRoom()
 			myShareURL := strings.TrimSpace(mySharedRoom.URL)
@@ -1202,17 +1309,21 @@ func (l *Launcher) showDiscordFriendsDialog() {
 
 							var friendLobbyHash string
 							var friendPartyID string
-							if party, hasParty := act.Party(); hasParty {
+							var partyCur, partyMax int32
+							var hasParty bool
+							if party, ok := act.Party(); ok {
+								hasParty = true
 								friendPartyID = strings.TrimSpace(party.Id())
-								if friendPartyID != "" {
-									parts := strings.Split(friendPartyID, "/")
-									friendLobbyHash = parts[len(parts)-1]
-								}
+								partyCur = party.CurrentSize()
+								partyMax = party.MaxSize()
+								party.Drop()
+								friendLobbyHash = discord.ExtractLobbyHashFromPartyID(friendPartyID)
 							}
 
 							var friendJoinSecret string
 							if secrets, hasSec := act.Secrets(); hasSec {
 								friendJoinSecret = strings.TrimSpace(secrets.Join())
+								secrets.Drop()
 							}
 
 							if myLobbyHash != "" && friendLobbyHash != "" && strings.EqualFold(myLobbyHash, friendLobbyHash) {
@@ -1221,17 +1332,10 @@ func (l *Launcher) showDiscordFriendsDialog() {
 								inSameSession = true
 							}
 
-							if !inSameSession {
-								if friendJoinSecret != "" {
-									canJoin = true
-								} else if party, hasParty := act.Party(); hasParty && friendPartyID != "" {
-									if party.MaxSize() <= 0 || party.CurrentSize() < party.MaxSize() {
-										canJoin = true
-									}
-								}
-							}
+							canJoin = discord.CanJoinFriendActivity(inSameSession, hasParty, friendPartyID, friendJoinSecret, partyCur, partyMax)
 						}
 					}
+					act.Drop()
 				}
 				newFriends = append(newFriends, discordFriend{
 					id:             user.Id(),
@@ -1242,6 +1346,7 @@ func (l *Launcher) showDiscordFriendsDialog() {
 					canJoin:        canJoin,
 					inSameSession:  inSameSession,
 				})
+				user.Drop()
 			}
 			sort.Slice(newFriends, func(i, j int) bool {
 				pI := discordStatusPriority(newFriends[i].status, newFriends[i].playingModOfUs, newFriends[i].canJoin, newFriends[i].inSameSession)
@@ -1511,6 +1616,10 @@ func (l *Launcher) importProfileFromArchiveFileDialog() {
 func (l *Launcher) importProfileFromArchiveFile(path string) {
 	shared, iconPNG, err := l.state.Core.HandleSharedProfileArchiveFile(path)
 	if err != nil {
+		if errors.Is(err, profile.ErrUnsupportedSharedProfileVersion) || errors.Is(err, core.ErrProfileRequiresUpdate) {
+			l.showProfileRequiresUpdateDialog()
+			return
+		}
 		dialog.ShowError(err, l.state.Window)
 		return
 	}
@@ -1532,6 +1641,10 @@ func (l *Launcher) importProfileFromArchiveURI(uri fyne.URI) {
 
 	shared, iconPNG, err := l.state.Core.HandleImportReader(reader, uri.Extension())
 	if err != nil {
+		if errors.Is(err, profile.ErrUnsupportedSharedProfileVersion) || errors.Is(err, core.ErrProfileRequiresUpdate) {
+			l.showProfileRequiresUpdateDialog()
+			return
+		}
 		dialog.ShowError(err, l.state.Window)
 		return
 	}
@@ -1579,6 +1692,10 @@ func (l *Launcher) checkSharedURI() {
 			case "profile":
 				prof, err := l.state.Core.HandleSharedProfile(sharedURI)
 				if err != nil {
+					if errors.Is(err, core.ErrProfileRequiresUpdate) {
+						l.showProfileRequiresUpdateDialog()
+						return
+					}
 					dialog.ShowError(err, l.state.Window)
 					return
 				}
@@ -1608,6 +1725,10 @@ func (l *Launcher) joinGameErrorMessage(errorType string) string {
 func (l *Launcher) handleJoinGameURI(sharedURI string) {
 	joinURI, err := l.state.Core.ParseJoinGameURI(sharedURI)
 	if err != nil {
+		if errors.Is(err, core.ErrJoinGameRequiresUpdate) {
+			l.showJoinGameRequiresUpdateDialog()
+			return
+		}
 		uicommon.Alert(
 			lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 			lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
@@ -1650,6 +1771,14 @@ func (l *Launcher) handleGameLink(joinURI *core.JoinGameLink) {
 		shared, iconPNG, joinInfo, err := l.state.Core.HandleJoinGameDownload(joinURI.SessionID, joinURI.ServerBase)
 		fyne.DoAndWait(func() {
 			if err != nil {
+				if errors.Is(err, clientrest.ErrAPIVersionDeprecated) {
+					l.showAPIDeprecatedDialog()
+					return
+				}
+				if errors.Is(err, profile.ErrUnsupportedSharedProfileVersion) || errors.Is(err, core.ErrProfileRequiresUpdate) {
+					l.showJoinGameRequiresUpdateDialog()
+					return
+				}
 				uicommon.Alert(
 					lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 					lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
@@ -1803,6 +1932,10 @@ func (l *Launcher) confirmAndImportProfile(prof *profile.SharedProfile, iconPNG 
 func (l *Launcher) importProfile(shared *profile.SharedProfile, iconPNG []byte) {
 	prof, err := l.state.Core.ImportSharedProfile(shared, iconPNG)
 	if err != nil {
+		if errors.Is(err, clientrest.ErrAPIVersionDeprecated) {
+			l.showAPIDeprecatedDialog()
+			return
+		}
 		dialog.ShowError(err, l.state.Window)
 		return
 	}
@@ -1876,7 +2009,7 @@ func (l *Launcher) setupProfileList() {
 			tappable := uicommon.NewTappableContainerWithSecondary(content, nil, nil)
 
 			bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-			bg.StrokeColor = theme.Color(theme.ColorNameButton)
+			bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 			bg.StrokeWidth = 1
 			bg.CornerRadius = theme.InputRadiusSize()
 
@@ -2184,8 +2317,7 @@ func (l *Launcher) refreshProfileGrid() {
 		text := widget.NewLabelWithStyle(prof.Name, fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 		text.Wrapping = fyne.TextWrapOff
 		text.Truncation = fyne.TextTruncateEllipsis
-		desc := canvas.NewText(l.profileMetaText(p), theme.Color(theme.ColorNameDisabled))
-		desc.TextSize = theme.TextSize() * 0.76
+		desc := uitheme.NewSecondaryText(l.profileMetaText(p), fyne.TextAlignLeading, 0.76)
 
 		menuBtn := widget.NewButtonWithIcon("", theme.MoreHorizontalIcon(), nil)
 		menuBtn.Importance = widget.LowImportance
@@ -3228,7 +3360,7 @@ func (l *Launcher) showProfileIconSelectionDialog(prof profile.Profile, onSelect
 			})
 
 			itemBg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-			itemBg.StrokeColor = theme.Color(theme.ColorNameButton)
+			itemBg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 			itemBg.StrokeWidth = 1
 			itemBg.CornerRadius = theme.InputRadiusSize()
 			modGrid.Add(container.NewStack(itemBg, container.NewPadded(item)))
@@ -3348,7 +3480,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 
 		card := uicommon.NewTappableContainer(itemContent, onTap)
 		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.StrokeColor = theme.Color(theme.ColorNameButton)
+		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
 		bg.StrokeWidth = 1
 		bg.CornerRadius = theme.InputRadiusSize()
 		return container.NewStack(bg, container.NewPadded(card))
@@ -3367,9 +3499,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 			for range modIDs {
 				contentBox.Add(buildItem("", lang.LocalizeKey("profile.loading_mod", "Loading mod details..."), "", nil))
 			}
-			endLabel := widget.NewLabel(lang.LocalizeKey("common.scroll_end_reached", "Reached the bottom."))
-			endLabel.Alignment = fyne.TextAlignCenter
-			endLabel.Importance = widget.LowImportance
+			endLabel := uitheme.NewSecondaryLabelWithStyle(lang.LocalizeKey("common.scroll_end_reached", "Reached the bottom."), fyne.TextAlignCenter, fyne.TextStyle{})
 			contentBox.Add(container.NewCenter(endLabel))
 			contentBox.Refresh()
 		})
@@ -3416,7 +3546,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 }
 
 func placeholderProfileIcon(size int) image.Image {
-	return image.NewPaletted(image.Rect(0, 0, size, size), color.Palette{theme.Color(theme.ColorNameDisabled)})
+	return image.NewPaletted(image.Rect(0, 0, size, size), color.Palette{theme.Color(theme.ColorNameInputBorder)})
 }
 
 func centerCropSquare(src image.Image) image.Image {
@@ -3521,7 +3651,7 @@ func (l *Launcher) refreshProfileIconCanvasFromPNG(target *canvas.Image, iconPNG
 }
 
 func placeholderModThumbnail(size int) image.Image {
-	return image.NewPaletted(image.Rect(0, 0, max(size, 1), max(size, 1)), color.Palette{theme.Color(theme.ColorNameDisabled)})
+	return image.NewPaletted(image.Rect(0, 0, max(size, 1), max(size, 1)), color.Palette{theme.Color(theme.ColorNameInputBorder)})
 }
 
 func (l *Launcher) modThumbnailImage(modID string, fallbackSize int) image.Image {

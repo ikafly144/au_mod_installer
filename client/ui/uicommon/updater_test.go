@@ -2,9 +2,13 @@ package uicommon
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/test"
 
 	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
@@ -180,4 +184,72 @@ func TestCheckAvailableUpdate(t *testing.T) {
 	}
 	_, _, errOffline := stateOffline.CheckAvailableUpdate()
 	assert.Error(t, errOffline)
+}
+
+func TestResolveUpdateTagForDeprecatedClient(t *testing.T) {
+	t.Run("accepts newer tag", func(t *testing.T) {
+		mock := &mockRestClient{
+			versionInfo: &restcommon.VersionInfo{
+				Branches: []restcommon.BranchInfo{{Name: "stable", Version: "v2.0.0"}},
+			},
+		}
+		tag, err := resolveUpdateTagForDeprecatedClient(mock, nil, "v1.5.0")
+		assert.NoError(t, err)
+		assert.Equal(t, "v2.0.0", tag)
+	})
+
+	t.Run("rejects same or older tag", func(t *testing.T) {
+		mock := &mockRestClient{
+			versionInfo: &restcommon.VersionInfo{
+				Branches: []restcommon.BranchInfo{{Name: "stable", Version: "v1.5.0"}},
+			},
+		}
+		for _, cur := range []string{"v1.5.0", "v1.6.0"} {
+			tag, err := resolveUpdateTagForDeprecatedClient(mock, nil, cur)
+			assert.Empty(t, tag, cur)
+			assert.ErrorIs(t, err, errNoNewerVersionAvailable, cur)
+		}
+	})
+
+	t.Run("falls back to stable when branch tag is older or equal", func(t *testing.T) {
+		prevApp := fyne.CurrentApp()
+		app := test.NewApp()
+		t.Cleanup(func() { fyne.SetCurrentApp(prevApp) })
+		defer app.Quit()
+		app.Preferences().SetString("core.update_branch", "preview")
+		mock := &mockRestClient{
+			versionInfo: &restcommon.VersionInfo{
+				Branches: []restcommon.BranchInfo{
+					{Name: "preview", Version: "v1.5.0"},
+					{Name: "stable", Version: "v2.0.0"},
+				},
+			},
+		}
+		tag, err := resolveUpdateTagForDeprecatedClient(mock, app, "v1.5.0")
+		assert.NoError(t, err)
+		assert.Equal(t, "v2.0.0", tag)
+	})
+
+	t.Run("accepts valid tag for devel or empty version", func(t *testing.T) {
+		mock := &mockRestClient{
+			versionInfo: &restcommon.VersionInfo{
+				Branches: []restcommon.BranchInfo{{Name: "stable", Version: "v1.5.0"}},
+			},
+		}
+		for _, cur := range []string{"(devel)", ""} {
+			tag, err := resolveUpdateTagForDeprecatedClient(mock, nil, cur)
+			assert.NoError(t, err, cur)
+			assert.Equal(t, "v1.5.0", tag, cur)
+		}
+	})
+
+	t.Run("propagates fetch error and empty release info", func(t *testing.T) {
+		fetchErr := errors.New("boom")
+		_, err := resolveUpdateTagForDeprecatedClient(&mockRestClient{err: fetchErr}, nil, "v1.0.0")
+		assert.ErrorIs(t, err, fetchErr)
+
+		_, err = resolveUpdateTagForDeprecatedClient(&mockRestClient{versionInfo: &restcommon.VersionInfo{}}, nil, "v1.0.0")
+		assert.Error(t, err)
+		assert.NotErrorIs(t, err, errNoNewerVersionAvailable)
+	})
 }

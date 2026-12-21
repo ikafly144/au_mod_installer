@@ -1,7 +1,6 @@
 package discord
 
 import (
-	"log/slog"
 	"sync"
 	"time"
 
@@ -18,18 +17,17 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 		sentJoinRequests:             make(map[uint64]time.Time),
 	}
 	ds.resetReady()
-	client.SetRelationshipGroupsUpdatedCallback(func(userId uint64) {
-		ds.relationshipsMu.Lock()
-		friends, err := ds.GetFriends()
-		if err != nil {
-			slog.Warn("Failed to get friends during relationship update", "error", err)
-			ds.relationshipsMu.Unlock()
-			return
-		}
-		for _, callback := range ds.relationShipChangedCallbacks {
-			callback(friends)
-		}
-		ds.relationshipsMu.Unlock()
+	notifyRelChanged := func() {
+		ds.notifyRelationshipsChanged()
+	}
+	client.SetRelationshipGroupsUpdatedCallback(func(_ uint64) {
+		notifyRelChanged()
+	})
+	client.SetRelationshipCreatedCallback(func(_ uint64, _ bool) {
+		notifyRelChanged()
+	})
+	client.SetRelationshipDeletedCallback(func(_ uint64, _ bool) {
+		notifyRelChanged()
 	})
 	client.SetActivityInviteCreatedCallback(func(invite *discord.ActivityInvite) {
 		ds.activityInviteMu.Lock()
@@ -56,14 +54,19 @@ type DiscordService struct {
 
 	idleActivity    *discord.Activity
 	currentActivity *discord.Activity
+	activityGen     uint64
 	activityMu      sync.Mutex
+	activitySendMu  sync.Mutex
 
 	queueMu sync.Mutex
 	queue   []string
 
-	signInMu  sync.Mutex
-	signingIn bool
-	loggedIn  bool
+	signInMu     sync.Mutex
+	signingIn    bool
+	loggedIn     bool
+	clientReady  bool
+	authGen      uint64
+	cachedUserID uint64
 
 	relationShipChangedCallbacks map[int]func([]discord.UserHandle)
 	nextRelationshipCallbackID   int

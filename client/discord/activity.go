@@ -11,6 +11,9 @@ import (
 )
 
 func (s *DiscordService) SetIdleActivityEnabled(enabled bool) {
+	s.activitySendMu.Lock()
+	defer s.activitySendMu.Unlock()
+
 	s.activityMu.Lock()
 	if s.idleActivityEnabled == enabled {
 		s.activityMu.Unlock()
@@ -21,6 +24,7 @@ func (s *DiscordService) SetIdleActivityEnabled(enabled bool) {
 		if s.currentActivity != nil && s.currentActivity == s.idleActivity {
 			s.currentActivity = nil
 			s.idleActivity = nil
+			s.activityGen++
 			s.activityMu.Unlock()
 			s.client.ClearRichPresence()
 			return
@@ -29,7 +33,7 @@ func (s *DiscordService) SetIdleActivityEnabled(enabled bool) {
 		return
 	}
 	s.activityMu.Unlock()
-	s.updateIdleActivity()
+	s.updateIdleActivityLocked()
 }
 
 func (s *DiscordService) IsIdleActivityEnabled() bool {
@@ -39,22 +43,26 @@ func (s *DiscordService) IsIdleActivityEnabled() bool {
 }
 
 func (s *DiscordService) SetIdleActivity(provider func() *discord.Activity, callback func(*discord.ClientResult)) {
+	s.activitySendMu.Lock()
+	defer s.activitySendMu.Unlock()
+
 	s.activityMu.Lock()
 	s.idleActivityProvider = provider
 	s.idleActivityCallback = callback
 	s.activityMu.Unlock()
-	s.updateIdleActivity()
+	s.updateIdleActivityLocked()
 }
 
-func (s *DiscordService) updateIdleActivity() {
+func (s *DiscordService) updateIdleActivityLocked() {
 	s.activityMu.Lock()
 	if s.idleActivityProvider != nil && s.currentActivity == nil && s.idleActivityEnabled {
 		activity := s.idleActivityProvider()
 		s.idleActivity = activity
 		callback := s.idleActivityCallback
-		s.activityMu.Unlock()
-
 		if activity != nil {
+			s.currentActivity = activity
+			s.activityGen++
+			s.activityMu.Unlock()
 			if callback == nil {
 				callback = func(result *discord.ClientResult) {
 					if !result.Successful() {
@@ -62,15 +70,24 @@ func (s *DiscordService) updateIdleActivity() {
 					}
 				}
 			}
-			s.SetActivity(activity, callback)
+			s.client.UpdateRichPresence(activity, func(arg0 *discord.ClientResult) {
+				if callback != nil {
+					callback(arg0)
+				}
+			})
+			return
 		}
-	} else if s.currentActivity == nil {
+		s.activityMu.Unlock()
+		return
+	}
+	if s.currentActivity == nil {
 		s.idleActivity = nil
+		s.activityGen++
 		s.activityMu.Unlock()
 		s.client.ClearRichPresence()
-	} else {
-		s.activityMu.Unlock()
+		return
 	}
+	s.activityMu.Unlock()
 }
 
 func (s *DiscordService) SetActivity(activity *discord.Activity, callback func(*discord.ClientResult)) {
@@ -78,8 +95,12 @@ func (s *DiscordService) SetActivity(activity *discord.Activity, callback func(*
 		slog.Warn("SetActivity called with nil activity")
 		return
 	}
+	s.activitySendMu.Lock()
+	defer s.activitySendMu.Unlock()
+
 	s.activityMu.Lock()
 	s.currentActivity = activity
+	s.activityGen++
 	if s.idleActivity != nil && activity != s.idleActivity {
 		s.idleActivity = nil
 	}
@@ -92,11 +113,41 @@ func (s *DiscordService) SetActivity(activity *discord.Activity, callback func(*
 	})
 }
 
+func (s *DiscordService) resendCurrentActivity(authGen uint64) {
+	s.activitySendMu.Lock()
+	defer s.activitySendMu.Unlock()
+
+	s.signInMu.Lock()
+	validAuth := s.authGen == authGen && s.loggedIn && s.clientReady
+	s.signInMu.Unlock()
+	if !validAuth || s.client == nil {
+		return
+	}
+
+	s.activityMu.Lock()
+	act := s.currentActivity
+	gen := s.activityGen
+	s.activityMu.Unlock()
+	if act == nil {
+		return
+	}
+
+	s.client.UpdateRichPresence(act, func(res *discord.ClientResult) {
+		if res != nil && !res.Successful() {
+			slog.Warn("Failed to re-send Rich Presence on reconnect", "error", res.ErrorCode(), "activityGen", gen)
+		}
+	})
+}
+
 func (s *DiscordService) ClearActivity() {
+	s.activitySendMu.Lock()
+	defer s.activitySendMu.Unlock()
+
 	s.activityMu.Lock()
 	s.currentActivity = nil
+	s.activityGen++
 	s.activityMu.Unlock()
-	s.updateIdleActivity()
+	s.updateIdleActivityLocked()
 }
 
 func (s *DiscordService) CurrentActivity() (*discord.Activity, bool) {

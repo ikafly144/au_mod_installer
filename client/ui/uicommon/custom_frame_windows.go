@@ -57,6 +57,12 @@ func (s *State) EnableNativeCustomWindowFrame() (func(), error) {
 		return nil, err
 	}
 
+	if app := fyne.CurrentApp(); app != nil {
+		app.Settings().AddListener(func(fyne.Settings) {
+			_ = applyDWMCustomFrame(hwnd)
+		})
+	}
+
 	return nil, nil
 }
 

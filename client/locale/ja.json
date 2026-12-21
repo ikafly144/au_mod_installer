@@ -347,5 +347,16 @@
     "profile.error.failed_to_create_directory": "プロファイルディレクトリの作成に失敗しました: {{.Error}}",
     "profile.error.failed_to_fetch_latest_version": "最新バージョンの取得に失敗しました ({{.ModID}}:{{.VersionID}}): {{.Error}}",
     "launcher.error.game_version_mismatch": "ルームのAmong Usバージョン ({{.RoomVersion}}) とインストールされているゲームのバージョン ({{.GameVersion}}) が一致しません。",
-    "settings.app.version": "バージョン: {{.Version}} ({{.Revision}})"
+    "settings.app.version": "バージョン: {{.Version}} ({{.Revision}})",
+    "update.api_deprecated_message": "このバージョンの Mod of Us はサーバーでのサポートが終了しました。\n続行するには最新バージョンへアップデートしてください。",
+    "update.api_deprecated_open_release": "自動更新の取得に失敗したため、ブラウザでリリースページを開きました。最新版をダウンロードしてインストールしてください。",
+    "update.api_deprecated_no_newer_release": "サーバーに現在より新しいバージョンがまだ公開されていません。時間をおいて再度お試しいただくか、リリースページを確認してください。",
+    "update.open_release_page": "リリースページを開く",
+    "update.api_deprecated_dialog_title": "更新が必要",
+    "update.api_deprecated_dialog_message": "このバージョンの Mod of Us はサーバーでのサポートが終了しました。最新バージョンへアップデートしてください。",
+    "common.exit": "終了",
+    "profile.error.v2_requires_update_title": "アップデートが必要",
+    "profile.error.v2_requires_update_message": "この共有プロファイルは新しいバージョンの Mod of Us（v2 以降）で作成されたため、インポートするにはランチャーのアップデートが必要です。",
+    "launcher.error.v2_join_requires_update_title": "アップデートが必要",
+    "launcher.error.v2_join_requires_update_message": "この参加リンクは新しいバージョンの Mod of Us（v2 以降）で作成されたため、参加するにはランチャーのアップデートが必要です。"
 }

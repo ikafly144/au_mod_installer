@@ -3,10 +3,18 @@ package rest
 import "time"
 
 const (
-	JoinGameErrorInvalidSession  = "invalid_session"
-	JoinGameErrorSessionNotFound = "session_not_found"
-	JoinGameErrorSessionExpired  = "session_expired"
+	JoinGameErrorInvalidSession   = "invalid_session"
+	JoinGameErrorSessionNotFound  = "session_not_found"
+	JoinGameErrorSessionExpired   = "session_expired"
+	ErrorCodeAPIVersionDeprecated = "api_version_deprecated"
 )
+
+type APIErrorResponse struct {
+	Error             string `json:"error"`
+	Code              string `json:"code,omitempty"`
+	DeprecatedVersion string `json:"deprecated_version,omitempty"`
+	LatestVersion     string `json:"latest_version,omitempty"`
+}
 
 type HealthStatus struct {
 	Status string `json:"status"`

@@ -32,6 +32,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/rest"
 	"github.com/ikafly144/au_mod_installer/client/ui"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 )
 
 const AppUserModelID = "com.github.ikafly.au_mod_installer"
@@ -126,6 +127,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 	)
 
 	a := app.New()
+	a.Settings().SetTheme(uitheme.NewAppTheme(a.Settings().Theme()))
 
 	social := sdk.NewClient()
 	activityService := discord.NewDiscordService(social)
@@ -150,7 +152,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 	go func() {
 		for {
 			sdk.RunCallbacks()
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
 	}()
 
@@ -189,6 +191,11 @@ func realMain(sharedURI string, sharedArchive string) error {
 		client = rest.NewClient(server)
 	retry:
 		if _, err := client.GetHealthStatus(); err != nil {
+			if errors.Is(err, rest.ErrAPIVersionDeprecated) {
+				slog.Warn("Server reports this API schema version is deprecated; launching update prompt", "server", server, "error", err)
+				uicommon.RunDeprecatedVersionUpdateWindow(a, client, version)
+				return nil
+			}
 			slog.Error("Failed to connect to server", "error", err)
 			res, winErr := win32.MessageBox(win32.NULL, win32.StrToPwstr(lang.LocalizeKey("error.server_connection_failed", "Failed to connect to server: {{.Error}}\nCheck your connection and try again.", map[string]any{"Error": err})), win32.StrToPwstr(lang.LocalizeKey("error.connection_error", "Connection Error")), win32.MB_ICONERROR|win32.MB_RETRYCANCEL|win32.MB_SETFOREGROUND|win32.MB_TOPMOST)
 			if winErr.NilOrError() != nil {

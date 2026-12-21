@@ -1,9 +1,13 @@
 package rest
 
 import (
+	"errors"
+
 	"github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 )
+
+var ErrAPIVersionDeprecated = errors.New("api version deprecated")
 
 type Client interface {
 	ServerBaseURL() string

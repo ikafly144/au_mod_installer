@@ -46,10 +46,10 @@ func TestApp_ParseJoinGameURI(t *testing.T) {
 		assert.Contains(t, err.Error(), "invalid join game URI")
 	})
 
-	t.Run("unsupported version", func(t *testing.T) {
+	t.Run("unsupported version v2 requires update", func(t *testing.T) {
 		_, err := app.ParseJoinGameURI("mod-of-us://join_game/v2/test-session-123?server=http%3A%2F%2Flocalhost%3A8080")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "unsupported join game URI version")
+		assert.ErrorIs(t, err, ErrJoinGameRequiresUpdate)
 	})
 
 	t.Run("missing server", func(t *testing.T) {
@@ -63,4 +63,31 @@ func TestApp_ParseJoinGameURI(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid join game URI server")
 	})
+}
+
+func TestApp_IsJoinLinkRequiringUpdate(t *testing.T) {
+	assert.True(t, IsJoinLinkRequiringUpdate("mod-of-us://join_game/v2/abc?server=https%3A%2F%2Fmodofus.sabafly.net%2Fapi%2Fv2"))
+	assert.True(t, IsJoinLinkRequiringUpdate("mod-of-us://join_game/v3/abc?server=https%3A%2F%2Fexample.com%2Fapi%2Fv3"))
+	assert.True(t, IsJoinLinkRequiringUpdate("https://modofus.sabafly.net/api/v2/join_game?session_id=abc"))
+	assert.True(t, IsJoinLinkRequiringUpdate("v2/abc"))
+	assert.False(t, IsJoinLinkRequiringUpdate("mod-of-us://join_game/v1/abc?server=https%3A%2F%2Fmodofus.sabafly.net%2Fapi%2Fv1"))
+	assert.False(t, IsJoinLinkRequiringUpdate("https://modofus.sabafly.net/api/v1/join_game?session_id=abc"))
+	assert.False(t, IsJoinLinkRequiringUpdate("v1/abc"))
+	assert.False(t, IsJoinLinkRequiringUpdate("abc"))
+	assert.False(t, IsJoinLinkRequiringUpdate(""))
+}
+
+func TestApp_HandleSharedProfile_RejectsV2(t *testing.T) {
+	app := &App{}
+	_, err := app.HandleSharedProfile("mod-of-us://profile/v2/eJwDAAAAAAE")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrProfileRequiresUpdate)
+
+	_, err = app.HandleSharedProfile("mod-of-us://profile/v9/eJwDAAAAAAE")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrProfileRequiresUpdate)
+
+	_, err = app.HandleSharedProfile("mod-of-us://profile/vx/eJwDAAAAAAE")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrProfileRequiresUpdate)
 }

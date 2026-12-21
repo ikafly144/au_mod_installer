@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 )
+
+var ErrUnsupportedSharedProfileVersion = errors.New("shared profile requires a newer version of Mod of Us")
 
 const (
 	SharedArchiveProfilePath = "mod-of-us.profile.json"
@@ -19,6 +22,8 @@ const (
 )
 
 type sharedArchiveProfileDocument struct {
+	SchemaVersion int            `json:"schema_version,omitempty"`
+	Profile       jsontext.Value `json:"profile,omitempty"`
 	SharedProfile jsontext.Value `json:"sharedprofile"`
 }
 
@@ -97,12 +102,19 @@ func DecodeSharedArchive(reader io.ReaderAt, size int64) (*SharedProfile, []byte
 	if err := json.Unmarshal(profileJSON, &document); err != nil {
 		return nil, nil, fmt.Errorf("failed to parse %s: %w", SharedArchiveProfilePath, err)
 	}
-	if len(document.SharedProfile) == 0 {
+	if document.SchemaVersion > 1 {
+		return nil, nil, fmt.Errorf("%w: schema v%d", ErrUnsupportedSharedProfileVersion, document.SchemaVersion)
+	}
+	payload := document.SharedProfile
+	if len(payload) == 0 && document.SchemaVersion == 1 {
+		payload = document.Profile
+	}
+	if len(payload) == 0 {
 		return nil, nil, fmt.Errorf("sharedprofile is missing in %s", SharedArchiveProfilePath)
 	}
 
 	var shared SharedProfile
-	if err := json.Unmarshal(document.SharedProfile, &shared); err != nil {
+	if err := json.Unmarshal(payload, &shared); err != nil {
 		return nil, nil, fmt.Errorf("failed to parse sharedprofile in %s: %w", SharedArchiveProfilePath, err)
 	}
 

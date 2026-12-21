@@ -73,6 +73,47 @@ func TestDecodeSharedArchive_MissingSharedProfile(t *testing.T) {
 	assert.Nil(t, icon)
 }
 
+func TestDecodeSharedArchive_RejectsV2Schema(t *testing.T) {
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	w, err := zw.Create(SharedArchiveProfilePath)
+	require.NoError(t, err)
+	_, err = w.Write([]byte(`{"schema_version":2,"profile":{"id":"00000000-0000-0000-0000-000000000001","name":"V2"}}`))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	decoded, icon, err := decodeSharedArchiveBytes(buf.Bytes())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrUnsupportedSharedProfileVersion)
+	assert.Nil(t, decoded)
+	assert.Nil(t, icon)
+}
+
+func TestDecodeSharedArchive_ExplicitV1ProfileField(t *testing.T) {
+	source := SharedProfile{
+		ID:   uuid.New(),
+		Name: "Explicit V1",
+	}
+	payload, err := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"profile":        source,
+	})
+	require.NoError(t, err)
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	w, err := zw.Create(SharedArchiveProfilePath)
+	require.NoError(t, err)
+	_, err = w.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	decoded, _, err := decodeSharedArchiveBytes(buf.Bytes())
+	require.NoError(t, err)
+	require.NotNil(t, decoded)
+	assert.Equal(t, source.ID, decoded.ID)
+	assert.Equal(t, source.Name, decoded.Name)
+}
+
 func TestDecodeSharedArchive_EmptyReader(t *testing.T) {
 	decoded, icon, err := decodeSharedArchiveBytes(nil)
 	require.Error(t, err)

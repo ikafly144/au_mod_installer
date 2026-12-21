@@ -6,9 +6,48 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/ikafly144/au_mod_installer/common/rest"
 )
+
+const defaultHTTPTimeout = 30 * time.Second
+
+type HTTPStatusError struct {
+	StatusCode    int
+	Code          string
+	Message       string
+	LatestVersion string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("request failed with status code %d", e.StatusCode)
+}
+
+func (e *HTTPStatusError) Unwrap() error {
+	if e != nil && e.StatusCode == http.StatusGone && e.Code == rest.ErrorCodeAPIVersionDeprecated {
+		return ErrAPIVersionDeprecated
+	}
+	return nil
+}
+
+func parseHTTPStatusError(statusCode int, body io.Reader) *HTTPStatusError {
+	statusErr := &HTTPStatusError{StatusCode: statusCode}
+	if body == nil {
+		return statusErr
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil || len(raw) == 0 {
+		return statusErr
+	}
+	var payload rest.APIErrorResponse
+	if err := json.Unmarshal(raw, &payload); err == nil {
+		statusErr.Code = payload.Code
+		statusErr.Message = payload.Error
+		statusErr.LatestVersion = payload.LatestVersion
+	}
+	return statusErr
+}
 
 type clientImpl struct {
 	BaseURL    string
@@ -34,7 +73,7 @@ func WithHTTPClient(httpClient *http.Client) config {
 func NewClient(baseURL string, configs ...config) *clientImpl {
 	client := &clientImpl{
 		BaseURL:    baseURL,
-		HTTPClient: &http.Client{},
+		HTTPClient: &http.Client{Timeout: defaultHTTPTimeout},
 	}
 	for _, config := range configs {
 		config(client)
@@ -90,7 +129,7 @@ func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any,
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("request failed with status code %d", resp.StatusCode)
+		return parseHTTPStatusError(resp.StatusCode, resp.Body)
 	}
 	if rsBody != nil {
 		switch v := rsBody.(type) {

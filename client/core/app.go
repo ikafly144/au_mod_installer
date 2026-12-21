@@ -3,10 +3,9 @@ package core
 import (
 	"compress/zlib"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -38,7 +37,48 @@ const (
 	ProfileVersion                 = "v1"
 	ProfileArchiveDownloadTimeout  = 30 * time.Second
 	ProfileArchiveDownloadMaxBytes = int64(64 << 20)
+	maxSharedProfileURIJSONBytes   = int64(1 << 20)
 )
+
+var (
+	ErrProfileRequiresUpdate  = errors.New("shared profile requires a newer version of Mod of Us")
+	ErrJoinGameRequiresUpdate = errors.New("join game link requires a newer version of Mod of Us")
+)
+
+func isNewerSchemaVersion(version string) bool {
+	if !strings.HasPrefix(version, "v") && !strings.HasPrefix(version, "V") {
+		return false
+	}
+	num, err := strconv.Atoi(version[1:])
+	return err == nil && num > 1
+}
+
+// IsJoinLinkRequiringUpdate reports whether raw refers to a v2+ join link
+// (deep link, HTTP join_game URL under /api/v2/..., or shorthand "v2/<id>").
+func IsJoinLinkRequiringUpdate(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if parsed, err := url.Parse(s); err == nil {
+		if strings.EqualFold(parsed.Scheme, "mod-of-us") && strings.EqualFold(parsed.Host, "join_game") {
+			path := strings.TrimPrefix(parsed.Path, "/")
+			version, sessionID, ok := strings.Cut(path, "/")
+			return ok && sessionID != "" && isNewerSchemaVersion(version)
+		}
+		if strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https") {
+			segments := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+			for i, seg := range segments {
+				if strings.EqualFold(seg, "join_game") && i > 0 && isNewerSchemaVersion(segments[i-1]) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	version, sessionID, ok := strings.Cut(strings.TrimPrefix(s, "/"), "/")
+	return ok && sessionID != "" && !strings.Contains(sessionID, "/") && isNewerSchemaVersion(version)
+}
 
 type App struct {
 	Version            string
@@ -183,6 +223,24 @@ func RoomKeyForCache(room commonrest.RoomInfo, profileID uuid.UUID) string {
 	return strings.ToUpper(strings.TrimSpace(room.LobbyCode)) + "|" + strings.TrimSpace(room.ServerIP) + "|" + fmt.Sprint(room.ServerPort) + "|" + strings.TrimSpace(room.GameVersion) + "|" + profileID.String()
 }
 
+func (a *App) activeJoinableShareForLobby(profileID uuid.UUID, lobby *IPCLobbyInfo, now time.Time) (SharedRoomLink, bool) {
+	if lobby == nil || !lobby.IsConnected || lobby.GameState != "Joined" {
+		return SharedRoomLink{}, false
+	}
+	share := a.GetSharedRoom()
+	if strings.TrimSpace(share.URL) == "" || !share.ExpiresAt.After(now) {
+		return SharedRoomLink{}, false
+	}
+	room, ok := a.CurrentRoomInfo(lobby)
+	if !ok {
+		return SharedRoomLink{}, false
+	}
+	if share.RoomKey != RoomKeyForCache(room, profileID) {
+		return SharedRoomLink{}, false
+	}
+	return share, true
+}
+
 func (a *App) GetLobbyInfo() *IPCLobbyInfo {
 	a.runningProfileMu.Lock()
 	defer a.runningProfileMu.Unlock()
@@ -255,20 +313,23 @@ func (a *App) updateRichPresence() {
 		} else {
 			act.SetState(lang.LocalizeKey("discord.status.in_lobby", "In Lobby")) // TODO: More detailed state based on GameState?
 		}
+		share, canAcceptJoin := a.activeJoinableShareForLobby(profileID, lobby, time.Now())
 		if lobby.MaxPlayers > 0 && lobby.JoinedPlayers > 0 {
-			p := sdk.NewActivityParty()
-			p.SetId(strings.ToLower(lobby.GameState) + "/" + hex.EncodeToString(new(sha256.Sum256([]byte(lobby.MatchMakerIp + ":" + strconv.Itoa(lobby.MatchMakerPort) + "@" + lobby.LobbyCode)))[:]))
-			p.SetMaxSize(int32(lobby.MaxPlayers))
-			p.SetCurrentSize(int32(lobby.JoinedPlayers))
-			if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
-				p.SetPrivacy(sdk.ActivityPartyPrivacyPublic)
-			} else {
-				p.SetPrivacy(sdk.ActivityPartyPrivacyPrivate)
+			lobbyHash := discord.ComputeLobbyHashHex(lobby.MatchMakerIp, lobby.MatchMakerPort, lobby.ServerIP, lobby.ServerPort, lobby.LobbyCode)
+			if partyID := discord.FormatPartyID(lobby.GameState, lobbyHash, canAcceptJoin); partyID != "" {
+				p := sdk.NewActivityParty()
+				p.SetId(partyID)
+				p.SetMaxSize(int32(lobby.MaxPlayers))
+				p.SetCurrentSize(int32(lobby.JoinedPlayers))
+				if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
+					p.SetPrivacy(sdk.ActivityPartyPrivacyPublic)
+				} else {
+					p.SetPrivacy(sdk.ActivityPartyPrivacyPrivate)
+				}
+				act.SetParty(p)
 			}
-			act.SetParty(p)
 		}
-		share := a.GetSharedRoom()
-		if lobby.GameState == "Joined" && share.URL != "" && share.ExpiresAt.After(time.Now()) {
+		if canAcceptJoin {
 			secrets := sdk.NewActivitySecrets()
 			secrets.SetJoin(share.URL)
 			act.SetSecrets(secrets)
@@ -342,18 +403,33 @@ func (a *App) HandleSharedProfile(uri string) (*profile.SharedProfile, error) {
 	if uri, ok = strings.CutPrefix(uri, "mod-of-us://profile/"); !ok {
 		return nil, fmt.Errorf("invalid profile URI")
 	}
-	if uri, ok = strings.CutPrefix(uri, ProfileVersion+"/"); !ok {
+	version, encoded, ok := strings.Cut(uri, "/")
+	if !ok || encoded == "" {
+		return nil, fmt.Errorf("invalid profile version")
+	}
+	if isNewerSchemaVersion(version) {
+		return nil, fmt.Errorf("%w: %s", ErrProfileRequiresUpdate, version)
+	}
+	if version != ProfileVersion {
 		return nil, fmt.Errorf("invalid profile version")
 	}
 
-	reader, err := zlib.NewReader(base64.NewDecoder(base64.RawURLEncoding, strings.NewReader(uri)))
+	reader, err := zlib.NewReader(base64.NewDecoder(base64.RawURLEncoding, strings.NewReader(encoded)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode profile data: %w", err)
 	}
 	defer reader.Close()
 
+	raw, err := io.ReadAll(io.LimitReader(reader, maxSharedProfileURIJSONBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read profile JSON: %w", err)
+	}
+	if int64(len(raw)) > maxSharedProfileURIJSONBytes {
+		return nil, fmt.Errorf("profile data is too large")
+	}
+
 	var prof profile.SharedProfile
-	if err := json.UnmarshalRead(reader, &prof); err != nil {
+	if err := json.Unmarshal(raw, &prof); err != nil {
 		return nil, fmt.Errorf("failed to decode profile JSON: %w", err)
 	}
 
@@ -576,10 +652,16 @@ func (a *App) ParseJoinGameURI(uri string) (*JoinGameLink, error) {
 		return nil, fmt.Errorf("invalid join game URI")
 	}
 	path := strings.TrimPrefix(parsed.Path, "/")
-	if !strings.HasPrefix(path, "v1/") {
+	version, sessionID, ok := strings.Cut(path, "/")
+	if !ok || sessionID == "" {
 		return nil, fmt.Errorf("unsupported join game URI version")
 	}
-	sessionID := strings.TrimPrefix(path, "v1/")
+	if isNewerSchemaVersion(version) {
+		return nil, fmt.Errorf("%w: %s", ErrJoinGameRequiresUpdate, version)
+	}
+	if version != "v1" {
+		return nil, fmt.Errorf("unsupported join game URI version")
+	}
 	values := parsed.Query()
 	serverBase := strings.TrimSpace(values.Get("server"))
 	if serverBase == "" {
