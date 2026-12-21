@@ -52,22 +52,26 @@ import (
 )
 
 type Launcher struct {
-	state                  *uicommon.State
-	launchButton           *widget.Button
-	shareRoomButton        *widget.Button
-	copyRoomLinkButton     *widget.Button
-	inviteFriendsButton    *widget.Button
-	roomVisibilitySelector *widget.Select
-	unpublishRoomButton    *widget.Button
-	roomLinkEntry          *widget.Label
-	roomLinkLabel          *widget.Label
-	roomLinkContainer      *fyne.Container
-	roomLinkTray           *fyne.Container
-	roomLinkTrayToggle     *widget.Button
-	roomLinkTrayExpanded   bool
-	voicePanel             *voicePanel
-	createProfileButton    *widget.Button
-	importProfileButton    *widget.Button
+	state                   *uicommon.State
+	launchButton            *widget.Button
+	shareRoomButton         *widget.Button
+	copyRoomLinkButton      *widget.Button
+	inviteFriendsButton     *widget.Button
+	roomVisibilitySelector  *widget.Select
+	unpublishRoomButton     *widget.Button
+	roomLinkEntry           *widget.Label
+	roomLinkLabel           *widget.Label
+	roomLinkContainer       *fyne.Container
+	roomLinkTray            *fyne.Container
+	roomLinkTrayToggle      *widget.Button
+	roomVoiceToggleCheck    *widget.Check
+	updatingRoomVoiceToggle bool
+	hostHasRoomLinkInfo     bool
+	hostInRoomForVC         bool
+	roomLinkTrayExpanded    bool
+	voicePanel              *voicePanel
+	createProfileButton     *widget.Button
+	importProfileButton     *widget.Button
 
 	profileList       *widget.List
 	profileGrid       *fyne.Container
@@ -614,9 +618,82 @@ func (l *Launcher) setupRoomLinkUI() {
 		l.setRoomLinkTrayExpanded(!l.roomLinkTrayExpanded)
 	})
 	l.roomLinkTrayToggle.Importance = widget.LowImportance
-	l.roomLinkTray = container.NewVBox(l.roomLinkContainer, l.roomLinkTrayToggle)
+	l.roomVoiceToggleCheck = widget.NewCheck(lang.LocalizeKey("voice.host_toggle.label", "Enable proximity VC for this room"), func(checked bool) {
+		if l.updatingRoomVoiceToggle || l.state.Core == nil || l.state.Core.Proximity == nil {
+			return
+		}
+		if !checked {
+			l.state.Core.Proximity.SetHostRoomVoiceEnabled(false)
+			return
+		}
+		ds := l.state.Core.DiscordService
+		if ds != nil && ds.IsLoggedIn() {
+			l.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
+			return
+		}
+		l.updatingRoomVoiceToggle = true
+		l.roomVoiceToggleCheck.SetChecked(false)
+		l.updatingRoomVoiceToggle = false
+		uicommon.StartDiscordAccountLinking(l.state, func() {
+			fyne.Do(func() {
+				if l.state.Core != nil && l.state.Core.Proximity != nil {
+					l.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
+				}
+			})
+		})
+	})
+	l.roomVoiceToggleCheck.Hide()
+	trayHeader := container.NewBorder(nil, nil, l.roomLinkTrayToggle, l.roomVoiceToggleCheck)
+	l.roomLinkTray = container.NewVBox(l.roomLinkContainer, trayHeader)
 	l.setRoomLinkTrayExpanded(false)
 	l.roomLinkTray.Hide()
+}
+
+func (l *Launcher) updateRoomLinkTrayVisibility() {
+	if l.roomLinkTray == nil {
+		return
+	}
+	if l.roomLinkTrayToggle != nil {
+		if l.hostHasRoomLinkInfo {
+			l.roomLinkTrayToggle.Show()
+		} else {
+			l.roomLinkTrayToggle.Hide()
+			l.setRoomLinkTrayExpanded(false)
+		}
+	}
+	if l.roomVoiceToggleCheck != nil {
+		if l.hostInRoomForVC {
+			l.roomVoiceToggleCheck.Show()
+		} else {
+			l.roomVoiceToggleCheck.Hide()
+		}
+	}
+	shouldShow := l.hostHasRoomLinkInfo || l.hostInRoomForVC
+	wasVisible := l.roomLinkTray.Visible()
+	if shouldShow {
+		l.roomLinkTray.Show()
+	} else {
+		l.roomLinkTray.Hide()
+	}
+	if wasVisible != shouldShow && l.content != nil {
+		l.content.Refresh()
+	}
+}
+
+func (l *Launcher) syncHostRoomVoiceToggle(inHostRoom, vcEnabled bool) {
+	if l.roomVoiceToggleCheck == nil {
+		return
+	}
+	changed := l.hostInRoomForVC != inHostRoom
+	l.hostInRoomForVC = inHostRoom
+	if l.roomVoiceToggleCheck.Checked != vcEnabled {
+		l.updatingRoomVoiceToggle = true
+		l.roomVoiceToggleCheck.SetChecked(vcEnabled)
+		l.updatingRoomVoiceToggle = false
+	}
+	if changed {
+		l.updateRoomLinkTrayVisibility()
+	}
 }
 
 func (l *Launcher) setRoomLinkTrayExpanded(expanded bool) {
@@ -661,10 +738,9 @@ func (l *Launcher) applyProfileBorderStyle(bg *canvas.Rectangle, profileID uuid.
 
 func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 	if !running || !l.state.Core.IsDirectJoinEnabledForRunningProfile() {
-		if l.roomLinkTray != nil {
-			l.roomLinkTray.Hide()
-		}
+		l.hostHasRoomLinkInfo = false
 		l.setRoomLinkTrayExpanded(false)
+		l.updateRoomLinkTrayVisibility()
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
 		l.copyRoomLinkButton.Disable()
 		l.shareRoomButton.Disable()
@@ -673,13 +749,9 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 	}
 	room, ok := l.state.Core.CurrentRoomInfo(info)
 	if !ok {
-		if l.roomLinkTray != nil {
-			l.roomLinkTray.Hide()
-			if l.content != nil {
-				l.content.Refresh()
-			}
-		}
+		l.hostHasRoomLinkInfo = false
 		l.setRoomLinkTrayExpanded(false)
+		l.updateRoomLinkTrayVisibility()
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
 		l.copyRoomLinkButton.Disable()
 		l.shareRoomButton.Disable()
@@ -688,12 +760,8 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 		return
 	}
 
-	visible := l.roomLinkTray.Visible()
-	if l.roomLinkTray.Show(); !visible {
-		if l.content != nil {
-			l.content.Refresh()
-		}
-	}
+	l.hostHasRoomLinkInfo = true
+	l.updateRoomLinkTrayVisibility()
 	l.shareRoomButton.Enable()
 	runningProfileID, _ := l.state.Core.CurrentRunningProfileAndPID()
 	key := core.RoomKeyForCache(room, runningProfileID)

@@ -9,7 +9,10 @@ import (
 	"strings"
 )
 
-const lobbyIDHashPrefix = "mod-of-us:prox-vc:v1:"
+const (
+	lobbyIDHashPrefix      = "mod-of-us:prox-vc:v1:"
+	roomVoiceKeyHashPrefix = "mod-of-us:room-vc:v1:"
+)
 
 // NormalizeEndpoint canonicalizes a matchmaker or game server endpoint by stripping
 // URL schemes and paths, separating embedded ports, inferring default ports for
@@ -94,6 +97,18 @@ func ComputeLobbySecret(matchMakerIP string, matchMakerPort int, serverIP string
 		return ""
 	}
 	payload := lobbyIDHashPrefix + roomTag
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+// ComputeRoomVoiceKey generates a domain-separated SHA256 room key for the launcher
+// server's room voice signaling API so the Discord Lobby secret is never sent to the server.
+func ComputeRoomVoiceKey(matchMakerIP string, matchMakerPort int, serverIP string, serverPort int, lobbyCode string) string {
+	roomTag := FormatLobbyEndpointTag(matchMakerIP, matchMakerPort, serverIP, serverPort, lobbyCode)
+	if roomTag == "" {
+		return ""
+	}
+	payload := roomVoiceKeyHashPrefix + roomTag
 	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:])
 }

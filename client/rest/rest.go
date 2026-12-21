@@ -1,9 +1,13 @@
 package rest
 
 import (
+	"errors"
+
 	"github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 )
+
+var ErrRoomVoiceUnavailable = errors.New("room voice api unavailable")
 
 type Client interface {
 	ServerBaseURL() string
@@ -20,4 +24,6 @@ type Client interface {
 	UpdateSharedGameExpiration(sessionID, hostKey string) (*rest.ShareGameResponse, error)
 	DeleteSharedGame(sessionID, hostKey string) error
 	GetJoinGameDownload(sessionID string) (*rest.JoinGameDownloadResponse, error)
+	GetRoomVoiceState(roomKey string) (*rest.RoomVoiceStateResponse, error)
+	SetRoomVoiceState(req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceStateResponse, error)
 }

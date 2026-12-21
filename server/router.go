@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"embed"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"html/template"
@@ -240,6 +241,58 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 		}
 		ctx.JSON(http.StatusOK, rs)
 	})
+	api.GET(rest.EndpointGetRoomVoiceState.Route, func(ctx *gin.Context) {
+		roomKey := strings.TrimSpace(ctx.Query("room_key"))
+		if roomKey == "" {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "room_key is required"})
+			return
+		}
+		rs, err := srv.GetRoomVoiceState(roomKey)
+		if err != nil {
+			if errors.Is(err, service.ErrRoomVoiceInvalidKey) {
+				ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid room_key"})
+				return
+			}
+			slog.ErrorContext(ctx, "Failed to get room voice state", "error", err)
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get room voice state"})
+			return
+		}
+		ctx.JSON(http.StatusOK, rs)
+	})
+
+	api.PUT(rest.EndpointSetRoomVoiceState.Route, func(ctx *gin.Context) {
+		var req rest.SetRoomVoiceStateRequest
+		bodyBytes, err := io.ReadAll(io.LimitReader(ctx.Request.Body, 4096+1))
+		if err != nil {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+			return
+		}
+		if len(bodyBytes) > 4096 {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "request body too large"})
+			return
+		}
+		if err := json.Unmarshal(bodyBytes, &req); err != nil {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid json body"})
+			return
+		}
+		rs, err := srv.SetRoomVoiceState(clientIP(ctx), req)
+		if err != nil {
+			switch {
+			case errors.Is(err, service.ErrRoomVoiceInvalidKey):
+				ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid room_key"})
+			case errors.Is(err, service.ErrRoomVoiceUnauthorized):
+				ctx.JSON(http.StatusForbidden, gin.H{"error": "invalid host key"})
+			case errors.Is(err, service.ErrRoomVoiceRateLimited):
+				ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limited"})
+			default:
+				slog.ErrorContext(ctx, "Failed to set room voice state", "error", err)
+				ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to set room voice state"})
+			}
+			return
+		}
+		ctx.JSON(http.StatusOK, rs)
+	})
+
 	api.GET(rest.EndpointJoinGame.Route, func(ctx *gin.Context) {
 		sessionID := strings.TrimSpace(ctx.Query("session_id"))
 		if sessionID == "" {

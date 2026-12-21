@@ -14,39 +14,60 @@ import (
 )
 
 const (
-	evalInterval            = 50 * time.Millisecond // 20Hz audio spatial update
-	uiNotifyInterval        = 100 * time.Millisecond
-	ipcStaleThreshold       = 3 * time.Second
-	joinSettleDelay         = 350 * time.Millisecond
-	joinMaxWaitDelay        = 1500 * time.Millisecond
-	memberMetaDebounce      = 1500 * time.Millisecond
-	hostConfigDebounce      = 2000 * time.Millisecond
-	disconnectGraceDelay    = 3000 * time.Millisecond
-	rateLimitBackoff        = 2 * time.Minute
-	joiningTimeout          = 15 * time.Second
-	callRetryInitialBackoff = 2 * time.Second
-	callRetryMaxBackoff     = 15 * time.Second
-	callStartGraceDelay     = 3 * time.Second
-	maxConsecutiveCallFails = 3
-	missingLobbySnapTimeout = 3 * time.Second
-	legacyFallbackGrace     = 3 * time.Second
+	evalInterval               = 50 * time.Millisecond // 20Hz audio spatial update
+	uiNotifyInterval           = 100 * time.Millisecond
+	ipcStaleThreshold          = 3 * time.Second
+	joinSettleDelay            = 350 * time.Millisecond
+	joinMaxWaitDelay           = 1500 * time.Millisecond
+	memberMetaDebounce         = 1500 * time.Millisecond
+	hostConfigDebounce         = 2000 * time.Millisecond
+	disconnectGraceDelay       = 3000 * time.Millisecond
+	rateLimitBackoff           = 2 * time.Minute
+	joiningTimeout             = 15 * time.Second
+	callRetryInitialBackoff    = 2 * time.Second
+	callRetryMaxBackoff        = 15 * time.Second
+	callStartGraceDelay        = 3 * time.Second
+	maxConsecutiveCallFails    = 3
+	missingLobbySnapTimeout    = 3 * time.Second
+	legacyFallbackGrace        = 3 * time.Second
+	roomPromptSettleDelay      = 500 * time.Millisecond
+	roomVCPollInactiveInterval = 4 * time.Second
+	roomVCPollActiveInterval   = 10 * time.Second
+	roomVCHeartbeatInterval    = 20 * time.Minute
+	roomVCSyncRetryInterval    = 5 * time.Second
 )
 
 // Controller coordinates Among Us game state, Discord lobby synchronization,
 // 20Hz spatial audio evaluation, and read-only UI ViewState notifications.
 type Controller struct {
-	lobby  LobbyBackend
-	voice  VoiceBackend
-	mapper *PlayerMapper
+	lobby     LobbyBackend
+	voice     VoiceBackend
+	roomVoice RoomVoiceBackend
+	mapper    *PlayerMapper
 
 	mu sync.Mutex
 
-	enabled         bool
-	autoJoin        bool
 	stereoEnabled   bool
 	launcherVersion string
 	userPrefs       UserAudioPrefs
 	defaultCfg      RoomConfig
+
+	// Per-room VC activation & signaling state
+	roomStateGen            uint64
+	roomKey                 string
+	roomVCEnabled           bool
+	userOptedIn             bool
+	hostPromptState         RoomDecision
+	guestDecision           RoomDecision
+	pendingHostEnable       bool
+	wasHostInRoom           bool
+	hostKeys                map[string]string
+	roomVCPollInFlight      bool
+	lastRoomVCPollAt        time.Time
+	roomVCSyncInFlight      bool
+	roomVCSyncConfirmedKey  string
+	lastRoomVCHeartbeatAt   time.Time
+	lastRoomVCSyncAttemptAt time.Time
 
 	// Game / IPC state
 	ipcConnected    bool
@@ -139,11 +160,10 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 		lobby:         lobby,
 		voice:         voice,
 		mapper:        NewPlayerMapper(),
-		enabled:       true,
-		autoJoin:      true,
 		stereoEnabled: true,
 		defaultCfg:    DefaultRoomConfig(),
 		activeConfig:  DefaultRoomConfig(),
+		hostKeys:      make(map[string]string),
 		userPrefs: UserAudioPrefs{
 			ParticipantVolumes: make(map[uint64]float32),
 			LocalMuted:         make(map[uint64]bool),
@@ -242,27 +262,155 @@ func (c *Controller) RemoveViewStateListener(id int) {
 	c.listenersMu.Unlock()
 }
 
-// SetEnabled enables or disables proximity voice globally.
-func (c *Controller) SetEnabled(enabled bool) {
+// SetRoomVoiceBackend sets the server-backed room voice signaling backend.
+func (c *Controller) SetRoomVoiceBackend(backend RoomVoiceBackend) {
 	c.mu.Lock()
-	if c.enabled == enabled {
+	c.roomVoice = backend
+	c.roomVCSyncConfirmedKey = ""
+	c.lastRoomVCPollAt = time.Time{}
+	c.lastRoomVCSyncAttemptAt = time.Time{}
+	c.mu.Unlock()
+	c.wakeRunLoop(false)
+}
+
+func (c *Controller) resetPerRoomStateLocked(newRoomKey string, isHost bool) {
+	c.roomStateGen++
+	c.roomKey = newRoomKey
+	c.roomVCEnabled = false
+	c.userOptedIn = false
+	c.hostPromptState = RoomDecisionUndecided
+	c.guestDecision = RoomDecisionUndecided
+	c.wasHostInRoom = isHost
+	c.roomVCSyncConfirmedKey = ""
+	c.lastRoomVCPollAt = time.Time{}
+	c.lastRoomVCHeartbeatAt = time.Time{}
+	c.lastRoomVCSyncAttemptAt = time.Time{}
+	c.manualDisconnected = false
+	c.manualDisconnectedSecret = ""
+	c.manualJoinSecret = ""
+	c.manualJoinPending = false
+	c.lastSentMemberMeta = nil
+	c.lastSentHostCfg = nil
+	c.joinAttemptID++
+}
+
+// SetHostRoomVoiceEnabled enables or disables proximity VC for the current room as host.
+// If not currently in a room, enabling is remembered as pendingHostEnable for the next room hosted.
+func (c *Controller) SetHostRoomVoiceEnabled(enabled bool) {
+	now := time.Now()
+	c.mu.Lock()
+	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	if roomKey == "" {
+		c.pendingHostEnable = enabled
 		c.mu.Unlock()
+		c.notifyUI(true)
 		return
 	}
-	c.enabled = enabled
+	if c.roomKey != roomKey {
+		c.resetPerRoomStateLocked(roomKey, isHost)
+	}
+	c.roomStateGen++
+	c.pendingHostEnable = false
+	if enabled {
+		c.roomVCEnabled = true
+		c.userOptedIn = true
+		c.hostPromptState = RoomDecisionAccepted
+		c.guestDecision = RoomDecisionAccepted
+		c.manualDisconnected = false
+		c.manualDisconnectedSecret = ""
+		c.manualJoinSecret = secret
+		c.manualJoinPending = secret == ""
+		c.rateLimitUntil = time.Time{}
+		c.callRetryAt = time.Time{}
+		c.callFailCount = 0
+		c.lastError = ""
+		c.lastLeaveErrLobbyID = 0
+		c.missingSnapSince = time.Time{}
+		c.roomVCSyncConfirmedKey = ""
+		c.lastRoomVCSyncAttemptAt = time.Time{}
+		c.mu.Unlock()
+		c.wakeRunLoop(true)
+		c.notifyUI(true)
+		return
+	}
+	c.roomVCEnabled = false
+	c.userOptedIn = false
+	c.hostPromptState = RoomDecisionDeclined
+	c.roomVCSyncConfirmedKey = ""
+	c.lastRoomVCSyncAttemptAt = time.Time{}
+	c.lastError = ""
+	c.lastLeaveErrLobbyID = 0
+	c.callRetryAt = time.Time{}
+	c.callFailCount = 0
 	c.mu.Unlock()
 
-	if !enabled {
-		c.leaveActiveLobbyAndCall()
-	}
+	c.leaveActiveLobbyAndCall()
+	c.wakeRunLoop(true)
 	c.notifyUI(true)
 }
 
-// SetAutoJoin toggles automatic Discord lobby joining upon entering an Among Us room.
-func (c *Controller) SetAutoJoin(autoJoin bool) {
+// DismissHostEnablePrompt dismisses the host room-creation VC prompt without enabling VC.
+func (c *Controller) DismissHostEnablePrompt() {
+	now := time.Now()
 	c.mu.Lock()
-	c.autoJoin = autoJoin
+	roomKey, _, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	if roomKey != "" && c.roomKey != roomKey {
+		c.resetPerRoomStateLocked(roomKey, isHost)
+	}
+	c.hostPromptState = RoomDecisionDeclined
 	c.mu.Unlock()
+	c.notifyUI(true)
+}
+
+// AcceptRoomVoice opts into the current VC-enabled room and joins the Discord lobby/call.
+func (c *Controller) AcceptRoomVoice() {
+	now := time.Now()
+	c.mu.Lock()
+	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	if roomKey != "" && c.roomKey != roomKey {
+		c.resetPerRoomStateLocked(roomKey, isHost)
+	}
+	c.guestDecision = RoomDecisionAccepted
+	c.userOptedIn = true
+	c.manualDisconnected = false
+	c.manualDisconnectedSecret = ""
+	c.manualJoinSecret = secret
+	c.manualJoinPending = secret == ""
+	c.rateLimitUntil = time.Time{}
+	c.callRetryAt = time.Time{}
+	c.callFailCount = 0
+	c.lastError = ""
+	c.lastLeaveErrLobbyID = 0
+	c.missingSnapSince = time.Time{}
+	c.mu.Unlock()
+	c.wakeRunLoop(true)
+	c.notifyUI(true)
+}
+
+// DeclineRoomVoice declines VC for the current room and disconnects if already connected.
+func (c *Controller) DeclineRoomVoice() {
+	now := time.Now()
+	c.mu.Lock()
+	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	if roomKey != "" && c.roomKey != roomKey {
+		c.resetPerRoomStateLocked(roomKey, isHost)
+	}
+	if secret == "" {
+		secret = c.currentSecret
+	}
+	c.guestDecision = RoomDecisionDeclined
+	c.userOptedIn = false
+	c.manualDisconnected = true
+	c.manualDisconnectedSecret = secret
+	c.manualJoinSecret = ""
+	c.manualJoinPending = false
+	c.lastError = ""
+	c.lastLeaveErrLobbyID = 0
+	c.callRetryAt = time.Time{}
+	c.callFailCount = 0
+	c.mu.Unlock()
+
+	c.leaveActiveLobbyAndCall()
 	c.notifyUI(true)
 }
 
@@ -539,6 +687,8 @@ func (c *Controller) OnLegacyLobbyInfo(connected bool, lobbyCode, serverIP strin
 }
 
 // OnGameExited immediately leaves the active voice call and Discord lobby when Among Us closes.
+// It intentionally does not notify the server to disable room VC so host migration does not drop
+// remaining participants; the server TTL handles natural room expiration.
 func (c *Controller) OnGameExited() {
 	c.mu.Lock()
 	c.ipcConnected = false
@@ -546,10 +696,8 @@ func (c *Controller) OnGameExited() {
 	c.lastSnapshot = nil
 	c.legacyRoom = nil
 	c.legacyRoomSince = time.Time{}
-	c.manualDisconnected = false
-	c.manualDisconnectedSecret = ""
-	c.manualJoinSecret = ""
-	c.manualJoinPending = false
+	c.resetPerRoomStateLocked("", false)
+	c.pendingHostEnable = false
 	c.pendingHostCfg = nil
 	c.hostConfigDirtyAt = time.Time{}
 	c.hostUpdateInFlight = false
@@ -568,6 +716,7 @@ func (c *Controller) OnGameExited() {
 // OnDiscordLoggedOut tears down any active Discord lobby/call immediately upon account unlink.
 func (c *Controller) OnDiscordLoggedOut() {
 	c.mu.Lock()
+	c.userOptedIn = false
 	c.manualDisconnected = false
 	c.manualDisconnectedSecret = ""
 	c.manualJoinSecret = ""
@@ -626,49 +775,13 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 
 // ManualJoin manually joins (or rejoins) the Discord proximity lobby/call for the current room.
 func (c *Controller) ManualJoin() {
-	now := time.Now()
-	c.mu.Lock()
-	c.manualDisconnected = false
-	c.manualDisconnectedSecret = ""
-	if c.lobby != nil {
-		secret, _, _, _, _ := c.desiredRoomSessionLocked(now)
-		c.manualJoinSecret = secret
-		c.manualJoinPending = secret == ""
-	} else {
-		c.manualJoinSecret = ""
-		c.manualJoinPending = false
-	}
-	c.rateLimitUntil = time.Time{}
-	c.callRetryAt = time.Time{}
-	c.callFailCount = 0
-	c.lastError = ""
-	c.lastLeaveErrLobbyID = 0
-	c.missingSnapSince = time.Time{}
-	c.mu.Unlock()
-	c.wakeRunLoop(true)
-	c.notifyUI(true)
+	c.AcceptRoomVoice()
 }
 
 // ManualLeave manually disconnects from the Discord voice call and lobby until ManualJoin is pressed
 // or the player joins a new Among Us room.
 func (c *Controller) ManualLeave() {
-	now := time.Now()
-	c.mu.Lock()
-	secret := c.currentSecret
-	if secret == "" && c.lobby != nil {
-		secret, _, _, _, _ = c.desiredRoomSessionLocked(now)
-	}
-	c.manualDisconnected = true
-	c.manualDisconnectedSecret = secret
-	c.manualJoinSecret = ""
-	c.manualJoinPending = false
-	c.lastError = ""
-	c.lastLeaveErrLobbyID = 0
-	c.callRetryAt = time.Time{}
-	c.callFailCount = 0
-	c.mu.Unlock()
-	c.leaveActiveLobbyAndCall()
-	c.notifyUI(true)
+	c.DeclineRoomVoice()
 }
 
 func (c *Controller) runLoop(ctx context.Context) {
@@ -706,11 +819,146 @@ func callRetryBackoff(failCount int) time.Duration {
 	return min(delay, callRetryMaxBackoff)
 }
 
-func (c *Controller) reconcileMembership(now time.Time, force bool) {
-	if c.lobby == nil {
+func (c *Controller) pollRoomVoiceAsync(roomKey string, gen uint64) {
+	c.mu.Lock()
+	backend := c.roomVoice
+	if backend == nil || c.roomVCPollInFlight || roomKey == "" {
+		c.mu.Unlock()
 		return
 	}
+	c.roomVCPollInFlight = true
+	c.lastRoomVCPollAt = time.Now()
+	c.mu.Unlock()
 
+	go func() {
+		state, err := backend.GetRoomVoiceState(roomKey)
+		var shouldLeave bool
+		var changed bool
+
+		c.mu.Lock()
+		c.roomVCPollInFlight = false
+		if c.roomStateGen != gen || c.roomKey != roomKey {
+			c.mu.Unlock()
+			return
+		}
+		if err != nil {
+			c.mu.Unlock()
+			return
+		}
+		wasEnabled := c.roomVCEnabled
+		if c.wasHostInRoom {
+			// If a host (e.g., after migration or rejoining) sees VC already enabled on server
+			// and hasn't explicitly declined it locally, adopt it without prompting to enable.
+			_, hasHostKey := c.hostKeys[roomKey]
+			if !hasHostKey && c.hostPromptState != RoomDecisionDeclined && state.Enabled && !wasEnabled {
+				c.roomVCEnabled = true
+				c.hostPromptState = RoomDecisionAccepted
+				changed = true
+			}
+			c.mu.Unlock()
+			if changed {
+				c.notifyUI(true)
+			}
+			return
+		}
+		c.roomVCEnabled = state.Enabled
+		if state.Enabled != wasEnabled {
+			changed = true
+			if !state.Enabled {
+				c.userOptedIn = false
+				c.guestDecision = RoomDecisionUndecided
+				c.manualDisconnected = false
+				c.manualDisconnectedSecret = ""
+				shouldLeave = c.activeLobbyID != 0 || c.joiningSecret != ""
+			}
+		}
+		c.mu.Unlock()
+
+		if shouldLeave {
+			c.leaveActiveLobbyAndCall()
+		}
+		if changed {
+			c.notifyUI(true)
+		}
+	}()
+}
+
+func (c *Controller) syncRoomVoiceAsync(roomKey, hostKey string, enabled bool, gen uint64) {
+	c.mu.Lock()
+	backend := c.roomVoice
+	if backend == nil || c.roomVCSyncInFlight || roomKey == "" {
+		c.mu.Unlock()
+		return
+	}
+	c.roomVCSyncInFlight = true
+	c.lastRoomVCSyncAttemptAt = time.Now()
+	c.mu.Unlock()
+
+	go func() {
+		state, err := backend.SetRoomVoiceState(roomKey, hostKey, enabled)
+		var wake bool
+		var notify bool
+
+		c.mu.Lock()
+		c.roomVCSyncInFlight = false
+		if err != nil {
+			if errors.Is(err, ErrRoomVoiceUnavailable) {
+				if enabled {
+					if c.roomKey == roomKey && c.roomVCEnabled {
+						c.roomVCSyncConfirmedKey = roomKey + ":on"
+					}
+				} else {
+					delete(c.hostKeys, roomKey)
+					if c.roomKey == roomKey && !c.roomVCEnabled {
+						c.roomVCSyncConfirmedKey = roomKey + ":off"
+					}
+				}
+			} else if c.roomStateGen == gen && c.roomKey == roomKey {
+				c.lastError = err.Error()
+				c.lastLeaveErrLobbyID = 0
+				notify = true
+			}
+			c.mu.Unlock()
+			if notify {
+				c.notifyUI(true)
+			}
+			return
+		}
+		if enabled {
+			if state.HostKey != "" {
+				c.hostKeys[roomKey] = state.HostKey
+			}
+			if c.roomKey == roomKey {
+				if c.roomVCEnabled {
+					c.roomVCSyncConfirmedKey = roomKey + ":on"
+					c.lastRoomVCHeartbeatAt = time.Now()
+				} else {
+					// Host turned VC back off while enable request was in flight; send disable next.
+					c.roomVCSyncConfirmedKey = ""
+					c.lastRoomVCSyncAttemptAt = time.Time{}
+					wake = true
+				}
+			}
+		} else {
+			delete(c.hostKeys, roomKey)
+			if c.roomKey == roomKey {
+				if !c.roomVCEnabled {
+					c.roomVCSyncConfirmedKey = roomKey + ":off"
+				} else {
+					c.roomVCSyncConfirmedKey = ""
+					c.lastRoomVCSyncAttemptAt = time.Time{}
+					wake = true
+				}
+			}
+		}
+		c.mu.Unlock()
+		if wake {
+			c.wakeRunLoop(true)
+		}
+	}()
+}
+
+func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	c.mu.Lock()
 	if c.joiningSecret != "" && !c.joiningStartedAt.IsZero() && now.Sub(c.joiningStartedAt) >= joiningTimeout {
 		c.joinAttemptID++
@@ -719,23 +967,66 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 		c.lastError = "lobby join timed out"
 		c.lastLeaveErrLobbyID = 0
 	}
-	enabled := c.enabled
-	autoJoin := c.autoJoin
+	roomKey, secret, lobbyMeta, memberMeta, isHost, hasReadyIDs := c.desiredRoomSessionLocked(now)
+	prevRoomKey := c.roomKey
+	disconnectedAt := c.disconnectedAt
+	activeLobbyID := c.activeLobbyID
+	currentSecret := c.currentSecret
+	var switchedRoom bool
+	var leftRoom bool
+
+	if roomKey == "" {
+		if prevRoomKey != "" && !disconnectedAt.IsZero() && now.Sub(disconnectedAt) >= disconnectGraceDelay {
+			c.resetPerRoomStateLocked("", false)
+			leftRoom = true
+		}
+	} else if prevRoomKey != roomKey {
+		c.resetPerRoomStateLocked(roomKey, isHost)
+		if isHost && c.pendingHostEnable {
+			c.pendingHostEnable = false
+			c.roomVCEnabled = true
+			c.userOptedIn = true
+			c.hostPromptState = RoomDecisionAccepted
+			c.guestDecision = RoomDecisionAccepted
+		}
+		switchedRoom = true
+	} else {
+		wasHost := c.wasHostInRoom
+		if isHost {
+			c.wasHostInRoom = true
+			if !wasHost && c.roomVCEnabled {
+				c.hostPromptState = RoomDecisionAccepted
+			}
+			if c.pendingHostEnable {
+				c.pendingHostEnable = false
+				c.roomVCEnabled = true
+				c.userOptedIn = true
+				c.hostPromptState = RoomDecisionAccepted
+				c.guestDecision = RoomDecisionAccepted
+			}
+		} else if hasReadyIDs {
+			c.wasHostInRoom = false
+		}
+	}
+
+	roomStateGen := c.roomStateGen
+	roomVCEnabled := c.roomVCEnabled
+	userOptedIn := c.userOptedIn
+	hostPromptState := c.hostPromptState
+	hostKey, hasHostKey := c.hostKeys[roomKey]
+	hasRoomVoice := c.roomVoice != nil
+	roomVCSyncConfirmed := c.roomVCSyncConfirmedKey
+	lastHeartbeatAt := c.lastRoomVCHeartbeatAt
+	lastSyncAttemptAt := c.lastRoomVCSyncAttemptAt
+	lastPollAt := c.lastRoomVCPollAt
+
 	manualDisc := c.manualDisconnected
-	manualDiscSecret := c.manualDisconnectedSecret
-	loggedIn := c.lobby.IsLoggedIn()
-	clientReady := c.lobby.IsClientReady()
-	secret, lobbyMeta, memberMeta, isHost, hasReadyIDs := c.desiredRoomSessionLocked(now)
 	if c.manualJoinPending && secret != "" {
 		c.manualJoinSecret = secret
 		c.manualJoinPending = false
 	}
-	manualJoinSecret := c.manualJoinSecret
-	activeLobbyID := c.activeLobbyID
-	currentSecret := c.currentSecret
 	joiningSecret := c.joiningSecret
 	roomDetectedAt := c.roomDetectedAt
-	disconnectedAt := c.disconnectedAt
 	rateLimitUntil := c.rateLimitUntil
 	memberMetaDirtyAt := c.memberMetaDirtyAt
 	hostConfigDirtyAt := c.hostConfigDirtyAt
@@ -752,6 +1043,69 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	}
 	c.mu.Unlock()
 
+	if leftRoom {
+		c.mapper.ResetResolved()
+		if activeLobbyID != 0 {
+			c.leaveActiveLobbyAndCall()
+		}
+		c.notifyUI(true)
+		return
+	}
+	if switchedRoom {
+		c.mapper.ResetResolved()
+		if activeLobbyID != 0 {
+			c.leaveActiveLobbyAndCall()
+			activeLobbyID = 0
+		}
+		manualDisc = false
+		c.notifyUI(true)
+	}
+
+	// Room disconnected for >= grace period (or no room active).
+	if roomKey == "" {
+		if activeLobbyID != 0 && !disconnectedAt.IsZero() && now.Sub(disconnectedAt) >= disconnectGraceDelay {
+			c.leaveActiveLobbyAndCall()
+		}
+		return
+	}
+
+	// Server-backed room VC signaling runs even when Discord is logged out so guests
+	// still detect VC-enabled rooms and receive the prompt/login bar.
+	if hasRoomVoice {
+		if isHost {
+			if roomVCEnabled {
+				needSync := roomVCSyncConfirmed != roomKey+":on" || lastHeartbeatAt.IsZero() || now.Sub(lastHeartbeatAt) >= roomVCHeartbeatInterval
+				if needSync && (force || lastSyncAttemptAt.IsZero() || now.Sub(lastSyncAttemptAt) >= roomVCSyncRetryInterval) {
+					c.syncRoomVoiceAsync(roomKey, hostKey, true, roomStateGen)
+				}
+			} else if hasHostKey {
+				needSync := roomVCSyncConfirmed != roomKey+":off"
+				if needSync && (force || lastSyncAttemptAt.IsZero() || now.Sub(lastSyncAttemptAt) >= roomVCSyncRetryInterval) {
+					c.syncRoomVoiceAsync(roomKey, hostKey, false, roomStateGen)
+				}
+			} else if hostPromptState != RoomDecisionDeclined {
+				if force || lastPollAt.IsZero() || now.Sub(lastPollAt) >= roomVCPollInactiveInterval {
+					c.pollRoomVoiceAsync(roomKey, roomStateGen)
+				}
+			}
+		} else {
+			pollInterval := roomVCPollInactiveInterval
+			if roomVCEnabled {
+				pollInterval = roomVCPollActiveInterval
+			}
+			if force || lastPollAt.IsZero() || now.Sub(lastPollAt) >= pollInterval {
+				c.pollRoomVoiceAsync(roomKey, roomStateGen)
+			}
+		}
+	}
+
+	if c.lobby == nil {
+		return
+	}
+
+	loggedIn := c.lobby.IsLoggedIn()
+	clientReady := c.lobby.IsClientReady()
+
 	if muteListVal := c.localMuteListValue(cachedSnap); muteListVal != "" {
 		if memberMeta == nil {
 			memberMeta = make(map[string]string, 1)
@@ -759,7 +1113,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 		memberMeta[MemberMetaMuteList] = muteListVal
 	}
 
-	if !enabled || !loggedIn {
+	if !roomVCEnabled || !userOptedIn || !loggedIn {
 		if activeLobbyID != 0 {
 			c.leaveActiveLobbyAndCall()
 		}
@@ -768,35 +1122,22 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	if !clientReady {
 		return
 	}
-
-	// Room disconnected for >= grace period (or no room active).
 	if secret == "" {
-		if activeLobbyID != 0 && !disconnectedAt.IsZero() && now.Sub(disconnectedAt) >= disconnectGraceDelay {
-			c.leaveActiveLobbyAndCall()
-		}
 		return
 	}
 
-	// Switched to a different Among Us lobby: reset manualDisconnected and leave previous lobby.
-	if (currentSecret != "" && currentSecret != secret) || (manualDisc && manualDiscSecret != "" && manualDiscSecret != secret) {
+	// Switched Discord secret within the same room key (defensive fallback).
+	if currentSecret != "" && currentSecret != secret {
 		c.mu.Lock()
 		c.joinAttemptID++
-		c.manualDisconnected = false
-		c.manualDisconnectedSecret = ""
-		if c.manualJoinSecret != secret {
-			c.manualJoinSecret = ""
-			c.manualJoinPending = false
-		}
 		c.lastSentMemberMeta = nil
 		c.lastSentHostCfg = nil
 		c.mu.Unlock()
 		c.mapper.ResetResolved()
 		if activeLobbyID != 0 {
 			c.leaveActiveLobbyAndCall()
+			activeLobbyID = 0
 		}
-		manualDisc = false
-		manualJoinSecret = ""
-		activeLobbyID = 0
 	}
 
 	if manualDisc {
@@ -809,10 +1150,6 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 
 	// Need to join a lobby.
 	if activeLobbyID == 0 {
-		manualApproved := manualJoinSecret != "" && manualJoinSecret == secret
-		if !autoJoin && !force && !manualApproved {
-			return
-		}
 		if joiningSecret == secret {
 			return
 		}
@@ -831,7 +1168,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			c.mu.Unlock()
 			return
 		}
-		if c.manualDisconnected {
+		if !c.roomVCEnabled || !c.userOptedIn || c.manualDisconnected {
 			c.mu.Unlock()
 			return
 		}
@@ -874,7 +1211,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 				c.notifyUI(true)
 				return
 			}
-			if c.sessionGen != joinGen || !c.enabled || c.manualDisconnected {
+			if c.sessionGen != joinGen || !c.roomVCEnabled || !c.userOptedIn || c.manualDisconnected {
 				shouldLeave := c.activeLobbyID != lobbyID
 				c.mu.Unlock()
 				if shouldLeave {
@@ -1047,7 +1384,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 		}
 		c.mu.Lock()
 		metaGen := c.sessionGen
-		if c.activeLobbyID != activeLobbyID || c.currentSecret != secret || c.manualDisconnected || !c.enabled {
+		if c.activeLobbyID != activeLobbyID || c.currentSecret != secret || c.manualDisconnected || !c.roomVCEnabled || !c.userOptedIn {
 			c.mu.Unlock()
 			return
 		}
@@ -1105,57 +1442,61 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	}
 }
 
-func (c *Controller) desiredRoomSessionLocked(now time.Time) (secret string, lobbyMeta, memberMeta map[string]string, isHost bool, hasReadyIDs bool) {
+func (c *Controller) desiredRoomSessionLocked(now time.Time) (roomKey, secret string, lobbyMeta, memberMeta map[string]string, isHost bool, hasReadyIDs bool) {
+	lobbyReady := c.lobby != nil && c.lobby.IsClientReady()
 	if c.hasFreshV2Locked(now) {
 		if !c.lastSnapshot.Connected || strings.TrimSpace(c.lastSnapshot.LobbyCode) == "" {
-			return "", nil, nil, false, false
+			return "", "", nil, nil, false, false
 		}
 		s := c.lastSnapshot
+		roomKey = ComputeRoomVoiceKey(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
 		secret = ComputeLobbySecret(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
 		isHost = s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
 		memberMeta = encodeLocalMemberMetaWithVersion(s, c.launcherVersion)
 		hasReadyIDs = s.LocalClientID > 0 && s.LocalPlayerID >= 0
-		if isHost && c.lobby.IsClientReady() {
+		if isHost && lobbyReady {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				lobbyMeta = attachLobbyLauncherVersion(EncodeLobbyMetadata(c.defaultCfg, uid), c.launcherVersion)
 				memberMeta = mergeHostMetaIntoMemberMeta(memberMeta, lobbyMeta)
 			}
 		}
-		return secret, lobbyMeta, memberMeta, isHost, hasReadyIDs
+		return roomKey, secret, lobbyMeta, memberMeta, isHost, hasReadyIDs
 	}
 
 	if c.lastSnapshot != nil && c.lastSnapshot.Connected && strings.TrimSpace(c.lastSnapshot.LobbyCode) != "" {
 		s := c.lastSnapshot
+		roomKey = ComputeRoomVoiceKey(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
 		secret = ComputeLobbySecret(s.MatchMakerIP, s.MatchMakerPort, s.ServerIP, s.ServerPort, s.LobbyCode)
 		isHost = s.HostClientID > 0 && s.LocalClientID > 0 && s.HostClientID == s.LocalClientID
 		memberMeta = encodeLocalMemberMetaWithVersion(s, c.launcherVersion)
 		hasReadyIDs = s.LocalClientID > 0 && s.LocalPlayerID >= 0
-		if isHost && c.lobby.IsClientReady() {
+		if isHost && lobbyReady {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				lobbyMeta = attachLobbyLauncherVersion(EncodeLobbyMetadata(c.defaultCfg, uid), c.launcherVersion)
 				memberMeta = mergeHostMetaIntoMemberMeta(memberMeta, lobbyMeta)
 			}
 		}
-		return secret, lobbyMeta, memberMeta, isHost, hasReadyIDs
+		return roomKey, secret, lobbyMeta, memberMeta, isHost, hasReadyIDs
 	}
 
 	if !c.v2SessionSeen && c.legacyRoom != nil && c.legacyRoom.Connected && strings.TrimSpace(c.legacyRoom.LobbyCode) != "" {
 		r := c.legacyRoom
+		roomKey = ComputeRoomVoiceKey(r.MatchMakerIP, r.MatchMakerPort, r.ServerIP, r.ServerPort, r.LobbyCode)
 		secret = ComputeLobbySecret(r.MatchMakerIP, r.MatchMakerPort, r.ServerIP, r.ServerPort, r.LobbyCode)
 		isHost = r.IsHost
 		hasReadyIDs = true
 		if c.launcherVersion != "" {
 			memberMeta = map[string]string{MemberMetaLauncherVersion: c.launcherVersion}
 		}
-		if isHost && c.lobby.IsClientReady() {
+		if isHost && lobbyReady {
 			if uid, ok := c.lobby.CurrentUserID(); ok {
 				lobbyMeta = attachLobbyLauncherVersion(EncodeLobbyMetadata(c.defaultCfg, uid), c.launcherVersion)
 				memberMeta = mergeHostMetaIntoMemberMeta(memberMeta, lobbyMeta)
 			}
 		}
-		return secret, lobbyMeta, memberMeta, isHost, hasReadyIDs
+		return roomKey, secret, lobbyMeta, memberMeta, isHost, hasReadyIDs
 	}
-	return "", nil, nil, false, false
+	return "", "", nil, nil, false, false
 }
 
 func attachLobbyLauncherVersion(lobbyMeta map[string]string, launcherVersion string) map[string]string {
@@ -1570,8 +1911,6 @@ func extractHostLauncherVersion(lobbySnap *LobbyStateSnapshot, hostUID uint64) s
 func (c *Controller) SnapshotViewState() ViewState {
 	now := time.Now()
 	c.mu.Lock()
-	enabled := c.enabled
-	autoJoin := c.autoJoin
 	stereoEnabled := c.stereoEnabled
 	ipcConnected := c.ipcConnected
 	v2Seen := c.v2SessionSeen
@@ -1579,6 +1918,17 @@ func (c *Controller) SnapshotViewState() ViewState {
 	snap := c.lastSnapshot
 	snapAt := c.lastSnapshotAt
 	legacy := c.legacyRoom
+	roomKey, _, _, _, _, hasReadyIDs := c.desiredRoomSessionLocked(now)
+	sameRoom := roomKey != "" && c.roomKey == roomKey
+	roomVCEnabled := sameRoom && c.roomVCEnabled
+	userOptedIn := sameRoom && c.userOptedIn
+	hostPromptState := RoomDecisionUndecided
+	guestDecision := RoomDecisionUndecided
+	if sameRoom {
+		hostPromptState = c.hostPromptState
+		guestDecision = c.guestDecision
+	}
+	roomDetectedAt := c.roomDetectedAt
 	lobbyID := c.activeLobbyID
 	joiningSecret := c.joiningSecret
 	callStartedLobbyID := c.callStartedLobbyID
@@ -1606,8 +1956,9 @@ func (c *Controller) SnapshotViewState() ViewState {
 	c.mu.Unlock()
 
 	vs := ViewState{
-		Enabled:                 enabled,
-		AutoJoin:                autoJoin,
+		RoomKey:                 roomKey,
+		RoomVCEnabled:           roomVCEnabled,
+		UserOptedIn:             userOptedIn,
 		StereoEnabled:           stereoEnabled,
 		IPCConnected:            ipcConnected,
 		IPCStale:                ipcConnected && snap != nil && now.Sub(snapAt) > ipcStaleThreshold,
@@ -1682,7 +2033,11 @@ func (c *Controller) SnapshotViewState() ViewState {
 	} else {
 		vs.CallStatus = CallStatusDisconnected
 	}
-	vs.Joining = (joiningSecret != "") || (lobbyID != 0 && callStartedLobbyID == 0 && !manualDisconnected && enabled && vs.CallStatus == CallStatusDisconnected && !vs.RateLimited)
+	vs.Joining = (joiningSecret != "") || (lobbyID != 0 && callStartedLobbyID == 0 && !manualDisconnected && roomVCEnabled && userOptedIn && vs.CallStatus == CallStatusDisconnected && !vs.RateLimited)
+	vs.ConnectedToVCRoom = vs.InGameRoom && roomVCEnabled && userOptedIn && vs.DiscordLoggedIn && !manualDisconnected
+	vs.NeedsHostEnablePrompt = vs.InGameRoom && inGameHost && !roomVCEnabled && hostPromptState == RoomDecisionUndecided && hasReadyIDs && !roomDetectedAt.IsZero() && now.Sub(roomDetectedAt) >= roomPromptSettleDelay
+	vs.NeedsGuestJoinPrompt = vs.InGameRoom && roomVCEnabled && !vs.ConnectedToVCRoom && guestDecision == RoomDecisionUndecided && (!inGameHost || hostPromptState != RoomDecisionAccepted)
+	vs.CanReconnectVC = vs.InGameRoom && roomVCEnabled && !vs.ConnectedToVCRoom && !vs.NeedsGuestJoinPrompt
 
 	var localUID uint64
 	if c.lobby != nil && c.lobby.IsLoggedIn() {
@@ -1748,12 +2103,16 @@ func (c *Controller) SnapshotViewState() ViewState {
 			}
 		}
 		isLinked := lp != nil
+		clientID := 0
+		playerID := -1
 		inGameName := ""
 		colorID := -1
 		bodyColorHex := ""
 		shadowColorHex := ""
 		displayAsGhost := false
 		if lp != nil {
+			clientID = lp.ClientID
+			playerID = lp.PlayerID
 			inGameName = strings.TrimSpace(lp.Name)
 			colorID = lp.ColorID
 			bodyColorHex = lp.BodyColor
@@ -1786,10 +2145,13 @@ func (c *Controller) SnapshotViewState() ViewState {
 		}
 		vs.Participants = append(vs.Participants, ParticipantView{
 			UserID:           uid,
+			ClientID:         clientID,
+			PlayerID:         playerID,
 			DisplayName:      name,
 			AvatarURL:        avatarURL,
 			IsSelf:           isSelf,
 			IsLinked:         isLinked,
+			IsConnectedToVC:  true,
 			InGameName:       inGameName,
 			ColorID:          colorID,
 			BodyColorHex:     bodyColorHex,
@@ -1823,9 +2185,51 @@ func (c *Controller) SnapshotViewState() ViewState {
 	if localUID != 0 && (lobbyID != 0 || vs.CallStatus != CallStatusDisconnected) {
 		appendMember(localUID, "", "", VoiceParticipantState{})
 	}
+	if vs.ConnectedToVCRoom && snap != nil {
+		for _, up := range unlinked {
+			if up.Disconnected {
+				continue
+			}
+			inGameName := strings.TrimSpace(up.Name)
+			displayName := inGameName
+			if displayName == "" {
+				if up.PlayerID >= 0 {
+					displayName = fmt.Sprintf("Player %d", up.PlayerID)
+				} else {
+					displayName = fmt.Sprintf("Client %d", up.ClientID)
+				}
+			}
+			displayAsGhost := false
+			if inActiveMatch {
+				if localIsGhost {
+					displayAsGhost = up.IsDead
+				} else if key, ok := playerTrackKey(up); ok {
+					displayAsGhost = revealedDead[key]
+				}
+			}
+			vs.Participants = append(vs.Participants, ParticipantView{
+				UserID:          0,
+				ClientID:        up.ClientID,
+				PlayerID:        up.PlayerID,
+				DisplayName:     displayName,
+				IsSelf:          false,
+				IsLinked:        true,
+				IsConnectedToVC: false,
+				InGameName:      inGameName,
+				ColorID:         up.ColorID,
+				BodyColorHex:    up.BodyColor,
+				ShadowColorHex:  up.ShadowColor,
+				DisplayAsGhost:  displayAsGhost,
+				UserVolumePct:   100,
+			})
+		}
+	}
 	sort.Slice(vs.Participants, func(i, j int) bool {
 		if vs.Participants[i].IsSelf != vs.Participants[j].IsSelf {
 			return vs.Participants[i].IsSelf
+		}
+		if vs.Participants[i].IsConnectedToVC != vs.Participants[j].IsConnectedToVC {
+			return vs.Participants[i].IsConnectedToVC
 		}
 		ni := vs.Participants[i].InGameName
 		if ni == "" {
@@ -1839,7 +2243,13 @@ func (c *Controller) SnapshotViewState() ViewState {
 		if li != lj {
 			return li < lj
 		}
-		return vs.Participants[i].UserID < vs.Participants[j].UserID
+		if vs.Participants[i].UserID != vs.Participants[j].UserID {
+			return vs.Participants[i].UserID < vs.Participants[j].UserID
+		}
+		if vs.Participants[i].ClientID != vs.Participants[j].ClientID {
+			return vs.Participants[i].ClientID < vs.Participants[j].ClientID
+		}
+		return vs.Participants[i].PlayerID < vs.Participants[j].PlayerID
 	})
 
 	return vs
@@ -1873,8 +2283,9 @@ func (c *Controller) notifyUI(force bool) {
 func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 	now := time.Now()
 	c.mu.Lock()
-	enabled := c.enabled
-	autoJoin := c.autoJoin
+	roomKey := c.roomKey
+	roomVCEnabled := c.roomVCEnabled
+	userOptedIn := c.userOptedIn
 	stereoEnabled := c.stereoEnabled
 	ipcConnected := c.ipcConnected
 	v2Seen := c.v2SessionSeen
@@ -1895,8 +2306,9 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 
 	ds := DiagnosticSnapshot{
 		GeneratedAt:    now,
-		Enabled:        enabled,
-		AutoJoin:       autoJoin,
+		RoomKey:        roomKey,
+		RoomVCEnabled:  roomVCEnabled,
+		UserOptedIn:    userOptedIn,
 		StereoEnabled:  stereoEnabled,
 		ActiveLobbyID:  lobbyID,
 		HostVerified:   hostVerified,

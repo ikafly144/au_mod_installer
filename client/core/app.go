@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -329,6 +330,7 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 
 	if activityService != nil {
 		a.Proximity = proximity.NewController(activityService, activityService.Voice())
+		a.Proximity.SetRoomVoiceBackend(restRoomVoiceBackend{client: restClient})
 		a.Proximity.SetLauncherVersion(version)
 		activityService.AddNoAudioInputCallback(func(inputDetected bool) {
 			if a.Proximity != nil {
@@ -343,6 +345,58 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 	}
 
 	return a, nil
+}
+
+type restRoomVoiceBackend struct {
+	client rest.Client
+}
+
+func (b restRoomVoiceBackend) GetRoomVoiceState(roomKey string) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.GetRoomVoiceState(roomKey)
+	if err != nil {
+		if errors.Is(err, rest.ErrRoomVoiceUnavailable) {
+			return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+		}
+		return proximity.RoomVoiceState{}, err
+	}
+	if rs == nil {
+		return proximity.RoomVoiceState{RoomKey: roomKey}, nil
+	}
+	return proximity.RoomVoiceState{
+		RoomKey:   rs.RoomKey,
+		Enabled:   rs.Enabled,
+		HostKey:   rs.HostKey,
+		ExpiresAt: rs.ExpiresAt,
+	}, nil
+}
+
+func (b restRoomVoiceBackend) SetRoomVoiceState(roomKey, hostKey string, enabled bool) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.SetRoomVoiceState(commonrest.SetRoomVoiceStateRequest{
+		RoomKey: roomKey,
+		HostKey: hostKey,
+		Enabled: enabled,
+	})
+	if err != nil {
+		if errors.Is(err, rest.ErrRoomVoiceUnavailable) {
+			return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+		}
+		return proximity.RoomVoiceState{}, err
+	}
+	if rs == nil {
+		return proximity.RoomVoiceState{RoomKey: roomKey, Enabled: enabled}, nil
+	}
+	return proximity.RoomVoiceState{
+		RoomKey:   rs.RoomKey,
+		Enabled:   rs.Enabled,
+		HostKey:   rs.HostKey,
+		ExpiresAt: rs.ExpiresAt,
+	}, nil
 }
 
 func (a *App) Close() {

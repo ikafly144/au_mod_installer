@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -175,4 +176,95 @@ func TestRouter_JoinGame_HTML(t *testing.T) {
 		assert.Contains(t, joinRec.Body.String(), "参加リンクを開けませんでした。")
 		assert.Contains(t, joinRec.Body.String(), "error_type=session_not_found")
 	})
+}
+
+func TestRouter_RoomVoice(t *testing.T) {
+	srv := service.NewModService(nil)
+	handler := router(srv, staticVersionInfoProvider{}, "", "")
+	roomKey := strings.Repeat("0123456789abcdef", 4)
+
+	// Missing or invalid room key -> 400
+	req := httptest.NewRequest(http.MethodGet, "/room_voice", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	req = httptest.NewRequest(http.MethodGet, "/room_voice?room_key=invalid", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Initial GET -> enabled=false
+	req = httptest.NewRequest(http.MethodGet, "/room_voice?room_key="+roomKey, nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var rs restcommon.RoomVoiceStateResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rs))
+	assert.False(t, rs.Enabled)
+	assert.Empty(t, rs.HostKey)
+
+	// Invalid JSON -> 400
+	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewBufferString("{bad"))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Host enables room voice -> 200 with host_key
+	body, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
+	req.RemoteAddr = "192.0.2.1:1234"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var enableRs restcommon.RoomVoiceStateResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &enableRs))
+	assert.True(t, enableRs.Enabled)
+	assert.NotEmpty(t, enableRs.HostKey)
+
+	// Guest GET sees enabled=true without host_key
+	req = httptest.NewRequest(http.MethodGet, "/room_voice?room_key="+roomKey, nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var guestRs restcommon.RoomVoiceStateResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &guestRs))
+	assert.True(t, guestRs.Enabled)
+	assert.Empty(t, guestRs.HostKey)
+
+	// Unauthorized PUT -> 403
+	badBody, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, HostKey: "wrong", Enabled: false})
+	require.NoError(t, err)
+	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(badBody))
+	req.RemoteAddr = "192.0.2.2:1234"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// Host disables -> 200
+	disableBody, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, HostKey: enableRs.HostKey, Enabled: false})
+	require.NoError(t, err)
+	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(disableBody))
+	req.RemoteAddr = "192.0.2.1:1234"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var disableRs restcommon.RoomVoiceStateResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &disableRs))
+	assert.False(t, disableRs.Enabled)
+
+	// Rate limit -> 429
+	for i := 0; i < 30; i++ {
+		req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(disableBody))
+		req.RemoteAddr = "192.0.2.99:1234"
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(disableBody))
+	req.RemoteAddr = "192.0.2.99:1234"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
 }

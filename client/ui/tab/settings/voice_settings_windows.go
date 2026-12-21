@@ -93,26 +93,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	}
 
 	// --- Section 1: General ---
-	enabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.enabled", "Enable Proximity Voice Chat"), nil, voiceRefresh.Request)
-	autoJoinCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.auto_join", "Auto-join VC when entering a room"), nil, voiceRefresh.Request)
-
 	stereoEnabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.stereo_enabled", "Enable Stereo Spatial Audio (Left/Right Panning)"), nil, voiceRefresh.Request)
-
-	debugSessionBtn := widget.NewButtonWithIcon(
-		lang.LocalizeKey("settings.voice.debug_button", "Voice Diagnostics"),
-		theme.InfoIcon(),
-		func() {
-			uicommon.ShowVoiceDebugDialog(s.state)
-		},
-	)
-	debugBtnRow := newWrapRow(voiceRefresh.Request, debugSessionBtn)
-	initialDebugVisible := cur.DefaultRoomConfig.DebugMode
-	if s.state.Core != nil && s.state.Core.Proximity != nil {
-		initialDebugVisible = s.state.Core.Proximity.SnapshotViewState().ActiveConfig.DebugMode
-	}
-	if !initialDebugVisible {
-		debugBtnRow.Hide()
-	}
 
 	// --- Section 2: Audio Devices & Volume ---
 	defaultDevLabel := lang.LocalizeKey("settings.voice.device.system_default", "System Default")
@@ -609,8 +590,6 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	syncWidgetsToUI := func() {
 		updating = true
 
-		enabledCheck.SetChecked(cur.Enabled)
-		autoJoinCheck.SetChecked(cur.AutoJoin)
 		stereoEnabledCheck.SetChecked(cur.StereoEnabled)
 
 		inputVolSlider.SetValue(float64(cur.InputVolume))
@@ -651,20 +630,6 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	syncWidgetsToUI()
 
 	// Wire widget callbacks after initial sync.
-	enabledCheck.SetOnChanged(func(b bool) {
-		if updating {
-			return
-		}
-		cur.Enabled = b
-		persistAndApply(false)
-	})
-	autoJoinCheck.SetOnChanged(func(b bool) {
-		if updating {
-			return
-		}
-		cur.AutoJoin = b
-		persistAndApply(false)
-	})
 	stereoEnabledCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
@@ -935,38 +900,12 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		}
 	}
 
-	if s.state.Core != nil && s.state.Core.Proximity != nil {
-		prox := s.state.Core.Proximity
-		lastDebugVis := initialDebugVisible
-		listenerID := prox.AddViewStateListener(func(vs proximity.ViewState) {
-			show := vs.ActiveConfig.DebugMode
-			fyne.Do(func() {
-				if show == lastDebugVis {
-					return
-				}
-				lastDebugVis = show
-				if show {
-					debugBtnRow.Show()
-				} else {
-					debugBtnRow.Hide()
-				}
-				voiceRefresh.Request()
-			})
-		})
-		s.state.RegisterVoiceCleanup(func() {
-			prox.RemoveViewStateListener(listenerID)
-		})
-	}
-
 	generalCard := widget.NewCard(
 		lang.LocalizeKey("settings.voice.card.general", "Proximity Voice General"),
 		"",
 		container.NewVBox(
-			enabledCheck,
-			autoJoinCheck,
 			stereoEnabledCheck,
 			newHintLabel(lang.LocalizeKey("settings.voice.stereo_enabled.hint", "Pans voice left and right based on player position. Distance attenuation and wall muffling remain active even when disabled.")),
-			debugBtnRow,
 		),
 	)
 

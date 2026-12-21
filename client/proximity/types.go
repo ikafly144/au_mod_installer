@@ -41,6 +41,15 @@ const (
 	CallStatusReconnecting VoiceCallStatus = "reconnecting"
 )
 
+// RoomDecision records the user's per-room VC prompt choice.
+type RoomDecision int
+
+const (
+	RoomDecisionUndecided RoomDecision = iota
+	RoomDecisionAccepted
+	RoomDecisionDeclined
+)
+
 // Vec2 represents a 2D coordinate in Among Us world space.
 type Vec2 struct {
 	X float32 `json:"x"`
@@ -132,10 +141,13 @@ type ParticipantAudioTarget struct {
 // ParticipantView is a spoiler-free read-only representation of a lobby voice participant for UI rendering.
 type ParticipantView struct {
 	UserID           uint64
+	ClientID         int
+	PlayerID         int
 	DisplayName      string
 	AvatarURL        string
 	IsSelf           bool
 	IsLinked         bool
+	IsConnectedToVC  bool
 	InGameName       string
 	ColorID          int
 	BodyColorHex     string
@@ -152,8 +164,13 @@ type ParticipantView struct {
 
 // ViewState is a read-only snapshot emitted by Controller to UI listeners.
 type ViewState struct {
-	Enabled                 bool
-	AutoJoin                bool
+	RoomKey                 string
+	RoomVCEnabled           bool
+	UserOptedIn             bool
+	ConnectedToVCRoom       bool
+	NeedsHostEnablePrompt   bool
+	NeedsGuestJoinPrompt    bool
+	CanReconnectVC          bool
 	InGameRoom              bool
 	LobbyCode               string
 	Phase                   GamePhase

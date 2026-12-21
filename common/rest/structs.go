@@ -49,3 +49,16 @@ type JoinGameDownloadResponse struct {
 	Room      RoomInfo  `json:"room"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
+
+type SetRoomVoiceStateRequest struct {
+	RoomKey string `json:"room_key"`
+	HostKey string `json:"host_key,omitempty"`
+	Enabled bool   `json:"enabled"`
+}
+
+type RoomVoiceStateResponse struct {
+	RoomKey   string    `json:"room_key"`
+	Enabled   bool      `json:"enabled"`
+	HostKey   string    `json:"host_key,omitempty"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+}

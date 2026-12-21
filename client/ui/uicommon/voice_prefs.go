@@ -14,8 +14,6 @@ import (
 )
 
 const (
-	prefVoiceEnabled        = "voice.enabled"
-	prefVoiceAutoJoin       = "voice.auto_join"
 	prefVoiceStereoEnabled  = "voice.stereo_enabled"
 	prefVoiceInputDevice    = "voice.input_device"
 	prefVoiceOutputDevice   = "voice.output_device"
@@ -39,8 +37,6 @@ const (
 
 // VoicePreferences holds persisted voice & proximity chat settings.
 type VoicePreferences struct {
-	Enabled           bool
-	AutoJoin          bool
 	StereoEnabled     bool
 	InputDeviceID     string
 	OutputDeviceID    string
@@ -110,8 +106,6 @@ func LoadVoicePreferences() VoicePreferences {
 	}
 
 	return VoicePreferences{
-		Enabled:           prefs.BoolWithFallback(prefVoiceEnabled, true),
-		AutoJoin:          prefs.BoolWithFallback(prefVoiceAutoJoin, true),
 		StereoEnabled:     prefs.BoolWithFallback(prefVoiceStereoEnabled, true),
 		InputDeviceID:     prefs.String(prefVoiceInputDevice),
 		OutputDeviceID:    prefs.String(prefVoiceOutputDevice),
@@ -139,8 +133,6 @@ func LoadVoicePreferences() VoicePreferences {
 // Save persists VoicePreferences to Fyne app preferences.
 func (vp VoicePreferences) Save() {
 	prefs := fyne.CurrentApp().Preferences()
-	prefs.SetBool(prefVoiceEnabled, vp.Enabled)
-	prefs.SetBool(prefVoiceAutoJoin, vp.AutoJoin)
 	prefs.SetBool(prefVoiceStereoEnabled, vp.StereoEnabled)
 	prefs.SetString(prefVoiceInputDevice, vp.InputDeviceID)
 	prefs.SetString(prefVoiceOutputDevice, vp.OutputDeviceID)
@@ -207,8 +199,6 @@ func SaveUserLocalMute(uid uint64, muted bool) {
 func (s *State) ApplyVoicePreferences(vp VoicePreferences) {
 	if s.Core != nil {
 		if s.Core.Proximity != nil {
-			s.Core.Proximity.SetEnabled(vp.Enabled)
-			s.Core.Proximity.SetAutoJoin(vp.AutoJoin)
 			s.Core.Proximity.SetStereoEnabled(vp.StereoEnabled)
 			s.Core.Proximity.SetDefaultHostConfig(vp.DefaultRoomConfig)
 			s.Core.Proximity.SetUserPrefs(vp.UserPrefs)
@@ -291,6 +281,7 @@ func (s *State) InitVoiceSubsystem(ctx context.Context) {
 	s.ApplyVoicePreferences(vp)
 
 	if s.ProximitySimEnabled && s.Core != nil && s.Core.Proximity != nil {
+		s.Core.Proximity.SetHostRoomVoiceEnabled(true)
 		s.VoiceSim = proximity.NewSimulator("SIMVC1")
 		s.VoiceSim.Start(ctx, s.Core.Proximity)
 	}

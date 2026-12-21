@@ -17,6 +17,8 @@ var (
 	EndpointUpdateShareGame     = NewEndpoint("PUT", "/share_game")
 	EndpointDeleteShareGame     = NewEndpoint("DELETE", "/share_game")
 	EndpointJoinGame            = NewEndpoint("GET", "/join_game")
+	EndpointGetRoomVoiceState   = NewEndpoint("GET", "/room_voice")
+	EndpointSetRoomVoiceState   = NewEndpoint("PUT", "/room_voice")
 	EndpointGetVersionInfo      = NewEndpoint("GET", "/version_info")
 )
 

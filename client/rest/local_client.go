@@ -152,3 +152,11 @@ func (f *FileClient) UpdateSharedGameExpiration(sessionID, hostKey string) (*res
 func (f *FileClient) GetJoinGameDownload(sessionID string) (*rest.JoinGameDownloadResponse, error) {
 	return nil, fmt.Errorf("local mode: join game download not available")
 }
+
+func (f *FileClient) GetRoomVoiceState(roomKey string) (*rest.RoomVoiceStateResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) SetRoomVoiceState(req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceStateResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}

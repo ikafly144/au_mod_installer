@@ -10,7 +10,23 @@ var (
 	ErrRateLimited = errors.New("discord rate limited")
 	// ErrNotLoggedIn indicates Discord user is not logged in.
 	ErrNotLoggedIn = errors.New("discord not logged in")
+	// ErrRoomVoiceUnavailable indicates the server room voice signaling API is unavailable.
+	ErrRoomVoiceUnavailable = errors.New("room voice api unavailable")
 )
+
+// RoomVoiceState represents server-backed per-room VC enablement state.
+type RoomVoiceState struct {
+	RoomKey   string
+	Enabled   bool
+	HostKey   string
+	ExpiresAt time.Time
+}
+
+// RoomVoiceBackend abstracts server-backed per-room VC signaling.
+type RoomVoiceBackend interface {
+	GetRoomVoiceState(roomKey string) (RoomVoiceState, error)
+	SetRoomVoiceState(roomKey, hostKey string, enabled bool) (RoomVoiceState, error)
+}
 
 // LobbyMemberInfo represents a member inside a Discord Lobby.
 type LobbyMemberInfo struct {
@@ -91,8 +107,9 @@ type DiagnosticMemberView struct {
 // DiagnosticSnapshot is a point-in-time diagnostic view emitted by Controller.
 type DiagnosticSnapshot struct {
 	GeneratedAt        time.Time
-	Enabled            bool
-	AutoJoin           bool
+	RoomKey            string
+	RoomVCEnabled      bool
+	UserOptedIn        bool
 	StereoEnabled      bool
 	DiscordLoggedIn    bool
 	DiscordClientReady bool

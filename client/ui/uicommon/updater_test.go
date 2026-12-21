@@ -88,6 +88,14 @@ func (m *mockRestClient) GetJoinGameDownload(sessionID string) (*restcommon.Join
 	return nil, nil
 }
 
+func (m *mockRestClient) GetRoomVoiceState(roomKey string) (*restcommon.RoomVoiceStateResponse, error) {
+	return &restcommon.RoomVoiceStateResponse{RoomKey: roomKey}, nil
+}
+
+func (m *mockRestClient) SetRoomVoiceState(req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceStateResponse, error) {
+	return &restcommon.RoomVoiceStateResponse{RoomKey: req.RoomKey, Enabled: req.Enabled}, nil
+}
+
 func TestCheckForUpdatesNoUpdate(t *testing.T) {
 	mock := &mockRestClient{
 		versionInfo: &restcommon.VersionInfo{

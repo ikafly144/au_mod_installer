@@ -9,12 +9,14 @@ import (
 type ModService struct {
 	repo      repository.ModRepository
 	shareGame *shareGameManager
+	roomVoice *roomVoiceManager
 }
 
 func NewModService(repo repository.ModRepository) *ModService {
 	return &ModService{
 		repo:      repo,
 		shareGame: newShareGameManager(),
+		roomVoice: newRoomVoiceManager(),
 	}
 }
 
@@ -63,4 +65,12 @@ func (s *ModService) GetJoinGameMeta(sessionID string) (*restcommon.RoomInfo, er
 	}
 	room := session.Room
 	return &room, nil
+}
+
+func (s *ModService) GetRoomVoiceState(roomKey string) (*restcommon.RoomVoiceStateResponse, error) {
+	return s.roomVoice.get(roomKey)
+}
+
+func (s *ModService) SetRoomVoiceState(ip string, req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceStateResponse, error) {
+	return s.roomVoice.set(ip, req)
 }

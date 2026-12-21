@@ -38,22 +38,44 @@ const (
 )
 
 var (
-	voiceSpeakingStrokeColor   = color.NRGBA{R: 43, G: 138, B: 74, A: 255}
-	voiceBadgeLocalMuteColor   = color.NRGBA{R: 210, G: 65, B: 65, A: 255}
-	voiceBadgeRemoteDeafColor  = color.NRGBA{R: 150, G: 35, B: 35, A: 255}
-	voiceBadgeRemoteMuteColor  = color.NRGBA{R: 110, G: 115, B: 125, A: 255}
-	voiceBadgeUnlinkedBgColor  = color.NRGBA{R: 180, G: 105, B: 14, A: 255}
-	voiceStatusIdleColor       = color.NRGBA{R: 130, G: 130, B: 130, A: 255}
-	voiceStatusWarnColor       = color.NRGBA{R: 180, G: 120, B: 40, A: 255}
-	voiceStatusErrorColor      = color.NRGBA{R: 210, G: 70, B: 70, A: 255}
-	voiceStatusConnectedColor  = color.NRGBA{R: 43, G: 138, B: 74, A: 255}
-	voiceStatusConnectingColor = color.NRGBA{R: 184, G: 120, B: 10, A: 255}
-	voiceStatusReadyColor      = color.NRGBA{R: 74, G: 120, B: 208, A: 255}
+	voiceSpeakingStrokeColor     = color.NRGBA{R: 43, G: 138, B: 74, A: 255}
+	voiceBadgeLocalMuteColor     = color.NRGBA{R: 210, G: 65, B: 65, A: 255}
+	voiceBadgeRemoteDeafColor    = color.NRGBA{R: 150, G: 35, B: 35, A: 255}
+	voiceBadgeRemoteMuteColor    = color.NRGBA{R: 110, G: 115, B: 125, A: 255}
+	voiceBadgeUnlinkedBgColor    = color.NRGBA{R: 180, G: 105, B: 14, A: 255}
+	voiceBadgeUnconnectedBgColor = color.NRGBA{R: 90, G: 96, B: 108, A: 245}
+	voiceStatusIdleColor         = color.NRGBA{R: 130, G: 130, B: 130, A: 255}
+	voiceStatusWarnColor         = color.NRGBA{R: 180, G: 120, B: 40, A: 255}
+	voiceStatusErrorColor        = color.NRGBA{R: 210, G: 70, B: 70, A: 255}
+	voiceStatusConnectedColor    = color.NRGBA{R: 43, G: 138, B: 74, A: 255}
+	voiceStatusConnectingColor   = color.NRGBA{R: 184, G: 120, B: 10, A: 255}
+	voiceStatusReadyColor        = color.NRGBA{R: 74, G: 120, B: 208, A: 255}
 )
+
+const (
+	voiceViewHidden = iota
+	voiceViewReconnect
+	voiceViewControls
+)
+
+type participantCardKey struct {
+	userID   uint64
+	clientID int
+	playerID int
+}
+
+func cardKeyForParticipant(p proximity.ParticipantView) participantCardKey {
+	if p.UserID != 0 {
+		return participantCardKey{userID: p.UserID}
+	}
+	return participantCardKey{clientID: p.ClientID, playerID: p.PlayerID}
+}
 
 type voiceBarSnapshot struct {
 	initialized     bool
-	visible         bool
+	viewMode        int
+	reconnectLogged bool
+	reconnectInit   bool
 	dotColor        color.NRGBA
 	statusText      string
 	pttVisible      bool
@@ -73,33 +95,34 @@ type voiceBarSnapshot struct {
 	debugInit       bool
 	debugVisible    bool
 	roomConfigText  string
-	unlinkedText    string
 }
 
 type participantCard struct {
-	root            *fyne.Container
-	userID          uint64
-	cardBg          *canvas.Rectangle
-	iconImg         *canvas.Image
-	localMuteBadge  *fyne.Container
-	remoteDeafBadge *fyne.Container
-	remoteMuteBadge *fyne.Container
-	unlinkedBadge   *fyne.Container
-	nameLabel       *widget.Label
-	subLabel        *uitheme.SecondaryText
+	root               *fyne.Container
+	key                participantCardKey
+	cardBg             *canvas.Rectangle
+	iconImg            *canvas.Image
+	unconnectedOverlay *fyne.Container
+	localMuteBadge     *fyne.Container
+	remoteDeafBadge    *fyne.Container
+	remoteMuteBadge    *fyne.Container
+	unlinkedBadge      *fyne.Container
+	nameLabel          *widget.Label
+	subLabel           *uitheme.SecondaryText
 
-	spriteKey      crewSpriteKey
-	hasSprite      bool
-	lastSpeaking   bool
-	hasSpeaking    bool
-	lastName       string
-	lastSub        string
-	lastLocalMute  bool
-	lastRemoteDeaf bool
-	lastRemoteMute bool
-	lastUnlinked   bool
-	hasBadges      bool
-	lastPart       proximity.ParticipantView
+	spriteKey       crewSpriteKey
+	hasSprite       bool
+	lastSpeaking    bool
+	hasSpeaking     bool
+	lastName        string
+	lastSub         string
+	lastLocalMute   bool
+	lastRemoteDeaf  bool
+	lastRemoteMute  bool
+	lastUnlinked    bool
+	lastUnconnected bool
+	hasBadges       bool
+	lastPart        proximity.ParticipantView
 }
 
 type voiceParticipantGridLayout struct {
@@ -177,6 +200,10 @@ type voicePanel struct {
 	launcher *Launcher
 
 	root               *fyne.Container
+	reconnectBar       *fyne.Container
+	reconnectJoinBtn   *widget.Button
+	reconnectLoginBtn  *uicommon.DiscordBlurpleButton
+	controlsBox        *fyne.Container
 	statusDot          *canvas.Circle
 	statusLabel        *widget.Label
 	warningLabel       *widget.Label
@@ -189,16 +216,20 @@ type voicePanel struct {
 	drawerBox          *fyne.Container
 	debugBtn           *widget.Button
 	roomConfigBtn      *widget.Button
-	unlinkedLabel      *widget.Label
 	emptyLabel         *widget.Label
 	participantsGrid   *fyne.Container
 	participantsScroll *container.Scroll
 	simBox             *fyne.Container
 
 	barState    voiceBarSnapshot
-	cards       map[uint64]*participantCard
-	cardOrder   []uint64
+	cards       map[participantCardKey]*participantCard
+	cardOrder   []participantCardKey
 	spriteCache *crewSpriteCache
+
+	activePromptKind   string
+	activePromptRoom   string
+	activePromptDialog dialog.Dialog
+	activePromptCancel func()
 
 	mu              sync.Mutex
 	expanded        bool
@@ -212,7 +243,7 @@ type voicePanel struct {
 func newVoicePanel(l *Launcher) *voicePanel {
 	vp := &voicePanel{
 		launcher:    l,
-		cards:       make(map[uint64]*participantCard),
+		cards:       make(map[participantCardKey]*participantCard),
 		spriteCache: newCrewSpriteCache(),
 	}
 	vp.build()
@@ -337,10 +368,6 @@ func (vp *voicePanel) build() {
 	vp.roomConfigBtn = widget.NewButtonWithIcon(lang.LocalizeKey("voice.room_config.button", "Room Rules"), theme.SettingsIcon(), vp.showRoomConfigDialog)
 	vp.roomConfigBtn.Importance = widget.LowImportance
 
-	vp.unlinkedLabel = widget.NewLabel("")
-	vp.unlinkedLabel.Wrapping = fyne.TextWrapWord
-	vp.unlinkedLabel.Hide()
-
 	vp.emptyLabel = widget.NewLabel(lang.LocalizeKey("voice.participants.empty", "No voice participants"))
 	vp.emptyLabel.Alignment = fyne.TextAlignCenter
 
@@ -372,11 +399,42 @@ func (vp *voicePanel) build() {
 	vp.drawerBox = container.NewVBox(
 		widget.NewSeparator(),
 		drawerHeader,
-		vp.unlinkedLabel,
 		vp.participantsScroll,
 		vp.simBox,
 	)
 	vp.drawerBox.Hide()
+
+	reconnectLabel := widget.NewLabel(lang.LocalizeKey("voice.reconnect_bar.label", "Proximity VC is enabled for this room"))
+	reconnectLabel.Wrapping = fyne.TextWrapWord
+	vp.reconnectJoinBtn = widget.NewButton(lang.LocalizeKey("voice.action.join", "Join VC"), func() {
+		if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+			vp.launcher.state.Core.Proximity.AcceptRoomVoice()
+		}
+	})
+	vp.reconnectJoinBtn.Importance = widget.MediumImportance
+	vp.reconnectLoginBtn = uicommon.NewDiscordBlurpleButton(lang.LocalizeKey("settings.discord_login", "Sign in with Discord"), func() {
+		uicommon.StartDiscordAccountLinking(vp.launcher.state, func() {
+			fyne.Do(func() {
+				if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+					vp.launcher.state.Core.Proximity.AcceptRoomVoice()
+				}
+			})
+		})
+	})
+	vp.reconnectLoginBtn.Hide()
+	vp.reconnectBar = container.NewBorder(
+		nil, nil, nil,
+		container.NewHBox(vp.reconnectJoinBtn, vp.reconnectLoginBtn),
+		reconnectLabel,
+	)
+	vp.reconnectBar.Hide()
+
+	vp.controlsBox = container.NewVBox(
+		compactBar,
+		vp.warningLabel,
+		vp.drawerBox,
+	)
+	vp.controlsBox.Hide()
 
 	bg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
 	bg.CornerRadius = theme.InputRadiusSize()
@@ -384,11 +442,11 @@ func (vp *voicePanel) build() {
 	vp.root = container.NewStack(
 		bg,
 		container.NewPadded(container.NewVBox(
-			compactBar,
-			vp.warningLabel,
-			vp.drawerBox,
+			vp.reconnectBar,
+			vp.controlsBox,
 		)),
 	)
+	vp.root.Hide()
 }
 
 func (vp *voicePanel) widget() fyne.CanvasObject {
@@ -411,19 +469,225 @@ func (vp *voicePanel) setExpanded(exp bool) {
 	vp.root.Refresh()
 }
 
-func (vp *voicePanel) render(vs proximity.ViewState) {
-	if !vs.Enabled {
-		if !vp.barState.initialized || vp.barState.visible {
-			vp.root.Hide()
-			vp.barState.visible = false
-			vp.barState.initialized = true
-		}
+func (vp *voicePanel) closeActivePrompt() {
+	if vp.activePromptCancel != nil {
+		cancel := vp.activePromptCancel
+		vp.activePromptCancel = nil
+		vp.activePromptDialog = nil
+		vp.activePromptKind = ""
+		vp.activePromptRoom = ""
+		cancel()
+	}
+}
+
+func (vp *voicePanel) syncPrompts(vs proximity.ViewState) {
+	if vp.launcher == nil || vp.launcher.state == nil || vp.launcher.state.Window == nil {
 		return
 	}
-	if !vp.barState.initialized || !vp.barState.visible {
-		vp.root.Show()
-		vp.barState.visible = true
+	wantKind := ""
+	switch {
+	case vs.NeedsHostEnablePrompt:
+		wantKind = "host"
+	case vs.NeedsGuestJoinPrompt:
+		wantKind = "guest"
+	}
+	if vp.activePromptDialog != nil {
+		if wantKind == "" || vp.activePromptKind != wantKind || vp.activePromptRoom != vs.RoomKey {
+			vp.closeActivePrompt()
+		} else {
+			return
+		}
+	}
+	if wantKind == "" {
+		return
+	}
+
+	roomKey := vs.RoomKey
+	handled := false
+	var d dialog.Dialog
+
+	clearPrompt := func() {
+		if vp.activePromptDialog == d {
+			vp.activePromptDialog = nil
+			vp.activePromptKind = ""
+			vp.activePromptRoom = ""
+			vp.activePromptCancel = nil
+		}
+	}
+
+	switch wantKind {
+	case "host":
+		confirm := dialog.NewConfirm(
+			lang.LocalizeKey("voice.host_prompt.title", "Proximity Voice Chat"),
+			lang.LocalizeKey("voice.host_prompt.message", "Enable proximity voice chat for this room? (Disabled by default)"),
+			func(enable bool) {
+				if handled {
+					return
+				}
+				handled = true
+				clearPrompt()
+				if vp.launcher.state.Core == nil || vp.launcher.state.Core.Proximity == nil {
+					return
+				}
+				if !enable {
+					vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
+					return
+				}
+				ds := vp.launcher.state.Core.DiscordService
+				if ds != nil && ds.IsLoggedIn() {
+					vp.launcher.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
+					return
+				}
+				// Mark dismissed first so the prompt does not re-open over the Discord login flow.
+				vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
+				uicommon.StartDiscordAccountLinking(vp.launcher.state, func() {
+					fyne.Do(func() {
+						if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+							vp.launcher.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
+						}
+					})
+				})
+			},
+			vp.launcher.state.Window,
+		)
+		confirm.SetConfirmText(lang.LocalizeKey("voice.host_prompt.enable", "Enable"))
+		confirm.SetDismissText(lang.LocalizeKey("voice.host_prompt.keep_off", "Keep Off"))
+		confirm.SetOnClosed(func() {
+			if handled {
+				return
+			}
+			handled = true
+			clearPrompt()
+			if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+				vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
+			}
+		})
+		d = confirm
+
+	case "guest":
+		loggedIn := vs.DiscordLoggedIn
+		msg := lang.LocalizeKey("voice.guest_prompt.message", "Proximity voice chat is enabled in this room. Connect now?")
+		confirmText := lang.LocalizeKey("voice.guest_prompt.connect", "Connect")
+		if !loggedIn {
+			msg = lang.LocalizeKey("voice.guest_prompt.message_login_required", "Proximity voice chat is enabled in this room. Sign in with Discord to connect.")
+			confirmText = lang.LocalizeKey("voice.guest_prompt.login_and_connect", "Sign in & Connect")
+		}
+		confirm := dialog.NewConfirm(
+			lang.LocalizeKey("voice.guest_prompt.title", "Proximity Voice Chat"),
+			msg,
+			func(connect bool) {
+				if handled {
+					return
+				}
+				handled = true
+				clearPrompt()
+				if vp.launcher.state.Core == nil || vp.launcher.state.Core.Proximity == nil {
+					return
+				}
+				if !connect {
+					vp.launcher.state.Core.Proximity.DeclineRoomVoice()
+					return
+				}
+				if loggedIn {
+					vp.launcher.state.Core.Proximity.AcceptRoomVoice()
+					return
+				}
+				// Mark declined first so the prompt does not re-open over the Discord login flow.
+				vp.launcher.state.Core.Proximity.DeclineRoomVoice()
+				uicommon.StartDiscordAccountLinking(vp.launcher.state, func() {
+					fyne.Do(func() {
+						if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+							vp.launcher.state.Core.Proximity.AcceptRoomVoice()
+						}
+					})
+				})
+			},
+			vp.launcher.state.Window,
+		)
+		confirm.SetConfirmText(confirmText)
+		confirm.SetDismissText(lang.LocalizeKey("voice.guest_prompt.decline", "Don't Connect"))
+		confirm.SetOnClosed(func() {
+			if handled {
+				return
+			}
+			handled = true
+			clearPrompt()
+			if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+				vp.launcher.state.Core.Proximity.DeclineRoomVoice()
+			}
+		})
+		d = confirm
+	}
+
+	vp.activePromptKind = wantKind
+	vp.activePromptRoom = roomKey
+	vp.activePromptDialog = d
+	vp.activePromptCancel = func() {
+		handled = true
+		d.Hide()
+	}
+	d.Show()
+}
+
+func (vp *voicePanel) render(vs proximity.ViewState) {
+	if vp.launcher != nil {
+		vp.launcher.syncHostRoomVoiceToggle(vs.InGameRoom && vs.IsHost, vs.RoomVCEnabled)
+	}
+	vp.syncPrompts(vs)
+
+	mode := voiceViewHidden
+	switch {
+	case !vs.InGameRoom || !vs.RoomVCEnabled:
+		mode = voiceViewHidden
+	case vs.ConnectedToVCRoom:
+		mode = voiceViewControls
+	case vs.CanReconnectVC:
+		mode = voiceViewReconnect
+	}
+
+	if !vp.barState.initialized || vp.barState.viewMode != mode {
+		switch mode {
+		case voiceViewHidden:
+			vp.root.Hide()
+			vp.controlsBox.Hide()
+			vp.reconnectBar.Hide()
+			if vp.expanded {
+				vp.setExpanded(false)
+			}
+		case voiceViewReconnect:
+			vp.controlsBox.Hide()
+			if vp.expanded {
+				vp.setExpanded(false)
+			}
+			vp.reconnectBar.Show()
+			vp.root.Show()
+		case voiceViewControls:
+			vp.reconnectBar.Hide()
+			vp.controlsBox.Show()
+			vp.root.Show()
+		}
+		vp.barState.viewMode = mode
 		vp.barState.initialized = true
+		vp.root.Refresh()
+	}
+
+	if mode == voiceViewHidden {
+		return
+	}
+	if mode == voiceViewReconnect {
+		if !vp.barState.reconnectInit || vp.barState.reconnectLogged != vs.DiscordLoggedIn {
+			if vs.DiscordLoggedIn {
+				vp.reconnectLoginBtn.Hide()
+				vp.reconnectJoinBtn.Show()
+			} else {
+				vp.reconnectJoinBtn.Hide()
+				vp.reconnectLoginBtn.Show()
+			}
+			vp.barState.reconnectInit = true
+			vp.barState.reconnectLogged = vs.DiscordLoggedIn
+			vp.reconnectBar.Refresh()
+		}
+		return
 	}
 
 	// Status dot & text
@@ -633,28 +897,6 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 		vp.barState.roomConfigText = roomConfigText
 	}
 
-	unlinkedText := ""
-	if len(vs.UnlinkedPlayers) > 0 && vs.InGameRoom && vs.IPCConnected && vs.LobbyID != 0 {
-		names := make([]string, 0, len(vs.UnlinkedPlayers))
-		for _, p := range vs.UnlinkedPlayers {
-			if p.Name != "" {
-				names = append(names, p.Name)
-			}
-		}
-		if len(names) > 0 {
-			unlinkedText = lang.LocalizeKey("voice.unlinked_players", "Unlinked players: {{.Names}}", map[string]any{"Names": strings.Join(names, ", ")})
-		}
-	}
-	if vp.barState.unlinkedText != unlinkedText {
-		vp.unlinkedLabel.SetText(unlinkedText)
-		if unlinkedText != "" {
-			vp.unlinkedLabel.Show()
-		} else {
-			vp.unlinkedLabel.Hide()
-		}
-		vp.barState.unlinkedText = unlinkedText
-	}
-
 	vp.renderParticipants(vs)
 }
 
@@ -671,20 +913,21 @@ func (vp *voicePanel) renderParticipants(vs proximity.ViewState) {
 		vp.emptyLabel.Hide()
 	}
 
-	newOrder := make([]uint64, 0, len(vs.Participants))
-	activeSet := make(map[uint64]bool, len(vs.Participants))
+	newOrder := make([]participantCardKey, 0, len(vs.Participants))
+	activeSet := make(map[participantCardKey]bool, len(vs.Participants))
 	hasGhost := false
 
 	for _, p := range vs.Participants {
-		newOrder = append(newOrder, p.UserID)
-		activeSet[p.UserID] = true
+		key := cardKeyForParticipant(p)
+		newOrder = append(newOrder, key)
+		activeSet[key] = true
 		if p.DisplayAsGhost {
 			hasGhost = true
 		}
-		card, ok := vp.cards[p.UserID]
+		card, ok := vp.cards[key]
 		if !ok {
-			card = vp.newParticipantCard(p.UserID)
-			vp.cards[p.UserID] = card
+			card = vp.newParticipantCard(key)
+			vp.cards[key] = card
 		}
 		vp.updateParticipantCard(card, p, vs, animFrame)
 	}
@@ -693,17 +936,17 @@ func (vp *voicePanel) renderParticipants(vs proximity.ViewState) {
 	vp.hasVisibleGhost = hasGhost
 	vp.mu.Unlock()
 
-	for uid := range vp.cards {
-		if !activeSet[uid] {
-			delete(vp.cards, uid)
+	for key := range vp.cards {
+		if !activeSet[key] {
+			delete(vp.cards, key)
 		}
 	}
 
 	if !slices.Equal(vp.cardOrder, newOrder) {
 		vp.cardOrder = newOrder
 		objs := make([]fyne.CanvasObject, 0, len(newOrder))
-		for _, uid := range newOrder {
-			objs = append(objs, vp.cards[uid].root)
+		for _, key := range newOrder {
+			objs = append(objs, vp.cards[key].root)
 		}
 		vp.participantsGrid.Objects = objs
 		vp.participantsGrid.Refresh()
@@ -720,9 +963,9 @@ func newCrewCornerBadge(bgColor color.NRGBA, iconRes fyne.Resource, x, y float32
 	return container.NewWithoutLayout(badge)
 }
 
-func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
+func (vp *voicePanel) newParticipantCard(key participantCardKey) *participantCard {
 	card := &participantCard{
-		userID: uid,
+		key: key,
 	}
 
 	iconAreaBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
@@ -735,6 +978,17 @@ func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
 	card.iconImg.FillMode = canvas.ImageFillContain
 	card.iconImg.Move(fyne.NewPos(voiceGridIconInset, voiceGridIconInset))
 	card.iconImg.Resize(fyne.NewSquareSize(iconSize))
+
+	unconnScrim := canvas.NewRectangle(color.NRGBA{R: 0, G: 0, B: 0, A: 115})
+	unconnScrim.CornerRadius = 6
+	unconnScrim.Resize(fyne.NewSquareSize(voiceGridIconAreaSize))
+	unconnScrim.Move(fyne.NewPos(0, 0))
+	unconnBadgeSize := float32(28)
+	unconnBadge := uitheme.NewIndicatorBadge(voiceBadgeUnconnectedBgColor, voiceUnconnectedIcon, unconnBadgeSize)
+	unconnBadge.Resize(fyne.NewSquareSize(unconnBadgeSize))
+	unconnBadge.Move(fyne.NewPos((voiceGridIconAreaSize-unconnBadgeSize)/2, (voiceGridIconAreaSize-unconnBadgeSize)/2))
+	card.unconnectedOverlay = container.NewWithoutLayout(unconnScrim, unconnBadge)
+	card.unconnectedOverlay.Hide()
 
 	card.localMuteBadge = newCrewCornerBadge(
 		voiceBadgeLocalMuteColor,
@@ -775,6 +1029,7 @@ func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
 		container.NewWithoutLayout(
 			iconAreaBg,
 			card.iconImg,
+			card.unconnectedOverlay,
 			card.localMuteBadge,
 			card.remoteDeafBadge,
 			card.remoteMuteBadge,
@@ -795,18 +1050,26 @@ func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
 	)
 
 	tappable := uicommon.NewTappableContainerWithSecondary(cardContent, func() {
+		if !card.lastPart.IsConnectedToVC {
+			vp.showUnconnectedPlayerDialog(card.lastPart)
+			return
+		}
 		if card.lastPart.IsSelf {
 			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(card.root)
 			vp.showSelfMenuAt(pos)
 			return
 		}
-		vp.showParticipantControlDialog(card.userID)
+		vp.showParticipantControlDialog(card.lastPart.UserID)
 	}, func(ev *fyne.PointEvent) {
+		if !card.lastPart.IsConnectedToVC {
+			vp.showUnconnectedPlayerDialog(card.lastPart)
+			return
+		}
 		if card.lastPart.IsSelf {
 			vp.showSelfMenuAt(ev.AbsolutePosition)
 			return
 		}
-		vp.showParticipantControlDialog(card.userID)
+		vp.showParticipantControlDialog(card.lastPart.UserID)
 	})
 
 	card.cardBg = canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
@@ -820,10 +1083,12 @@ func (vp *voicePanel) newParticipantCard(uid uint64) *participantCard {
 
 func (vp *voicePanel) updateParticipantCard(card *participantCard, p proximity.ParticipantView, vs proximity.ViewState, animFrame int) {
 	card.lastPart = p
+	isUnconnected := !p.IsConnectedToVC
 
 	// Speaking border highlight
-	if !card.hasSpeaking || card.lastSpeaking != p.IsSpeaking {
-		if p.IsSpeaking {
+	showSpeaking := !isUnconnected && p.IsSpeaking
+	if !card.hasSpeaking || card.lastSpeaking != showSpeaking {
+		if showSpeaking {
 			card.cardBg.StrokeColor = voiceSpeakingStrokeColor
 			card.cardBg.StrokeWidth = 2.5
 		} else {
@@ -831,7 +1096,7 @@ func (vp *voicePanel) updateParticipantCard(card *participantCard, p proximity.P
 			card.cardBg.StrokeWidth = 1
 		}
 		card.cardBg.Refresh()
-		card.lastSpeaking = p.IsSpeaking
+		card.lastSpeaking = showSpeaking
 		card.hasSpeaking = true
 	}
 
@@ -863,18 +1128,26 @@ func (vp *voicePanel) updateParticipantCard(card *participantCard, p proximity.P
 		card.lastName = nameText
 	}
 
-	// Secondary line (Self label, or Discord name / non-100% individual volume)
+	// Secondary line (Not connected, Self label, or Discord name / non-100% individual volume)
 	subText := formatParticipantSubLabel(p)
 	if card.lastSub != subText {
 		card.subLabel.SetText(subText)
 		card.lastSub = subText
 	}
 
-	// Status corner badges (spoiler-free)
-	showLocalMute := p.IsLocalMuted
-	showRemoteDeaf := p.IsRemoteDeaf
-	showRemoteMute := !p.IsRemoteDeaf && p.IsRemoteMuted
-	showUnlinked := !p.IsLinked && vs.InGameRoom && vs.IPCConnected
+	// Status corner badges & unconnected overlay (spoiler-free)
+	showLocalMute := !isUnconnected && p.IsLocalMuted
+	showRemoteDeaf := !isUnconnected && p.IsRemoteDeaf
+	showRemoteMute := !isUnconnected && !p.IsRemoteDeaf && p.IsRemoteMuted
+	showUnlinked := !isUnconnected && !p.IsLinked && vs.InGameRoom && vs.IPCConnected
+	if !card.hasBadges || card.lastUnconnected != isUnconnected {
+		if isUnconnected {
+			card.unconnectedOverlay.Show()
+		} else {
+			card.unconnectedOverlay.Hide()
+		}
+		card.lastUnconnected = isUnconnected
+	}
 	if !card.hasBadges || card.lastLocalMute != showLocalMute {
 		if showLocalMute {
 			card.localMuteBadge.Show()
@@ -918,6 +1191,9 @@ func primaryParticipantName(p proximity.ParticipantView) string {
 }
 
 func formatParticipantSubLabel(p proximity.ParticipantView) string {
+	if !p.IsConnectedToVC {
+		return lang.LocalizeKey("voice.participant.not_connected", "VC Not Connected")
+	}
 	if p.IsSelf {
 		return lang.LocalizeKey("voice.participant.self", "You")
 	}
@@ -983,6 +1259,84 @@ func (vp *voicePanel) showSelfMenuAt(pos fyne.Position) {
 	}
 	menu := fyne.NewMenu("", items...)
 	widget.ShowPopUpMenuAtPosition(menu, vp.launcher.state.Window.Canvas(), pos)
+}
+
+func (vp *voicePanel) showUnconnectedPlayerDialog(part proximity.ParticipantView) {
+	vp.mu.Lock()
+	vs := vp.latestState
+	vp.mu.Unlock()
+
+	key := crewSpriteKey{
+		linked:    part.IsLinked,
+		colorID:   part.ColorID,
+		bodyHex:   part.BodyColorHex,
+		shadowHex: part.ShadowColorHex,
+		ghost:     part.DisplayAsGhost,
+	}
+	iconImg := canvas.NewImageFromImage(vp.spriteCache.Frame(key, 0))
+	iconImg.FillMode = canvas.ImageFillContain
+	iconImg.SetMinSize(fyne.NewSquareSize(56))
+
+	nameLbl := widget.NewLabelWithStyle(primaryParticipantName(part), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	nameLbl.Wrapping = fyne.TextWrapWord
+	header := container.NewBorder(nil, nil, container.NewCenter(iconImg), nil, container.NewCenter(nameLbl))
+
+	msgLbl := widget.NewLabel(lang.LocalizeKey("voice.participant_dialog.not_connected_message", "Not connected to proximity voice chat yet."))
+	msgLbl.Wrapping = fyne.TextWrapWord
+
+	bodyItems := []fyne.CanvasObject{
+		header,
+		widget.NewSeparator(),
+		msgLbl,
+	}
+
+	var d *dialog.CustomDialog
+	if part.ClientID > 0 {
+		var unlinkedMembers []proximity.ParticipantView
+		for _, p := range vs.Participants {
+			if p.IsConnectedToVC && !p.IsLinked && p.UserID != 0 {
+				unlinkedMembers = append(unlinkedMembers, p)
+			}
+		}
+		if len(unlinkedMembers) > 0 {
+			options := make([]string, 0, len(unlinkedMembers))
+			uidByLabel := make(map[string]uint64, len(unlinkedMembers))
+			for _, m := range unlinkedMembers {
+				lbl := fmt.Sprintf("%s (ID: %d)", m.DisplayName, m.UserID)
+				options = append(options, lbl)
+				uidByLabel[lbl] = m.UserID
+			}
+			sel := widget.NewSelect(options, nil)
+			sel.SetSelectedIndex(0)
+			hint := widget.NewLabel(lang.LocalizeKey("voice.participant_dialog.link_discord_hint", "If this player is already in VC under an unlinked Discord account, you can link them here."))
+			hint.Wrapping = fyne.TextWrapWord
+			linkBtn := widget.NewButtonWithIcon(lang.LocalizeKey("voice.participant_dialog.link_discord_button", "Link Discord Account"), theme.QuestionIcon(), func() {
+				if sel.Selected == "" {
+					return
+				}
+				if uid := uidByLabel[sel.Selected]; uid != 0 && vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+					vp.launcher.state.Core.Proximity.SetManualPlayerLink(uid, part.ClientID)
+				}
+				if d != nil {
+					d.Hide()
+				}
+			})
+			linkBtn.Importance = widget.LowImportance
+			bodyItems = append(bodyItems, widget.NewSeparator(), hint, sel, linkBtn)
+		}
+	}
+
+	sizer := canvas.NewRectangle(color.Transparent)
+	sizer.SetMinSize(fyne.NewSize(340, 0))
+	body := container.NewStack(sizer, container.NewVBox(bodyItems...))
+
+	d = dialog.NewCustom(
+		lang.LocalizeKey("voice.participant_dialog.title", "Participant Settings"),
+		lang.LocalizeKey("common.close", "Close"),
+		body,
+		vp.launcher.state.Window,
+	)
+	d.Show()
 }
 
 func (vp *voicePanel) showParticipantControlDialog(uid uint64) {

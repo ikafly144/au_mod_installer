@@ -24,6 +24,7 @@ func TestVoiceIconsValidSVGAndRender(t *testing.T) {
 		{"mic_off", voiceMicOffIcon, voiceMicOffIconSVG},
 		{"headphones", voiceHeadphonesIcon, voiceHeadphonesIconSVG},
 		{"headphones_off", voiceHeadphonesOffIcon, voiceHeadphonesOffIconSVG},
+		{"unconnected", voiceUnconnectedIcon, voiceUnconnectedIconSVG},
 	}
 
 	for _, tc := range icons {

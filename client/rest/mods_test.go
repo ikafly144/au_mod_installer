@@ -110,3 +110,57 @@ func TestClientImpl_ShareGame_UsesMultipartFormData(t *testing.T) {
 	assert.Equal(t, "s1", rs.SessionID)
 	assert.Equal(t, "h1", rs.HostKey)
 }
+
+func TestClientImpl_RoomVoice(t *testing.T) {
+	roomKey := strings.Repeat("a", 64)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			require.Equal(t, "/room_voice", r.URL.Path)
+			assert.Equal(t, roomKey, r.URL.Query().Get("room_key"))
+			require.NoError(t, json.MarshalWrite(w, restcommon.RoomVoiceStateResponse{
+				RoomKey: roomKey,
+				Enabled: true,
+			}))
+		case http.MethodPut:
+			require.Equal(t, "/room_voice", r.URL.Path)
+			assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+			var req restcommon.SetRoomVoiceStateRequest
+			require.NoError(t, json.UnmarshalRead(r.Body, &req))
+			assert.Equal(t, roomKey, req.RoomKey)
+			assert.True(t, req.Enabled)
+			assert.Equal(t, "hk-1", req.HostKey)
+			require.NoError(t, json.MarshalWrite(w, restcommon.RoomVoiceStateResponse{
+				RoomKey: roomKey,
+				Enabled: true,
+				HostKey: "hk-1",
+			}))
+		default:
+			t.Errorf("unexpected method: %s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	got, err := client.GetRoomVoiceState(roomKey)
+	require.NoError(t, err)
+	assert.Equal(t, roomKey, got.RoomKey)
+	assert.True(t, got.Enabled)
+
+	updated, err := client.SetRoomVoiceState(restcommon.SetRoomVoiceStateRequest{
+		RoomKey: roomKey,
+		HostKey: "hk-1",
+		Enabled: true,
+	})
+	require.NoError(t, err)
+	assert.True(t, updated.Enabled)
+	assert.Equal(t, "hk-1", updated.HostKey)
+
+	fc, err := NewFileClient("unused.json")
+	require.NoError(t, err)
+	_, err = fc.GetRoomVoiceState(roomKey)
+	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
+	_, err = fc.SetRoomVoiceState(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
+}
