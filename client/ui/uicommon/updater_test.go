@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
 
 	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
@@ -232,7 +233,9 @@ func TestResolveUpdateTagForDeprecatedClient(t *testing.T) {
 	})
 
 	t.Run("falls back to stable when branch tag is older or equal", func(t *testing.T) {
+		prevApp := fyne.CurrentApp()
 		app := test.NewApp()
+		t.Cleanup(func() { fyne.SetCurrentApp(prevApp) })
 		defer app.Quit()
 		app.Preferences().SetString("core.update_branch", "preview")
 		mock := &mockRestClient{

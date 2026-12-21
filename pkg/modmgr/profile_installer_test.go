@@ -315,3 +315,30 @@ func TestSyncBundledFilesCrashOwnershipAndDisabledCleanup(t *testing.T) {
 	_, statErr = os.Stat(diskPath)
 	assert.True(t, os.IsNotExist(statErr))
 }
+
+func TestSyncBundledFilesDisablePreservesModOwnedDLL(t *testing.T) {
+	profileDir := t.TempDir()
+	relPath := "BepInEx/plugins/LobbyUtils.dll"
+	diskPath := filepath.Join(profileDir, filepath.FromSlash(relPath))
+	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0755))
+	dllData := []byte("mod-owned-dll")
+	require.NoError(t, os.WriteFile(diskPath, dllData, 0644))
+
+	root, err := os.OpenRoot(profileDir)
+	require.NoError(t, err)
+	defer root.Close()
+
+	meta := &ProfileMetadata{
+		ModFiles:     []string{relPath},
+		BundledFiles: map[string]string{relPath: testSHA256(dllData)},
+	}
+	err = syncBundledFiles(root, profileDir, &meta, []BundledFile{
+		{RelPath: relPath, Disabled: true},
+	}, nil, aumgr.BinaryType64Bit, "2026.9.29")
+	require.NoError(t, err)
+
+	got, readErr := os.ReadFile(diskPath)
+	require.NoError(t, readErr, "ModFiles-owned DLL must not be deleted when bundled copy is disabled")
+	assert.Equal(t, dllData, got)
+	assert.Empty(t, meta.BundledFiles)
+}

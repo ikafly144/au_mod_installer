@@ -20,6 +20,7 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 		activityInviteCallbacks:      make(map[int]func(*discord.ActivityInvite)),
 		sentJoinRequests:             make(map[uint64]time.Time),
 		pendingCleanupLobbies:        make(map[uint64]pendingOrphanLobbyCleanup),
+		joiningSecrets:               make(map[string]int),
 		lobbyChangedCallbacks:        make(map[int]func(uint64)),
 		lobbyDeletedCallbacks:        make(map[int]func(uint64)),
 		deviceChangeCallbacks:        make(map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)),
@@ -184,6 +185,8 @@ type DiscordService struct {
 	activeLobbySecret          string
 	leavingLobbyDone           chan struct{}
 	pendingCleanupLobbies      map[uint64]pendingOrphanLobbyCleanup
+	joiningSecrets             map[string]int
+	createOrJoinLobbyFn        func(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error))
 	leaveLobbyFn               func(lobbyID uint64, cb func(err error))
 	orphanLeaveRetryDelay      time.Duration
 	lobbyChangedCallbacks      map[int]func(uint64)
@@ -204,8 +207,9 @@ type DiscordService struct {
 }
 
 type pendingOrphanLobbyCleanup struct {
-	gen    uint64
-	secret string
+	gen         uint64
+	secret      string
+	retriesLeft int
 }
 
 func (s *DiscordService) AppendVoiceLog(level, msg string) {

@@ -39,7 +39,14 @@ const (
 	roomSSEReconnectMax          = 15 * time.Second
 	roomVCHandoverTimeout        = 12 * time.Second
 	roomVCSyncRetryInterval      = 2 * time.Second
+	staleRoomLeaveRetryBaseDelay = 200 * time.Millisecond
+	staleRoomLeaveMaxRetries     = 3
 )
+
+type staleRoomSessionKey struct {
+	roomKey  string
+	clientID int
+}
 
 // Controller coordinates Among Us game state, Discord lobby synchronization,
 // 20Hz spatial audio evaluation, and read-only UI ViewState notifications.
@@ -94,6 +101,9 @@ type Controller struct {
 	lastRoomVCSyncAttemptAt    time.Time
 	lastRoomVCSyncErr          bool
 	roomCallEpochFloor         uint64
+	roomVoiceGen               uint64
+	pendingStaleLeaves         map[staleRoomSessionKey]int
+	staleLeaveRetryDelay       time.Duration
 
 	// Game / IPC state
 	ipcConnected    bool
@@ -198,6 +208,7 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 		},
 		prevTargets:         make(map[uint64]ParticipantAudioTarget),
 		revealedDeadPlayers: make(map[int]bool),
+		pendingStaleLeaves:  make(map[staleRoomSessionKey]int),
 		listeners:           make(map[int]func(ViewState)),
 		reconcileCh:         make(chan struct{}, 1),
 	}
@@ -310,6 +321,8 @@ func (c *Controller) SetRoomVoiceBackend(backend RoomVoiceBackend) {
 	oldBackend := c.roomVoice
 	oldRoomKey, oldToken, cancelSSE := c.detachRoomSessionLocked()
 	c.roomVoice = backend
+	c.roomVoiceGen++
+	clear(c.pendingStaleLeaves)
 	c.roomSessionUnavailable = false
 	c.mu.Unlock()
 
@@ -1114,9 +1127,66 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 	return shouldLeave, changed, false
 }
 
+func (c *Controller) leaveStaleRoomSessionWithRetry(backend RoomVoiceBackend, backendGen uint64, roomKey string, clientID int, token string) {
+	if backend == nil || roomKey == "" || token == "" {
+		return
+	}
+	c.mu.Lock()
+	delay := c.staleLeaveRetryDelay
+	if delay <= 0 {
+		delay = staleRoomLeaveRetryBaseDelay
+	}
+	ctx := c.ctx
+	c.mu.Unlock()
+
+	key := staleRoomSessionKey{roomKey: roomKey, clientID: clientID}
+	go func() {
+		defer func() {
+			var wake bool
+			c.mu.Lock()
+			if c.roomVoiceGen == backendGen {
+				if n := c.pendingStaleLeaves[key]; n <= 1 {
+					delete(c.pendingStaleLeaves, key)
+				} else {
+					c.pendingStaleLeaves[key] = n - 1
+				}
+				if c.pendingStaleLeaves[key] == 0 && c.roomKey == roomKey && c.roomSessionToken == "" && !c.roomSessionUnavailable {
+					c.roomSessionNextAttemptAt = time.Time{}
+					wake = true
+				}
+			}
+			c.mu.Unlock()
+			if wake {
+				c.wakeRunLoop(true)
+			}
+		}()
+
+		backoff := delay
+		for attempt := 0; attempt <= staleRoomLeaveMaxRetries; attempt++ {
+			err := backend.LeaveRoomVoiceSession(roomKey, token)
+			if err == nil || errors.Is(err, ErrRoomVoiceUnauthorized) || errors.Is(err, ErrRoomVoiceUnavailable) || attempt == staleRoomLeaveMaxRetries {
+				return
+			}
+			if ctx == nil {
+				time.Sleep(backoff)
+			} else {
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+			backoff *= 2
+		}
+	}()
+}
+
 func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostClientID int, joinNonce string, gen uint64) {
 	c.mu.Lock()
 	backend := c.roomVoice
+	backendGen := c.roomVoiceGen
 	if backend == nil || c.roomSessionJoinInFlight || c.roomSessionUnavailable || roomKey == "" {
 		c.mu.Unlock()
 		return
@@ -1134,24 +1204,27 @@ func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostCli
 		var staleToken string
 
 		c.mu.Lock()
+		isCurrentBackend := c.roomVoiceGen == backendGen
 		isCurrentJoin := c.roomSessionJoinSeq == joinSeq
-		if isCurrentJoin {
+		if isCurrentBackend && isCurrentJoin {
 			c.roomSessionJoinInFlight = false
 			c.roomSessionJoiningClientID = 0
 		}
 		if err != nil {
 			if errors.Is(err, ErrRoomVoiceUnavailable) {
-				c.roomSessionUnavailable = true
-				c.roomJoinNonce = ""
-				c.roomJoinNonceClientID = 0
-				c.pendingHostVCIntent = nil
-				c.pendingHostVCRequestedAt = time.Time{}
-				if c.roomKey == roomKey && c.lastRoomVCSyncErr {
-					c.lastError = ""
-					c.lastRoomVCSyncErr = false
-					notify = true
+				if isCurrentBackend && isCurrentJoin && c.roomStateGen == gen && c.roomKey == roomKey {
+					c.roomSessionUnavailable = true
+					c.roomJoinNonce = ""
+					c.roomJoinNonceClientID = 0
+					c.pendingHostVCIntent = nil
+					c.pendingHostVCRequestedAt = time.Time{}
+					if c.lastRoomVCSyncErr {
+						c.lastError = ""
+						c.lastRoomVCSyncErr = false
+						notify = true
+					}
 				}
-			} else if isCurrentJoin && c.roomStateGen == gen && c.roomKey == roomKey {
+			} else if isCurrentBackend && isCurrentJoin && c.roomStateGen == gen && c.roomKey == roomKey {
 				c.roomSessionNextAttemptAt = time.Now().Add(roomSessionRetryInterval)
 			}
 			c.mu.Unlock()
@@ -1161,12 +1234,12 @@ func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostCli
 			return
 		}
 		curLocalClientID, _ := c.extractRoomSessionIDsLocked(time.Now())
-		if c.roomStateGen != gen || c.roomKey != roomKey || c.roomSessionToken != "" || state.SessionToken == "" || curLocalClientID != clientID {
-			if state.SessionToken != "" && (c.roomKey != roomKey || c.roomSessionToken != state.SessionToken) {
+		if !isCurrentBackend || c.roomStateGen != gen || c.roomKey != roomKey || c.roomSessionToken != "" || state.SessionToken == "" || curLocalClientID != clientID {
+			if state.SessionToken != "" && (!isCurrentBackend || c.roomKey != roomKey || c.roomSessionToken != state.SessionToken) {
 				staleToken = state.SessionToken
 			}
-			sameRoomClientChanged := c.roomStateGen == gen && c.roomKey == roomKey && c.roomSessionToken == "" && curLocalClientID > 0 && curLocalClientID != clientID
-			if (staleToken != "" || sameRoomClientChanged) && c.roomJoinNonce == joinNonce {
+			sameRoomClientChanged := isCurrentBackend && c.roomStateGen == gen && c.roomKey == roomKey && c.roomSessionToken == "" && curLocalClientID > 0 && curLocalClientID != clientID
+			if isCurrentBackend && (staleToken != "" || sameRoomClientChanged) && c.roomJoinNonce == joinNonce {
 				c.roomJoinNonce = ""
 				c.roomJoinNonceClientID = 0
 			}
@@ -1174,11 +1247,15 @@ func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostCli
 				c.roomSessionNextAttemptAt = time.Time{}
 				wake = true
 			}
+			if staleToken != "" && isCurrentBackend {
+				if c.pendingStaleLeaves == nil {
+					c.pendingStaleLeaves = make(map[staleRoomSessionKey]int)
+				}
+				c.pendingStaleLeaves[staleRoomSessionKey{roomKey: roomKey, clientID: clientID}]++
+			}
 			c.mu.Unlock()
 			if staleToken != "" {
-				go func() {
-					_ = backend.LeaveRoomVoiceSession(roomKey, staleToken)
-				}()
+				c.leaveStaleRoomSessionWithRetry(backend, backendGen, roomKey, clientID, staleToken)
 			}
 			if wake {
 				c.wakeRunLoop(true)
@@ -1619,7 +1696,8 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 					c.roomSessionJoinInFlight = false
 					c.roomSessionJoiningClientID = 0
 				}
-				if !c.roomSessionJoinInFlight && (force || c.roomSessionNextAttemptAt.IsZero() || !now.Before(c.roomSessionNextAttemptAt)) {
+				staleLeavePending := c.pendingStaleLeaves[staleRoomSessionKey{roomKey: roomKey, clientID: localClientID}] > 0
+				if !c.roomSessionJoinInFlight && !staleLeavePending && (force || c.roomSessionNextAttemptAt.IsZero() || !now.Before(c.roomSessionNextAttemptAt)) {
 					if c.roomJoinNonce == "" || c.roomJoinNonceClientID != localClientID {
 						c.roomJoinNonce = generateRoomJoinNonce()
 						c.roomJoinNonceClientID = localClientID

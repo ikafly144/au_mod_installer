@@ -679,7 +679,7 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 	// Phase 2: Stage removals by renaming aside (non-.dll suffix) and atomically replace desired files.
 	removeKeySet := make(map[string]bool, len(originalBundled)+len(disabledManaged))
 	for oldKey := range originalBundled {
-		if _, keep := desired[oldKey]; !keep {
+		if _, keep := desired[oldKey]; !keep && !modFileSet[bundledPathKey(oldKey)] {
 			removeKeySet[oldKey] = true
 		}
 	}

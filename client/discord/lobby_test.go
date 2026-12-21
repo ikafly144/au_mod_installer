@@ -81,3 +81,127 @@ func TestLeaveOrphanLobbyWithRetry_CancelsWhenOwnershipReacquired(t *testing.T) 
 	assert.Equal(t, 1, attempts, "retry must stop once lobby ownership is reacquired")
 	mu.Unlock()
 }
+
+func TestOrphanCleanupResumesWhenSubsequentJoinFails(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		attempts int
+		fail     = true
+	)
+	joinStarted := make(chan func(lobbyID uint64, err error), 1)
+	ds := &DiscordService{
+		loggedIn:              true,
+		clientReady:           true,
+		pendingCleanupLobbies: make(map[uint64]pendingOrphanLobbyCleanup),
+		joiningSecrets:        make(map[string]int),
+		orphanLeaveRetryDelay: 30 * time.Millisecond,
+		createOrJoinLobbyFn: func(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
+			joinStarted <- cb
+		},
+		leaveLobbyFn: func(lobbyID uint64, cb func(err error)) {
+			mu.Lock()
+			attempts++
+			shouldFail := fail
+			mu.Unlock()
+			if shouldFail {
+				cb(errors.New("transient leave error"))
+				return
+			}
+			cb(nil)
+		},
+	}
+
+	ds.leaveOrphanLobbyWithRetry(777, "secret-a", 3)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return attempts == 1
+	}, time.Second, 5*time.Millisecond)
+
+	// Start a subsequent join for the same secret while the retry backoff is pending.
+	joinErrCh := make(chan error, 1)
+	ds.CreateOrJoinProximityLobby("secret-a", nil, nil, func(_ uint64, err error) {
+		joinErrCh <- err
+	})
+	completeJoin := <-joinStarted
+
+	// While join is in flight, retry must pause instead of leaving the lobby.
+	time.Sleep(70 * time.Millisecond)
+	mu.Lock()
+	assert.Equal(t, 1, attempts, "orphan cleanup must pause while a join for the same secret is in flight")
+	fail = false
+	mu.Unlock()
+
+	// Failing the join must resume cleanup and clear pendingCleanupLobbies.
+	completeJoin(0, errors.New("join failed"))
+	require.Error(t, <-joinErrCh)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		count := attempts
+		mu.Unlock()
+		ds.lobbyMu.RLock()
+		_, stillPending := ds.pendingCleanupLobbies[777]
+		ds.lobbyMu.RUnlock()
+		return count == 2 && !stillPending
+	}, time.Second, 5*time.Millisecond)
+}
+
+func TestOrphanCleanupDeferredDuringInFlightJoinAndClearedOnSuccess(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		attempts int
+	)
+	joinStarted := make(chan func(lobbyID uint64, err error), 1)
+	ds := &DiscordService{
+		loggedIn:              true,
+		clientReady:           true,
+		pendingCleanupLobbies: make(map[uint64]pendingOrphanLobbyCleanup),
+		joiningSecrets:        make(map[string]int),
+		orphanLeaveRetryDelay: 5 * time.Millisecond,
+		createOrJoinLobbyFn: func(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
+			joinStarted <- cb
+		},
+		leaveLobbyFn: func(lobbyID uint64, cb func(err error)) {
+			mu.Lock()
+			attempts++
+			mu.Unlock()
+			cb(nil)
+		},
+	}
+
+	joinedCh := make(chan uint64, 1)
+	ds.CreateOrJoinProximityLobby("secret-b", nil, nil, func(lobbyID uint64, err error) {
+		if err == nil {
+			joinedCh <- lobbyID
+		}
+	})
+	completeJoin := <-joinStarted
+
+	// Register orphan cleanup for the same secret while join is still in flight.
+	ds.leaveOrphanLobbyWithRetry(888, "secret-b", 3)
+	time.Sleep(40 * time.Millisecond)
+	mu.Lock()
+	assert.Zero(t, attempts, "orphan cleanup must not leave while join for the same secret is in flight")
+	mu.Unlock()
+
+	ds.lobbyMu.RLock()
+	_, recorded := ds.pendingCleanupLobbies[888]
+	ds.lobbyMu.RUnlock()
+	assert.True(t, recorded)
+
+	// Completing the join clears pendingCleanupLobbies without ever invoking leave.
+	completeJoin(888, nil)
+	assert.Equal(t, uint64(888), <-joinedCh)
+
+	ds.lobbyMu.RLock()
+	_, stillPending := ds.pendingCleanupLobbies[888]
+	active := ds.activeLobbyID
+	ds.lobbyMu.RUnlock()
+	assert.False(t, stillPending)
+	assert.Equal(t, uint64(888), active)
+
+	mu.Lock()
+	assert.Zero(t, attempts)
+	mu.Unlock()
+}

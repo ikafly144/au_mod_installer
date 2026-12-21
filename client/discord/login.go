@@ -280,6 +280,7 @@ func (s *DiscordService) Logout() {
 	s.lobbyMu.Lock()
 	s.lobbyGen++
 	clear(s.pendingCleanupLobbies)
+	clear(s.joiningSecrets)
 	activeLobbyID := s.activeLobbyID
 	s.lobbyMu.Unlock()
 	if activeLobbyID != 0 {

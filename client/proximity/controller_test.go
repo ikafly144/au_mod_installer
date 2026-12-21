@@ -3587,3 +3587,276 @@ func TestControllerPreviousRoomCallErrorDoesNotLeakToNewRoom(t *testing.T) {
 	ctrl.mu.Unlock()
 	assert.Equal(t, ErrRoomVoiceForbidden.Error(), ctrl.SnapshotViewState().LastError)
 }
+
+type failingJoinRoomVoiceBackend struct {
+	*mockRoomVoiceBackend
+	joinStarted  chan string
+	joinRelease  chan error
+	leaveStarted chan string
+	leaveRelease chan struct{}
+	leaveFn      func(attempt int, roomKey, token string) error
+	mu2          sync.Mutex
+	joinCount    int
+	leaveCount   int
+}
+
+func (b *failingJoinRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int, joinNonce string) (RoomVoiceState, error) {
+	b.mu2.Lock()
+	b.joinCount++
+	n := b.joinCount
+	b.mu2.Unlock()
+	if b.joinStarted != nil {
+		b.joinStarted <- roomKey + "|" + joinNonce
+	}
+	if b.joinRelease != nil {
+		if err := <-b.joinRelease; err != nil {
+			return RoomVoiceState{}, err
+		}
+	}
+	tok := "tok-new"
+	if n == 1 {
+		tok = "tok-stale"
+	}
+	return RoomVoiceState{RoomKey: roomKey, SessionToken: tok, Version: uint64(n)}, nil
+}
+
+func (b *failingJoinRoomVoiceBackend) UpdateRoomVoiceSession(roomKey, token string, clientID, hostClientID int) (RoomVoiceState, error) {
+	return RoomVoiceState{RoomKey: roomKey, SessionToken: token}, nil
+}
+
+func (b *failingJoinRoomVoiceBackend) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(RoomVoiceState)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (b *failingJoinRoomVoiceBackend) LeaveRoomVoiceSession(roomKey, token string) error {
+	b.mu2.Lock()
+	b.leaveCount++
+	n := b.leaveCount
+	fn := b.leaveFn
+	b.mu2.Unlock()
+	if b.leaveStarted != nil {
+		select {
+		case b.leaveStarted <- roomKey + "|" + token:
+		default:
+		}
+	}
+	if b.leaveRelease != nil && n == 1 {
+		<-b.leaveRelease
+	}
+	if fn != nil {
+		return fn(n, roomKey, token)
+	}
+	return nil
+}
+
+func TestControllerStaleJoinUnavailableDoesNotClobberNewBackendOrRoom(t *testing.T) {
+	t.Run("after SetRoomVoiceBackend", func(t *testing.T) {
+		oldRV := &failingJoinRoomVoiceBackend{
+			mockRoomVoiceBackend: newMockRoomVoiceBackend(),
+			joinStarted:          make(chan string, 1),
+			joinRelease:          make(chan error, 1),
+		}
+		newRV := newMockRoomVoiceBackend()
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		stopControllerLoop(ctrl)
+		defer ctrl.Close()
+
+		ctrl.SetRoomVoiceBackend(oldRV)
+		roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "UNAVAIL1")
+		ctrl.mu.Lock()
+		ctrl.roomStateGen = 1
+		ctrl.roomKey = roomKey
+		ctrl.mu.Unlock()
+
+		ctrl.joinRoomVoiceSessionAsync(roomKey, 1, 1, "nonce-old", 1)
+		<-oldRV.joinStarted
+
+		// Switch backend and seed active state for the new backend.
+		ctrl.SetRoomVoiceBackend(newRV)
+		intent := true
+		ctrl.mu.Lock()
+		ctrl.roomStateGen = 2
+		ctrl.roomKey = roomKey
+		ctrl.roomJoinNonce = "nonce-new"
+		ctrl.roomJoinNonceClientID = 1
+		ctrl.pendingHostVCIntent = &intent
+		ctrl.mu.Unlock()
+
+		oldRV.joinRelease <- ErrRoomVoiceUnavailable
+		require.Eventually(t, func() bool {
+			ctrl.mu.Lock()
+			defer ctrl.mu.Unlock()
+			return !ctrl.roomSessionUnavailable && ctrl.roomJoinNonce == "nonce-new"
+		}, time.Second, 10*time.Millisecond)
+		time.Sleep(40 * time.Millisecond)
+
+		ctrl.mu.Lock()
+		assert.False(t, ctrl.roomSessionUnavailable, "stale backend unavailable must not disable new backend")
+		assert.Equal(t, "nonce-new", ctrl.roomJoinNonce)
+		require.NotNil(t, ctrl.pendingHostVCIntent)
+		assert.True(t, *ctrl.pendingHostVCIntent)
+		ctrl.mu.Unlock()
+	})
+
+	t.Run("after switching rooms", func(t *testing.T) {
+		rv := &failingJoinRoomVoiceBackend{
+			mockRoomVoiceBackend: newMockRoomVoiceBackend(),
+			joinStarted:          make(chan string, 1),
+			joinRelease:          make(chan error, 1),
+		}
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		stopControllerLoop(ctrl)
+		defer ctrl.Close()
+
+		ctrl.SetRoomVoiceBackend(rv)
+		ctrl.mu.Lock()
+		ctrl.roomStateGen = 1
+		ctrl.roomKey = "ROOMA"
+		ctrl.mu.Unlock()
+
+		ctrl.joinRoomVoiceSessionAsync("ROOMA", 1, 1, "nonce-a", 1)
+		<-rv.joinStarted
+
+		intent := true
+		ctrl.mu.Lock()
+		ctrl.detachRoomSessionLocked()
+		ctrl.roomStateGen = 2
+		ctrl.roomKey = "ROOMB"
+		ctrl.roomJoinNonce = "nonce-b"
+		ctrl.roomJoinNonceClientID = 1
+		ctrl.pendingHostVCIntent = &intent
+		ctrl.mu.Unlock()
+
+		rv.joinRelease <- ErrRoomVoiceUnavailable
+		time.Sleep(40 * time.Millisecond)
+
+		ctrl.mu.Lock()
+		assert.False(t, ctrl.roomSessionUnavailable, "old room unavailable must not disable new room")
+		assert.Equal(t, "nonce-b", ctrl.roomJoinNonce)
+		require.NotNil(t, ctrl.pendingHostVCIntent)
+		assert.True(t, *ctrl.pendingHostVCIntent)
+		ctrl.mu.Unlock()
+	})
+}
+
+func TestControllerStaleTokenLeaveRetriesAndGatesRejoin(t *testing.T) {
+	t.Run("retries transient failures and gates rejoin for same room and clientID", func(t *testing.T) {
+		leaveStarted := make(chan string, 1)
+		leaveRelease := make(chan struct{})
+		rv := &failingJoinRoomVoiceBackend{
+			mockRoomVoiceBackend: newMockRoomVoiceBackend(),
+			joinStarted:          make(chan string, 4),
+			leaveStarted:         leaveStarted,
+			leaveRelease:         leaveRelease,
+			leaveFn: func(attempt int, roomKey, token string) error {
+				if attempt < 3 {
+					return errors.New("transient leave error")
+				}
+				return nil
+			},
+		}
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.mu.Lock()
+		ctrl.staleLeaveRetryDelay = 10 * time.Millisecond
+		ctrl.mu.Unlock()
+		ctrl.SetRoomVoiceBackend(rv)
+
+		snap := &GameSnapshot{
+			Version: 2, Connected: true, LobbyCode: "STALELEAVE", ServerIP: "10.0.0.1", ServerPort: 22023,
+			Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+		}
+		roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "STALELEAVE")
+		ctrl.mu.Lock()
+		ctrl.roomStateGen = 1
+		ctrl.roomKey = roomKey
+		ctrl.roomJoinNonce = "nonce-1"
+		ctrl.roomJoinNonceClientID = 1
+		ctrl.lastSnapshot = snap
+		ctrl.lastSnapshotAt = time.Now()
+		ctrl.mu.Unlock()
+
+		// Start join #1 directly and simulate IPC disconnect before response is processed.
+		rv.joinRelease = make(chan error, 1)
+		ctrl.joinRoomVoiceSessionAsync(roomKey, 1, 1, "nonce-1", 1)
+		<-rv.joinStarted
+
+		ctrl.mu.Lock()
+		ctrl.lastSnapshot = nil
+		ctrl.lastSnapshotAt = time.Time{}
+		ctrl.mu.Unlock()
+		rv.joinRelease <- nil
+
+		// Wait until stale-token leave #1 is blocked in flight.
+		assert.Equal(t, roomKey+"|tok-stale", <-leaveStarted)
+
+		// Restore snapshot and wake runLoop: rejoin for same (roomKey, clientID) must stay gated.
+		ctrl.OnGameSnapshot(snap)
+		ctrl.mu.Lock()
+		ctrl.roomSessionNextAttemptAt = time.Time{}
+		ctrl.mu.Unlock()
+		ctrl.wakeRunLoop(true)
+		time.Sleep(40 * time.Millisecond)
+
+		rv.mu2.Lock()
+		assert.Equal(t, 1, rv.joinCount, "new join must wait until stale-token leave completes")
+		rv.mu2.Unlock()
+
+		// Release leave attempts (1 & 2 fail transiently, 3 succeeds).
+		close(leaveRelease)
+		// Allow join #2 to return immediately.
+		rv.joinRelease <- nil
+
+		require.Eventually(t, func() bool {
+			rv.mu2.Lock()
+			lc := rv.leaveCount
+			jc := rv.joinCount
+			rv.mu2.Unlock()
+			ctrl.mu.Lock()
+			pending := len(ctrl.pendingStaleLeaves)
+			tok := ctrl.roomSessionToken
+			ctrl.mu.Unlock()
+			return lc == 3 && jc == 2 && pending == 0 && tok == "tok-new"
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("stops retrying immediately on unauthorized", func(t *testing.T) {
+		rv := &failingJoinRoomVoiceBackend{
+			mockRoomVoiceBackend: newMockRoomVoiceBackend(),
+			leaveFn: func(attempt int, roomKey, token string) error {
+				return ErrRoomVoiceUnauthorized
+			},
+		}
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.mu.Lock()
+		ctrl.staleLeaveRetryDelay = 10 * time.Millisecond
+		backendGen := ctrl.roomVoiceGen
+		key := staleRoomSessionKey{roomKey: "ROOMU", clientID: 1}
+		ctrl.pendingStaleLeaves[key] = 1
+		ctrl.mu.Unlock()
+
+		ctrl.leaveStaleRoomSessionWithRetry(rv, backendGen, "ROOMU", 1, "tok-unauth")
+		require.Eventually(t, func() bool {
+			ctrl.mu.Lock()
+			defer ctrl.mu.Unlock()
+			return len(ctrl.pendingStaleLeaves) == 0
+		}, time.Second, 5*time.Millisecond)
+		time.Sleep(40 * time.Millisecond)
+
+		rv.mu2.Lock()
+		assert.Equal(t, 1, rv.leaveCount, "ErrRoomVoiceUnauthorized must stop retries immediately")
+		rv.mu2.Unlock()
+	})
+}
