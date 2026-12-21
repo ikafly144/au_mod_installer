@@ -1,10 +1,20 @@
 package rest
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
+	"net/http"
 	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/common/rest/model"
@@ -158,20 +168,172 @@ func (c *clientImpl) GetJoinGameDownload(sessionID string) (*rest.JoinGameDownlo
 	return &rs, nil
 }
 
-func (c *clientImpl) GetRoomVoiceState(roomKey string) (*rest.RoomVoiceStateResponse, error) {
-	values := make(url.Values)
-	values.Set("room_key", roomKey)
-	var rs rest.RoomVoiceStateResponse
-	if err := c.doWithTimeout(c.effectiveRoomVoiceTimeout(), rest.EndpointGetRoomVoiceState.Compile(values), nil, &rs, 1); err != nil {
-		return nil, err
+func mapRoomVoiceError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusUnauthorized:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceUnauthorized, err)
+		case http.StatusForbidden:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceForbidden, err)
+		case http.StatusConflict:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceConflict, err)
+		case http.StatusTooManyRequests:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceRateLimited, err)
+		}
+	}
+	return err
+}
+
+func (c *clientImpl) JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+	var rs rest.RoomVoiceSessionResponse
+	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointJoinRoomVoiceSession.Compile(nil), nil, req, &rs); err != nil {
+		return nil, mapRoomVoiceError(err)
 	}
 	return &rs, nil
 }
 
-func (c *clientImpl) SetRoomVoiceState(req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceStateResponse, error) {
-	var rs rest.RoomVoiceStateResponse
-	if err := c.doWithTimeout(c.effectiveRoomVoiceTimeout(), rest.EndpointSetRoomVoiceState.Compile(nil), req, &rs, 1); err != nil {
-		return nil, err
+func (c *clientImpl) UpdateRoomVoiceSession(token string, req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+	var rs rest.RoomVoiceSessionResponse
+	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
+	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointUpdateRoomVoiceSession.Compile(nil), headers, req, &rs); err != nil {
+		return nil, mapRoomVoiceError(err)
 	}
 	return &rs, nil
+}
+
+func (c *clientImpl) LeaveRoomVoiceSession(roomKey, token string) error {
+	values := make(url.Values)
+	values.Set("room_key", roomKey)
+	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
+	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointLeaveRoomVoiceSession.Compile(values), headers, nil, nil); err != nil {
+		return mapRoomVoiceError(err)
+	}
+	return nil
+}
+
+func (c *clientImpl) SetRoomVoiceState(token string, req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceSessionResponse, error) {
+	var rs rest.RoomVoiceSessionResponse
+	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
+	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointSetRoomVoiceState.Compile(nil), headers, req, &rs); err != nil {
+		return nil, mapRoomVoiceError(err)
+	}
+	return &rs, nil
+}
+
+func (c *clientImpl) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(rest.RoomVoiceEvent)) error {
+	values := make(url.Values)
+	values.Set("room_key", roomKey)
+	endpoint := rest.EndpointRoomVoiceEvents.Compile(values)
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
+	rq, err := http.NewRequestWithContext(streamCtx, endpoint.Endpoint.Method, c.BaseURL+endpoint.URL, nil)
+	if err != nil {
+		return err
+	}
+	rq.Header.Set("User-Agent", c.UserAgent)
+	rq.Header.Set("Accept", "text/event-stream")
+	rq.Header.Set("Cache-Control", "no-cache")
+	if token != "" {
+		rq.Header.Set(rest.HeaderRoomVoiceToken, token)
+	}
+
+	httpClient := c.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{}
+	} else if httpClient.Timeout > 0 {
+		cp := *httpClient
+		cp.Timeout = 0
+		httpClient = &cp
+	}
+
+	idleTimeout := c.effectiveSSEIdleTimeout()
+	var idleTimedOut atomic.Bool
+	var timerMu sync.Mutex
+	stopped := false
+	idleTimer := time.AfterFunc(idleTimeout, func() {
+		timerMu.Lock()
+		if stopped {
+			timerMu.Unlock()
+			return
+		}
+		timerMu.Unlock()
+		idleTimedOut.Store(true)
+		cancelStream()
+	})
+	resetIdle := func() {
+		timerMu.Lock()
+		if !stopped {
+			idleTimer.Reset(idleTimeout)
+		}
+		timerMu.Unlock()
+	}
+	defer func() {
+		timerMu.Lock()
+		stopped = true
+		idleTimer.Stop()
+		timerMu.Unlock()
+	}()
+
+	resp, err := httpClient.Do(rq)
+	if err != nil {
+		if idleTimedOut.Load() {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return mapRoomVoiceError(&HTTPStatusError{StatusCode: resp.StatusCode})
+	}
+	resetIdle()
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 4096), 64*1024)
+
+	var eventName string
+	var dataLines []string
+	for scanner.Scan() {
+		resetIdle()
+		line := scanner.Text()
+		if line == "" {
+			if len(dataLines) > 0 && (eventName == "" || eventName == "state") {
+				payload := strings.Join(dataLines, "\n")
+				var ev rest.RoomVoiceEvent
+				if err := json.Unmarshal([]byte(payload), &ev); err == nil && onEvent != nil {
+					onEvent(ev)
+				}
+			}
+			eventName = ""
+			dataLines = nil
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "event:"); ok {
+			eventName = strings.TrimSpace(after)
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLines = append(dataLines, strings.TrimPrefix(after, " "))
+		}
+	}
+
+	if idleTimedOut.Load() {
+		return context.DeadlineExceeded
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return io.EOF
 }

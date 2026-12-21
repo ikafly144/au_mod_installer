@@ -26,6 +26,13 @@ cd au_mod_installer
 go build ./client
 ```
 
+## サーバー運用・リバースプロキシ設定
+
+Docker Compose で API サーバーを起動する前に、`.env.example` を `.env` にコピーして環境変数を設定してください。
+
+- `nginx` や `cloudflared` などのリバースプロキシ配下で運用する場合は、`TRUSTED_PROXIES` に信頼するプロキシの IP/CIDR をカンマ区切りで設定してください（例: `172.16.0.0/12`）。未設定の場合、`X-Forwarded-For` / `X-Real-IP` / `CF-Connecting-IP` は無視され、すべてのクライアントがプロキシの IP としてレート制限・招待リンク制限の対象になります。
+- ルーム VC のイベント配信（`GET /room_voice/events`）には Server-Sent Events（SSE）を使用します。サーバーは `X-Accel-Buffering: no` と 15 秒間隔の keepalive を送信するため、独自のリバースプロキシを利用する場合はレスポンスバッファリングを無効化（`proxy_buffering off`）し、keepalive より長い読み取りタイムアウトを設定してください（`nginx.conf` 参照）。
+
 ## 多言語対応
 
 Mod of Us は複数言語をサポートしています。翻訳の追加や修正を行うには、`client/locales` ディレクトリ内のファイルを編集してください。言語ごとに固有の JSON ファイルがあり、翻訳用のキーと値のペアを追加できます。

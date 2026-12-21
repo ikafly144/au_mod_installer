@@ -492,6 +492,7 @@
     "voice.warning.host_legacy_launcher": "ホストが旧バージョンのランチャーを使用しています (自分: {{.LocalVersion}})。一部機能が正常に動作しない場合があります。",
     "voice.action.retry": "再試行",
     "voice.error.timeout": "ボイスロビーへの接続がタイムアウトしました。再試行してください。",
+    "voice.error.host_authority": "ホスト権限の確認がタイムアウトしました。再度お試しください。",
     "voice.error.generic": "ボイス接続でエラーが発生しました。再試行してください。",
     "voice.participant_dialog.blocked_hint": "ブロック中のためミュート中（解除はフレンド一覧の「ブロック済み」タブから行えます）",
     "discord.link_modal.title": "Discordアカウント連携",

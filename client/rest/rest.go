@@ -1,13 +1,20 @@
 package rest
 
 import (
+	"context"
 	"errors"
 
 	"github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 )
 
-var ErrRoomVoiceUnavailable = errors.New("room voice api unavailable")
+var (
+	ErrRoomVoiceUnavailable  = errors.New("room voice api unavailable")
+	ErrRoomVoiceUnauthorized = errors.New("room voice session unauthorized")
+	ErrRoomVoiceForbidden    = errors.New("caller is not authorized room host")
+	ErrRoomVoiceConflict     = errors.New("room voice client_id already registered")
+	ErrRoomVoiceRateLimited  = errors.New("room voice rate limited")
+)
 
 type Client interface {
 	ServerBaseURL() string
@@ -24,6 +31,9 @@ type Client interface {
 	UpdateSharedGameExpiration(sessionID, hostKey string) (*rest.ShareGameResponse, error)
 	DeleteSharedGame(sessionID, hostKey string) error
 	GetJoinGameDownload(sessionID string) (*rest.JoinGameDownloadResponse, error)
-	GetRoomVoiceState(roomKey string) (*rest.RoomVoiceStateResponse, error)
-	SetRoomVoiceState(req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceStateResponse, error)
+	JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error)
+	UpdateRoomVoiceSession(token string, req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error)
+	LeaveRoomVoiceSession(roomKey, token string) error
+	SetRoomVoiceState(token string, req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceSessionResponse, error)
+	SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(rest.RoomVoiceEvent)) error
 }

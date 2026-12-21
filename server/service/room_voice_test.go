@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,191 +12,354 @@ import (
 	restcommon "github.com/ikafly144/au_mod_installer/common/rest"
 )
 
+func recvEvent(t *testing.T, ch <-chan restcommon.RoomVoiceEvent) restcommon.RoomVoiceEvent {
+	t.Helper()
+	select {
+	case ev := <-ch:
+		return ev
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE event")
+		return restcommon.RoomVoiceEvent{}
+	}
+}
+
 func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 	mgr := newRoomVoiceManager()
+	defer mgr.close()
 	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	mgr.now = func() time.Time { return now }
 
-	validKey := strings.Repeat("a", 64)
+	roomKey := strings.Repeat("a", 64)
 
-	// Invalid keys rejected.
+	// Invalid room keys rejected.
 	for _, bad := range []string{"", "short", strings.Repeat("A", 64), strings.Repeat("g", 64)} {
-		_, err := mgr.get(bad)
+		_, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: bad, ClientID: 1, HostClientID: 1})
 		assert.ErrorIs(t, err, ErrRoomVoiceInvalidKey)
-		_, err = mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{RoomKey: bad, Enabled: true})
+		err = mgr.leaveSession(bad, "tok")
 		assert.ErrorIs(t, err, ErrRoomVoiceInvalidKey)
 	}
 
-	// Default is false.
-	got, err := mgr.get(validKey)
-	require.NoError(t, err)
-	assert.Equal(t, validKey, got.RoomKey)
-	assert.False(t, got.Enabled)
-	assert.Empty(t, got.HostKey)
-	assert.True(t, got.ExpiresAt.IsZero())
+	// Invalid client_id / host_client_id rejected.
+	_, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 0, HostClientID: 1})
+	assert.ErrorIs(t, err, ErrRoomVoiceInvalidInput)
+	_, err = mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 0})
+	assert.ErrorIs(t, err, ErrRoomVoiceInvalidInput)
 
-	// Enable issues host key and sets TTL.
-	enabled, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: validKey,
-		Enabled: true,
+	// Host joins.
+	host, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     1,
+		HostClientID: 1,
 	})
 	require.NoError(t, err)
-	assert.True(t, enabled.Enabled)
-	assert.NotEmpty(t, enabled.HostKey)
-	assert.Equal(t, now.Add(roomVoiceTTL), enabled.ExpiresAt)
+	assert.NotEmpty(t, host.SessionToken)
+	assert.False(t, host.Enabled)
+	assert.Equal(t, 1, host.EffectiveHostID)
+	assert.True(t, host.IsAuthorizedHost)
+	assert.Equal(t, uint64(1), host.Version)
+	assert.Equal(t, now.Add(roomVoiceSessionTTL), host.ExpiresAt)
 
-	// GET never leaks host key.
-	got, err = mgr.get(validKey)
-	require.NoError(t, err)
-	assert.True(t, got.Enabled)
-	assert.Empty(t, got.HostKey)
-	assert.Equal(t, enabled.ExpiresAt, got.ExpiresAt)
+	// Duplicate live client_id rejected.
+	_, err = mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     1,
+		HostClientID: 1,
+	})
+	assert.ErrorIs(t, err, ErrRoomVoiceDuplicateClient)
 
-	// Missing or mismatched host key rejected for both enable refresh and disable.
-	_, err = mgr.set("127.0.0.2", restcommon.SetRoomVoiceStateRequest{RoomKey: validKey, Enabled: true})
-	assert.ErrorIs(t, err, ErrRoomVoiceUnauthorized)
-	_, err = mgr.set("127.0.0.2", restcommon.SetRoomVoiceStateRequest{RoomKey: validKey, HostKey: "wrong", Enabled: true})
-	assert.ErrorIs(t, err, ErrRoomVoiceUnauthorized)
-	_, err = mgr.set("127.0.0.2", restcommon.SetRoomVoiceStateRequest{RoomKey: validKey, HostKey: "wrong", Enabled: false})
-	assert.ErrorIs(t, err, ErrRoomVoiceUnauthorized)
-
-	// Matching host key refreshes TTL.
-	now = now.Add(10 * time.Minute)
-	refreshed, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: validKey,
-		HostKey: enabled.HostKey,
-		Enabled: true,
+	// Guest joins.
+	guest, err := mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     2,
+		HostClientID: 1,
 	})
 	require.NoError(t, err)
-	assert.True(t, refreshed.Enabled)
-	assert.Equal(t, enabled.HostKey, refreshed.HostKey)
-	assert.Equal(t, now.Add(roomVoiceTTL), refreshed.ExpiresAt)
+	assert.NotEmpty(t, guest.SessionToken)
+	assert.False(t, guest.Enabled)
+	assert.Equal(t, 1, guest.EffectiveHostID)
+	assert.False(t, guest.IsAuthorizedHost)
 
-	// Disable with matching host key frees room key.
-	disabled, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: validKey,
-		HostKey: enabled.HostKey,
-		Enabled: false,
+	// Missing/invalid token rejected.
+	_, err = mgr.setState("10.0.0.1", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	assert.ErrorIs(t, err, ErrRoomVoiceInvalidSession)
+	_, err = mgr.setState("10.0.0.1", "unknown-token", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	assert.ErrorIs(t, err, ErrRoomVoiceInvalidSession)
+
+	// Guest cannot change room state.
+	_, err = mgr.setState("10.0.0.2", guest.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	assert.ErrorIs(t, err, ErrRoomVoiceNotHost)
+
+	// Subscribe both to SSE.
+	hostSub, err := mgr.subscribeEvents(roomKey, host.SessionToken)
+	require.NoError(t, err)
+	defer hostSub.Unsubscribe()
+	guestSub, err := mgr.subscribeEvents(roomKey, guest.SessionToken)
+	require.NoError(t, err)
+	defer guestSub.Unsubscribe()
+
+	assert.True(t, hostSub.Initial.IsAuthorizedHost)
+	assert.False(t, guestSub.Initial.IsAuthorizedHost)
+
+	// Host enables VC -> both receive SSE event.
+	updated, err := mgr.setState("10.0.0.1", host.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+	assert.True(t, updated.Enabled)
+	assert.Empty(t, updated.SessionToken)
+	assert.Greater(t, updated.Version, host.Version)
+
+	hostEv := recvEvent(t, hostSub.Events)
+	guestEv := recvEvent(t, guestSub.Events)
+	assert.True(t, hostEv.Enabled)
+	assert.True(t, hostEv.IsAuthorizedHost)
+	assert.True(t, guestEv.Enabled)
+	assert.False(t, guestEv.IsAuthorizedHost)
+
+	// Leaving last member deletes room immediately.
+	require.NoError(t, mgr.leaveSession(roomKey, host.SessionToken))
+	require.NoError(t, mgr.leaveSession(roomKey, guest.SessionToken))
+	assert.Empty(t, mgr.rooms)
+
+	// Idempotent leave on absent room succeeds.
+	assert.NoError(t, mgr.leaveSession(roomKey, host.SessionToken))
+
+	// Re-creating room starts with Enabled=false.
+	fresh, err := mgr.joinSession("10.0.0.3", restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     3,
+		HostClientID: 3,
 	})
 	require.NoError(t, err)
-	assert.False(t, disabled.Enabled)
-
-	// Disabling an already absent room succeeds as false.
-	disabledAgain, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: validKey,
-		Enabled: false,
-	})
-	require.NoError(t, err)
-	assert.False(t, disabledAgain.Enabled)
-
-	// A new host can claim the freed room key.
-	reEnabled, err := mgr.set("127.0.0.3", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: validKey,
-		Enabled: true,
-	})
-	require.NoError(t, err)
-	assert.True(t, reEnabled.Enabled)
-	assert.NotEqual(t, enabled.HostKey, reEnabled.HostKey)
-
-	// Expiry (15 minutes) clears room state and allows new host claim.
-	assert.Equal(t, 15*time.Minute, roomVoiceTTL)
-	now = now.Add(roomVoiceTTL)
-	got, err = mgr.get(validKey)
-	require.NoError(t, err)
-	assert.False(t, got.Enabled)
-
-	afterExpiry, err := mgr.set("127.0.0.4", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: validKey,
-		Enabled: true,
-	})
-	require.NoError(t, err)
-	assert.True(t, afterExpiry.Enabled)
-	assert.NotEmpty(t, afterExpiry.HostKey)
+	assert.False(t, fresh.Enabled)
+	assert.True(t, fresh.IsAuthorizedHost)
 }
 
-func TestRoomVoiceManager_ClientSuppliedHostKeyIdempotentRetry(t *testing.T) {
+func TestRoomVoiceManager_SybilProtectionSameIP(t *testing.T) {
 	mgr := newRoomVoiceManager()
+	defer mgr.close()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return now }
+
+	roomKey := strings.Repeat("b", 64)
+	host, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     1,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+	assert.True(t, host.IsAuthorizedHost)
+
+	// One IP registers 4 sessions all claiming client_id=99 as host -> counts as only 1 vote,
+	// tying with the established EffectiveHostID=1 so host 1 keeps control.
+	for i := 0; i < 4; i++ {
+		now = now.Add(time.Second)
+		att, err := mgr.joinSession("10.0.0.99", restcommon.RoomVoiceSessionRequest{
+			RoomKey:      roomKey,
+			ClientID:     99 + i,
+			HostClientID: 99,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, att.EffectiveHostID)
+		assert.False(t, att.IsAuthorizedHost)
+	}
+
+	_, err = mgr.setState("10.0.0.1", host.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+}
+
+func TestRoomVoiceManager_ThreePlayerHostMigration(t *testing.T) {
+	mgr := newRoomVoiceManager()
+	defer mgr.close()
 	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	mgr.now = func() time.Time { return now }
 
 	roomKey := strings.Repeat("c", 64)
-	clientHostKey := "client_generated_host_key-0123456789"
-
-	// Invalid client host keys rejected on initial enable.
-	for _, bad := range []string{"short", "contains spaces 123456", strings.Repeat("x", 129)} {
-		_, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
-			RoomKey: roomKey,
-			HostKey: bad,
-			Enabled: true,
-		})
-		assert.ErrorIs(t, err, ErrRoomVoiceInvalidKey)
-	}
-
-	// Initial enable stores client-supplied host key.
-	first, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: roomKey,
-		HostKey: clientHostKey,
-		Enabled: true,
-	})
+	p1, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	assert.True(t, first.Enabled)
-	assert.Equal(t, clientHostKey, first.HostKey)
-	assert.Equal(t, now.Add(15*time.Minute), first.ExpiresAt)
-
-	// Simulated lost response: retrying with the same client-supplied host key succeeds idempotently.
-	now = now.Add(30 * time.Second)
-	retry, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: roomKey,
-		HostKey: clientHostKey,
-		Enabled: true,
-	})
+	p2, err := mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
 	require.NoError(t, err)
-	assert.True(t, retry.Enabled)
-	assert.Equal(t, clientHostKey, retry.HostKey)
-	assert.Equal(t, now.Add(15*time.Minute), retry.ExpiresAt)
-
-	// Another client with a different key is rejected.
-	_, err = mgr.set("127.0.0.2", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: roomKey,
-		HostKey: "different_client_host_key-012345",
-		Enabled: true,
-	})
-	assert.ErrorIs(t, err, ErrRoomVoiceUnauthorized)
-
-	// Original client can disable immediately with the same key.
-	disabled, err := mgr.set("127.0.0.1", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: roomKey,
-		HostKey: clientHostKey,
-		Enabled: false,
-	})
+	p3, err := mgr.joinSession("10.0.0.3", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 3, HostClientID: 1})
 	require.NoError(t, err)
-	assert.False(t, disabled.Enabled)
+
+	_, err = mgr.setState("10.0.0.1", p1.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+
+	p2Sub, err := mgr.subscribeEvents(roomKey, p2.SessionToken)
+	require.NoError(t, err)
+	defer p2Sub.Unsubscribe()
+
+	// Majority (p2 and p3 from distinct IPs) reports client 2 as new host -> instant handover.
+	_, err = mgr.updateSession("10.0.0.2", p2.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
+	require.NoError(t, err)
+	_, err = mgr.updateSession("10.0.0.3", p3.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 3, HostClientID: 2})
+	require.NoError(t, err)
+
+	ev := recvEvent(t, p2Sub.Events)
+	assert.True(t, ev.Enabled)
+	assert.Equal(t, 2, ev.EffectiveHostID)
+	assert.True(t, ev.IsAuthorizedHost)
+
+	// Old host loses authority; new host can disable VC.
+	_, err = mgr.setState("10.0.0.1", p1.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	assert.ErrorIs(t, err, ErrRoomVoiceNotHost)
+	off, err := mgr.setState("10.0.0.2", p2.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	require.NoError(t, err)
+	assert.False(t, off.Enabled)
 }
 
-func TestRoomVoiceManager_RateLimit(t *testing.T) {
+func TestRoomVoiceManager_TwoPlayerCrashGraceAndHandover(t *testing.T) {
 	mgr := newRoomVoiceManager()
+	defer mgr.close()
 	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	mgr.now = func() time.Time { return now }
 
-	key := strings.Repeat("b", 64)
-	for i := 0; i < roomVoiceMaxPerWindow; i++ {
-		_, err := mgr.set("10.0.0.1", restcommon.SetRoomVoiceStateRequest{
-			RoomKey: key,
-			Enabled: false,
-		})
+	roomKey := strings.Repeat("d", 64)
+	p1, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	p2, err := mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
+	require.NoError(t, err)
+	_, err = mgr.setState("10.0.0.1", p1.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+
+	p1Sub, err := mgr.subscribeEvents(roomKey, p1.SessionToken)
+	require.NoError(t, err)
+	p2Sub, err := mgr.subscribeEvents(roomKey, p2.SessionToken)
+	require.NoError(t, err)
+	defer p2Sub.Unsubscribe()
+
+	// Host crashes -> SSE disconnects.
+	p1Sub.Unsubscribe()
+	_, err = mgr.updateSession("10.0.0.2", p2.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
+	require.NoError(t, err)
+
+	// Within 5s grace period, p1 is retained and p2 is not yet authorized.
+	now = now.Add(roomVoiceSSEDisconnectGrace - time.Second)
+	mgr.reapNow()
+	_, err = mgr.setState("10.0.0.2", p2.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	assert.ErrorIs(t, err, ErrRoomVoiceNotHost)
+
+	// Once 5s grace expires, reaper evicts p1 and pushes IsAuthorizedHost=true to p2.
+	now = now.Add(time.Second)
+	mgr.reapNow()
+
+	ev := recvEvent(t, p2Sub.Events)
+	assert.True(t, ev.Enabled)
+	assert.Equal(t, 2, ev.EffectiveHostID)
+	assert.True(t, ev.IsAuthorizedHost)
+}
+
+func TestRoomVoiceManager_VanillaHostMigrationAndRecovery(t *testing.T) {
+	mgr := newRoomVoiceManager()
+	defer mgr.close()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return now }
+
+	roomKey := strings.Repeat("e", 64)
+	p1, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	p2, err := mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
+	require.NoError(t, err)
+	_, err = mgr.setState("10.0.0.1", p1.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+	p2Sub, err := mgr.subscribeEvents(roomKey, p2.SessionToken)
+	require.NoError(t, err)
+	defer p2Sub.Unsubscribe()
+
+	// Host migrates to vanilla player 99 (no session registered).
+	_, err = mgr.updateSession("10.0.0.1", p1.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 99})
+	require.NoError(t, err)
+	_, err = mgr.updateSession("10.0.0.2", p2.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 99})
+	require.NoError(t, err)
+
+	ev := recvEvent(t, p2Sub.Events)
+	assert.True(t, ev.Enabled)
+	assert.Equal(t, 99, ev.EffectiveHostID)
+	assert.False(t, ev.IsAuthorizedHost)
+
+	_, err = mgr.setState("10.0.0.2", p2.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	assert.ErrorIs(t, err, ErrRoomVoiceNotHost)
+
+	// Host migrates back to Mod of Us player 2 -> control resumes automatically.
+	_, err = mgr.updateSession("10.0.0.1", p1.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 2})
+	require.NoError(t, err)
+	_, err = mgr.updateSession("10.0.0.2", p2.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
+	require.NoError(t, err)
+
+	ev = recvEvent(t, p2Sub.Events)
+	assert.True(t, ev.Enabled)
+	assert.Equal(t, 2, ev.EffectiveHostID)
+	assert.True(t, ev.IsAuthorizedHost)
+}
+
+func TestRoomVoiceManager_SSEReconnectSubIDGuard(t *testing.T) {
+	mgr := newRoomVoiceManager()
+	defer mgr.close()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return now }
+
+	roomKey := strings.Repeat("f", 64)
+	sess, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+
+	sub1, err := mgr.subscribeEvents(roomKey, sess.SessionToken)
+	require.NoError(t, err)
+	sub2, err := mgr.subscribeEvents(roomKey, sess.SessionToken)
+	require.NoError(t, err)
+	defer sub2.Unsubscribe()
+
+	// Old sub's done channel is closed immediately.
+	select {
+	case <-sub1.Done:
+	default:
+		t.Fatal("expected superseded subscription to close")
+	}
+
+	// Calling old Unsubscribe must NOT mark the new subscription disconnected.
+	sub1.Unsubscribe()
+	assert.False(t, sub1.Touch())
+	assert.True(t, sub2.Touch())
+
+	now = now.Add(roomVoiceSSEDisconnectGrace + time.Second)
+	mgr.reapNow()
+	assert.Len(t, mgr.rooms, 1)
+}
+
+func TestRoomVoiceManager_CapacityAndRateLimits(t *testing.T) {
+	mgr := newRoomVoiceManager()
+	defer mgr.close()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return now }
+
+	roomKey := strings.Repeat("1", 64)
+	for i := 0; i < roomVoiceMaxSessionsPerIPRoom; i++ {
+		_, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: i + 1, HostClientID: 1})
 		require.NoError(t, err)
 	}
-	_, err := mgr.set("10.0.0.1", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: key,
-		Enabled: false,
-	})
+	_, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 100, HostClientID: 1})
+	assert.ErrorIs(t, err, ErrRoomVoiceRoomFull)
+
+	// Join rate limit per IP across rooms.
+	ip := "10.0.0.2"
+	for i := 0; i < roomVoiceMaxJoinsPerWindow; i++ {
+		rk := fmt.Sprintf("%064x", i+1)
+		_, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 10, HostClientID: 10})
+		require.NoError(t, err)
+	}
+	_, err = mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 999), ClientID: 10, HostClientID: 10})
 	assert.ErrorIs(t, err, ErrRoomVoiceRateLimited)
 
-	// Window reset permits writes again.
 	now = now.Add(roomVoiceRateWindow)
-	_, err = mgr.set("10.0.0.1", restcommon.SetRoomVoiceStateRequest{
-		RoomKey: key,
-		Enabled: false,
-	})
+	_, err = mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 999), ClientID: 10, HostClientID: 10})
 	require.NoError(t, err)
+
+	// Room capacity limit.
+	mgr2 := newRoomVoiceManager()
+	defer mgr2.close()
+	mgr2.now = func() time.Time { return now }
+	for i := 0; i < roomVoiceMaxRooms; i++ {
+		rk := fmt.Sprintf("%064x", i+1000)
+		_, err := mgr2.joinSession(fmt.Sprintf("10.1.%d.%d", i/250, i%250), restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 1, HostClientID: 1})
+		require.NoError(t, err)
+	}
+	_, err = mgr2.joinSession("10.2.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 99999), ClientID: 1, HostClientID: 1})
+	assert.ErrorIs(t, err, ErrRoomVoiceCapacity)
 }

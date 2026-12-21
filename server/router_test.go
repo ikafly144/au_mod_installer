@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json/v2"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -179,122 +181,196 @@ func TestRouter_JoinGame_HTML(t *testing.T) {
 	})
 }
 
-func TestRouter_RoomVoice(t *testing.T) {
+func readNextSSEStateEvent(t *testing.T, scanner *bufio.Scanner) restcommon.RoomVoiceEvent {
+	t.Helper()
+	var eventName string
+	var dataLines []string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if len(dataLines) > 0 && (eventName == "" || eventName == "state") {
+				var ev restcommon.RoomVoiceEvent
+				require.NoError(t, json.Unmarshal([]byte(strings.Join(dataLines, "\n")), &ev))
+				return ev
+			}
+			eventName = ""
+			dataLines = nil
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "event:"); ok {
+			eventName = strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLines = append(dataLines, strings.TrimPrefix(after, " "))
+		}
+	}
+	t.Fatalf("SSE stream ended before event (err=%v)", scanner.Err())
+	return restcommon.RoomVoiceEvent{}
+}
+
+func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 	srv := service.NewModService(nil)
-	handler := router(srv, staticVersionInfoProvider{}, "", "")
+	defer srv.Close()
+	handler := router(srv, staticVersionInfoProvider{}, "", "", "127.0.0.1", "::1")
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	client := ts.Client()
 	roomKey := strings.Repeat("0123456789abcdef", 4)
 
-	// Missing or invalid room key -> 400
-	req := httptest.NewRequest(http.MethodGet, "/room_voice", nil)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-
-	req = httptest.NewRequest(http.MethodGet, "/room_voice?room_key=invalid", nil)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-
-	// Initial GET -> enabled=false
-	req = httptest.NewRequest(http.MethodGet, "/room_voice?room_key="+roomKey, nil)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
-	var rs restcommon.RoomVoiceStateResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rs))
-	assert.False(t, rs.Enabled)
-	assert.Empty(t, rs.HostKey)
-
-	// Invalid JSON -> 400
-	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewBufferString("{bad"))
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-
-	// Host enables room voice -> 200 with host_key
-	body, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	// Invalid room key -> 400
+	badBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: "invalid", ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
-	req.RemoteAddr = "192.0.2.1:1234"
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
-	var enableRs restcommon.RoomVoiceStateResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &enableRs))
-	assert.True(t, enableRs.Enabled)
-	assert.NotEmpty(t, enableRs.HostKey)
-
-	// Guest GET sees enabled=true without host_key
-	req = httptest.NewRequest(http.MethodGet, "/room_voice?room_key="+roomKey, nil)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
-	var guestRs restcommon.RoomVoiceStateResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &guestRs))
-	assert.True(t, guestRs.Enabled)
-	assert.Empty(t, guestRs.HostKey)
-
-	// Unauthorized PUT -> 403
-	badBody, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, HostKey: "wrong", Enabled: false})
+	resp, err := client.Post(ts.URL+"/room_voice/sessions", "application/json", bytes.NewReader(badBody))
 	require.NoError(t, err)
-	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(badBody))
-	req.RemoteAddr = "192.0.2.2:1234"
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusForbidden, rec.Code)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 
-	// Host disables -> 200
-	disableBody, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, HostKey: enableRs.HostKey, Enabled: false})
+	// Missing token -> 401
+	req, err := http.NewRequest(http.MethodPut, ts.URL+"/room_voice/state", bytes.NewBufferString(`{"room_key":"`+roomKey+`","enabled":true}`))
 	require.NoError(t, err)
-	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(disableBody))
-	req.RemoteAddr = "192.0.2.1:1234"
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
-	var disableRs restcommon.RoomVoiceStateResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &disableRs))
-	assert.False(t, disableRs.Enabled)
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 
-	// Rate limit -> 429
-	for i := 0; i < 30; i++ {
-		req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(disableBody))
-		req.RemoteAddr = "192.0.2.99:1234"
-		rec = httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		require.Equal(t, http.StatusOK, rec.Code)
-	}
-	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(disableBody))
-	req.RemoteAddr = "192.0.2.99:1234"
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	// Host joins.
+	hostJoinBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/room_voice/sessions", bytes.NewReader(hostJoinBody))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-For", "203.0.113.1")
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var hostRs restcommon.RoomVoiceSessionResponse
+	require.NoError(t, json.UnmarshalRead(resp.Body, &hostRs))
+	resp.Body.Close()
+	assert.NotEmpty(t, hostRs.SessionToken)
+	assert.True(t, hostRs.IsAuthorizedHost)
+	assert.False(t, hostRs.Enabled)
 
-	// Spoofing X-Forwarded-For from the same untrusted RemoteAddr must NOT bypass rate limit.
-	req = httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(disableBody))
-	req.RemoteAddr = "192.0.2.99:1234"
-	req.Header.Set("X-Forwarded-For", "203.0.113.200")
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	// Duplicate client_id -> 409
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/room_voice/sessions", bytes.NewReader(hostJoinBody))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-For", "203.0.113.2")
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+
+	// Guest joins.
+	guestJoinBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
+	require.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/room_voice/sessions", bytes.NewReader(guestJoinBody))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-For", "203.0.113.2")
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var guestRs restcommon.RoomVoiceSessionResponse
+	require.NoError(t, json.UnmarshalRead(resp.Body, &guestRs))
+	resp.Body.Close()
+	assert.NotEmpty(t, guestRs.SessionToken)
+	assert.False(t, guestRs.IsAuthorizedHost)
+
+	// Guest cannot enable VC -> 403
+	enableBody, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPut, ts.URL+"/room_voice/state", bytes.NewReader(enableBody))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(restcommon.HeaderRoomVoiceToken, guestRs.SessionToken)
+	req.Header.Set("X-Forwarded-For", "203.0.113.2")
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	// Guest subscribes to SSE events.
+	sseCtx, cancelSSE := context.WithCancel(context.Background())
+	defer cancelSSE()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/room_voice/events?room_key="+roomKey, nil)
+	require.NoError(t, err)
+	sseReq.Header.Set(restcommon.HeaderRoomVoiceToken, guestRs.SessionToken)
+	sseResp, err := client.Do(sseReq)
+	require.NoError(t, err)
+	defer sseResp.Body.Close()
+	require.Equal(t, http.StatusOK, sseResp.StatusCode)
+	assert.Equal(t, "no", sseResp.Header.Get("X-Accel-Buffering"))
+	assert.Contains(t, sseResp.Header.Get("Content-Type"), "text/event-stream")
+
+	scanner := bufio.NewScanner(sseResp.Body)
+	initEv := readNextSSEStateEvent(t, scanner)
+	assert.False(t, initEv.Enabled)
+	assert.False(t, initEv.IsAuthorizedHost)
+
+	// Host enables VC -> guest receives SSE event immediately.
+	req, err = http.NewRequest(http.MethodPut, ts.URL+"/room_voice/state", bytes.NewReader(enableBody))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(restcommon.HeaderRoomVoiceToken, hostRs.SessionToken)
+	req.Header.Set("X-Forwarded-For", "203.0.113.1")
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	enabledEv := readNextSSEStateEvent(t, scanner)
+	assert.True(t, enabledEv.Enabled)
+	assert.False(t, enabledEv.IsAuthorizedHost)
+
+	// Host leaves and guest reports itself as new host -> guest receives IsAuthorizedHost=true.
+	delReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/room_voice/sessions?room_key="+roomKey, nil)
+	require.NoError(t, err)
+	delReq.Header.Set(restcommon.HeaderRoomVoiceToken, hostRs.SessionToken)
+	resp, err = client.Do(delReq)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	updBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
+	require.NoError(t, err)
+	updReq, err := http.NewRequest(http.MethodPut, ts.URL+"/room_voice/sessions", bytes.NewReader(updBody))
+	require.NoError(t, err)
+	updReq.Header.Set("Content-Type", "application/json")
+	updReq.Header.Set(restcommon.HeaderRoomVoiceToken, guestRs.SessionToken)
+	updReq.Header.Set("X-Forwarded-For", "203.0.113.2")
+	resp, err = client.Do(updReq)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	migratedEv := readNextSSEStateEvent(t, scanner)
+	assert.True(t, migratedEv.Enabled)
+	assert.Equal(t, 2, migratedEv.EffectiveHostID)
+	assert.True(t, migratedEv.IsAuthorizedHost)
 }
 
 func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
 	srv := service.NewModService(nil)
+	defer srv.Close()
 	handler := router(srv, staticVersionInfoProvider{}, "", "", "192.0.2.10")
-	roomKey := strings.Repeat("fedcba9876543210", 4)
-	body, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
-	require.NoError(t, err)
 
-	// Untrusted peer rotating X-Forwarded-For shares a single bucket and gets rate limited.
-	for i := 0; i < 30; i++ {
-		req := httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
+	// Untrusted peer rotating X-Forwarded-For shares a single join bucket and gets rate limited.
+	for i := 0; i < 60; i++ {
+		rk := fmt.Sprintf("%064x", i+1)
+		body, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 1, HostClientID: 1})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/room_voice/sessions", bytes.NewReader(body))
 		req.RemoteAddr = "198.51.100.5:1234"
 		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusOK, rec.Code)
 	}
-	spoofReq := httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
+	spoofBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 999), ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	spoofReq := httptest.NewRequest(http.MethodPost, "/room_voice/sessions", bytes.NewReader(spoofBody))
 	spoofReq.RemoteAddr = "198.51.100.5:1234"
 	spoofReq.Header.Set("X-Forwarded-For", "203.0.113.250")
 	spoofRec := httptest.NewRecorder()
@@ -302,18 +378,64 @@ func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, spoofRec.Code)
 
 	// Trusted proxy separates buckets by X-Forwarded-For client IP.
-	for i := 0; i < 30; i++ {
-		req := httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
+	for i := 0; i < 60; i++ {
+		rk := fmt.Sprintf("%064x", 1000+i)
+		body, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 1, HostClientID: 1})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/room_voice/sessions", bytes.NewReader(body))
 		req.RemoteAddr = "192.0.2.10:1234"
 		req.Header.Set("X-Forwarded-For", "203.0.113.50")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusOK, rec.Code)
 	}
-	otherClientReq := httptest.NewRequest(http.MethodPut, "/room_voice", bytes.NewReader(body))
+	otherBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 2000), ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	otherClientReq := httptest.NewRequest(http.MethodPost, "/room_voice/sessions", bytes.NewReader(otherBody))
 	otherClientReq.RemoteAddr = "192.0.2.10:1234"
 	otherClientReq.Header.Set("X-Forwarded-For", "203.0.113.51")
 	otherClientRec := httptest.NewRecorder()
 	handler.ServeHTTP(otherClientRec, otherClientReq)
 	assert.Equal(t, http.StatusOK, otherClientRec.Code)
+}
+
+func TestRouter_RoomVoice_CloseTerminatesSSE(t *testing.T) {
+	srv := service.NewModService(nil)
+	handler := router(srv, staticVersionInfoProvider{}, "", "")
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	roomKey := strings.Repeat("abcdef0123456789", 4)
+
+	body, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	resp, err := ts.Client().Post(ts.URL+"/room_voice/sessions", "application/json", bytes.NewReader(body))
+	require.NoError(t, err)
+	var rs restcommon.RoomVoiceSessionResponse
+	require.NoError(t, json.UnmarshalRead(resp.Body, &rs))
+	resp.Body.Close()
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/room_voice/events?room_key="+roomKey, nil)
+	require.NoError(t, err)
+	req.Header.Set(restcommon.HeaderRoomVoiceToken, rs.SessionToken)
+	sseResp, err := ts.Client().Do(req)
+	require.NoError(t, err)
+	defer sseResp.Body.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 256)
+		for {
+			if _, err := sseResp.Body.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	srv.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected SSE stream to terminate after ModService.Close()")
+	}
 }

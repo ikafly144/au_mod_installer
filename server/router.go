@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -29,6 +31,20 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 	}
 	if err := r.SetTrustedProxies(proxyList); err != nil {
 		slog.Warn("Failed to configure trusted proxies", "error", err)
+	}
+	if len(proxyList) == 0 {
+		var warnedForwardedHeader atomic.Bool
+		r.Use(func(ctx *gin.Context) {
+			if !warnedForwardedHeader.Load() &&
+				(ctx.GetHeader("X-Forwarded-For") != "" ||
+					ctx.GetHeader("X-Real-IP") != "" ||
+					ctx.GetHeader("CF-Connecting-IP") != "") {
+				if warnedForwardedHeader.CompareAndSwap(false, true) {
+					slog.Warn("Ignoring forwarded IP headers because TRUSTED_PROXIES is not configured; set TRUSTED_PROXIES if running behind a reverse proxy")
+				}
+			}
+			ctx.Next()
+		})
 	}
 
 	api := r.Group(basePath)
@@ -248,56 +264,129 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 		}
 		ctx.JSON(http.StatusOK, rs)
 	})
-	api.GET(rest.EndpointGetRoomVoiceState.Route, func(ctx *gin.Context) {
-		roomKey := strings.TrimSpace(ctx.Query("room_key"))
-		if roomKey == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "room_key is required"})
+	api.POST(rest.EndpointJoinRoomVoiceSession.Route, func(ctx *gin.Context) {
+		var req rest.RoomVoiceSessionRequest
+		if !readJSONLimited(ctx, 4096, &req) {
 			return
 		}
-		rs, err := srv.GetRoomVoiceState(roomKey)
+		rs, err := srv.JoinRoomVoiceSession(clientIP(ctx), req)
 		if err != nil {
-			if errors.Is(err, service.ErrRoomVoiceInvalidKey) {
-				ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid room_key"})
-				return
-			}
-			slog.ErrorContext(ctx, "Failed to get room voice state", "error", err)
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get room voice state"})
+			writeRoomVoiceError(ctx, "join room voice session", err)
 			return
 		}
 		ctx.JSON(http.StatusOK, rs)
 	})
 
-	api.PUT(rest.EndpointSetRoomVoiceState.Route, func(ctx *gin.Context) {
-		var req rest.SetRoomVoiceStateRequest
-		bodyBytes, err := io.ReadAll(io.LimitReader(ctx.Request.Body, 4096+1))
+	api.PUT(rest.EndpointUpdateRoomVoiceSession.Route, func(ctx *gin.Context) {
+		token := strings.TrimSpace(ctx.GetHeader(rest.HeaderRoomVoiceToken))
+		if token == "" {
+			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "missing room voice session token"})
+			return
+		}
+		var req rest.RoomVoiceSessionRequest
+		if !readJSONLimited(ctx, 4096, &req) {
+			return
+		}
+		rs, err := srv.UpdateRoomVoiceSession(clientIP(ctx), token, req)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
-			return
-		}
-		if len(bodyBytes) > 4096 {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "request body too large"})
-			return
-		}
-		if err := json.Unmarshal(bodyBytes, &req); err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid json body"})
-			return
-		}
-		rs, err := srv.SetRoomVoiceState(clientIP(ctx), req)
-		if err != nil {
-			switch {
-			case errors.Is(err, service.ErrRoomVoiceInvalidKey):
-				ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid room_key"})
-			case errors.Is(err, service.ErrRoomVoiceUnauthorized):
-				ctx.JSON(http.StatusForbidden, gin.H{"error": "invalid host key"})
-			case errors.Is(err, service.ErrRoomVoiceRateLimited):
-				ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limited"})
-			default:
-				slog.ErrorContext(ctx, "Failed to set room voice state", "error", err)
-				ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to set room voice state"})
-			}
+			writeRoomVoiceError(ctx, "update room voice session", err)
 			return
 		}
 		ctx.JSON(http.StatusOK, rs)
+	})
+
+	api.DELETE(rest.EndpointLeaveRoomVoiceSession.Route, func(ctx *gin.Context) {
+		roomKey := strings.TrimSpace(ctx.Query("room_key"))
+		if roomKey == "" {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "room_key is required"})
+			return
+		}
+		token := strings.TrimSpace(ctx.GetHeader(rest.HeaderRoomVoiceToken))
+		if token == "" {
+			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "missing room voice session token"})
+			return
+		}
+		if err := srv.LeaveRoomVoiceSession(roomKey, token); err != nil {
+			writeRoomVoiceError(ctx, "leave room voice session", err)
+			return
+		}
+		ctx.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
+	api.PUT(rest.EndpointSetRoomVoiceState.Route, func(ctx *gin.Context) {
+		token := strings.TrimSpace(ctx.GetHeader(rest.HeaderRoomVoiceToken))
+		if token == "" {
+			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "missing room voice session token"})
+			return
+		}
+		var req rest.SetRoomVoiceStateRequest
+		if !readJSONLimited(ctx, 4096, &req) {
+			return
+		}
+		rs, err := srv.SetRoomVoiceState(clientIP(ctx), token, req)
+		if err != nil {
+			writeRoomVoiceError(ctx, "set room voice state", err)
+			return
+		}
+		ctx.JSON(http.StatusOK, rs)
+	})
+
+	api.GET(rest.EndpointRoomVoiceEvents.Route, func(ctx *gin.Context) {
+		roomKey := strings.TrimSpace(ctx.Query("room_key"))
+		if roomKey == "" {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "room_key is required"})
+			return
+		}
+		token := strings.TrimSpace(ctx.GetHeader(rest.HeaderRoomVoiceToken))
+		if token == "" {
+			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "missing room voice session token"})
+			return
+		}
+		flusher, ok := ctx.Writer.(http.Flusher)
+		if !ok {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "streaming unsupported"})
+			return
+		}
+		sub, err := srv.SubscribeRoomVoiceEvents(roomKey, token)
+		if err != nil {
+			writeRoomVoiceError(ctx, "subscribe room voice events", err)
+			return
+		}
+		defer sub.Unsubscribe()
+
+		ctx.Header("Content-Type", "text/event-stream; charset=utf-8")
+		ctx.Header("Cache-Control", "no-cache, no-transform")
+		ctx.Header("Connection", "keep-alive")
+		ctx.Header("X-Accel-Buffering", "no")
+		ctx.Status(http.StatusOK)
+
+		if !writeSSEStateEvent(ctx.Writer, flusher, sub.Initial) {
+			return
+		}
+
+		keepalive := time.NewTicker(service.RoomVoiceSSEKeepaliveInterval)
+		defer keepalive.Stop()
+
+		for {
+			select {
+			case <-ctx.Request.Context().Done():
+				return
+			case <-sub.Done:
+				return
+			case ev := <-sub.Events:
+				if !writeSSEStateEvent(ctx.Writer, flusher, ev) {
+					return
+				}
+			case <-keepalive.C:
+				if !sub.Touch() {
+					return
+				}
+				if _, err := io.WriteString(ctx.Writer, ": ping\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
+		}
 	})
 
 	api.GET(rest.EndpointJoinGame.Route, func(ctx *gin.Context) {
@@ -356,6 +445,60 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 
 func clientIP(ctx *gin.Context) string {
 	return ctx.ClientIP()
+}
+
+func readJSONLimited(ctx *gin.Context, maxBytes int64, dst any) bool {
+	bodyBytes, err := io.ReadAll(io.LimitReader(ctx.Request.Body, maxBytes+1))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+		return false
+	}
+	if int64(len(bodyBytes)) > maxBytes {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "request body too large"})
+		return false
+	}
+	if err := json.Unmarshal(bodyBytes, dst); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid json body"})
+		return false
+	}
+	return true
+}
+
+func writeRoomVoiceError(ctx *gin.Context, action string, err error) {
+	switch {
+	case errors.Is(err, service.ErrRoomVoiceInvalidKey):
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid room_key"})
+	case errors.Is(err, service.ErrRoomVoiceInvalidInput):
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid room voice input"})
+	case errors.Is(err, service.ErrRoomVoiceInvalidSession):
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid room voice session"})
+	case errors.Is(err, service.ErrRoomVoiceNotHost):
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "caller is not authorized room host"})
+	case errors.Is(err, service.ErrRoomVoiceDuplicateClient):
+		ctx.JSON(http.StatusConflict, gin.H{"error": "client_id already registered"})
+	case errors.Is(err, service.ErrRoomVoiceRoomFull):
+		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "room voice session limit reached"})
+	case errors.Is(err, service.ErrRoomVoiceRateLimited):
+		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limited"})
+	case errors.Is(err, service.ErrRoomVoiceCapacity):
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "room voice capacity reached"})
+	default:
+		slog.ErrorContext(ctx, "Failed to "+action, "error", err)
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to " + action})
+	}
+}
+
+func writeSSEStateEvent(w io.Writer, flusher http.Flusher, ev rest.RoomVoiceEvent) bool {
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		slog.Error("Failed to marshal room voice SSE event", "error", err)
+		return false
+	}
+	if _, err := fmt.Fprintf(w, "event: state\ndata: %s\n\n", payload); err != nil {
+		return false
+	}
+	flusher.Flush()
+	return true
 }
 
 func combinePath(parts ...string) string {

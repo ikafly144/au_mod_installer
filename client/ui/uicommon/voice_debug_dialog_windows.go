@@ -185,6 +185,7 @@ func buildVoiceDiagnosticReport(state *State, devCache *cachedAudioDevices) stri
 
 	b.WriteString("\n=== [Discord Client] ===\n")
 	fmt.Fprintf(&b, "RoomVCEnabled: %t  UserOptedIn: %t  RoomKey: %s\n", diag.RoomVCEnabled, diag.UserOptedIn, emptyDash(diag.RoomKey))
+	fmt.Fprintf(&b, "RoomSession: active=%t  sse=%t  effHost=%d  authHost=%t  ver=%d\n", diag.RoomVoiceSessionActive, diag.RoomVoiceSSEConnected, diag.RoomVoiceEffectiveHostID, diag.RoomVoiceAuthorizedHost, diag.RoomVoiceVersion)
 	fmt.Fprintf(&b, "LoggedIn: %t  ClientReady: %t  LocalUserID: %d\n", diag.DiscordLoggedIn, diag.DiscordClientReady, diag.LocalDiscordUID)
 	if ds != nil {
 		rawStatus, statusName, cErr, cCode := ds.ClientStatusInfo()

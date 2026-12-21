@@ -1735,6 +1735,8 @@ func localizeVoiceError(raw string) string {
 	switch {
 	case strings.Contains(lower, "timed out") || strings.Contains(lower, "timeout"):
 		return lang.LocalizeKey("voice.error.timeout", "Voice connection timed out. Please retry.")
+	case strings.Contains(lower, "host authority"):
+		return lang.LocalizeKey("voice.error.host_authority", "Host authority could not be confirmed. Please retry.")
 	case strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many"):
 		return lang.LocalizeKey("voice.status.rate_limited", "Proximity VC: Rate limited, retrying later")
 	case strings.Contains(lower, "not logged in"):

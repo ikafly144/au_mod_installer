@@ -12,13 +12,25 @@ import (
 	"github.com/ikafly144/au_mod_installer/common/rest"
 )
 
-const roomVoiceRequestTimeout = 10 * time.Second
+const (
+	roomVoiceRequestTimeout = 10 * time.Second
+	roomVoiceSSEIdleTimeout = 45 * time.Second
+)
+
+type HTTPStatusError struct {
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("request failed with status code %d", e.StatusCode)
+}
 
 type clientImpl struct {
 	BaseURL          string
 	UserAgent        string
 	HTTPClient       *http.Client
 	roomVoiceTimeout time.Duration
+	sseIdleTimeout   time.Duration
 }
 
 func (c *clientImpl) effectiveRoomVoiceTimeout() time.Duration {
@@ -26,6 +38,13 @@ func (c *clientImpl) effectiveRoomVoiceTimeout() time.Duration {
 		return c.roomVoiceTimeout
 	}
 	return roomVoiceRequestTimeout
+}
+
+func (c *clientImpl) effectiveSSEIdleTimeout() time.Duration {
+	if c.sseIdleTimeout > 0 {
+		return c.sseIdleTimeout
+	}
+	return roomVoiceSSEIdleTimeout
 }
 
 type encodedRequestBody struct {
@@ -62,13 +81,17 @@ func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any,
 	return c.doWithContext(context.Background(), endpoint, rqBody, rsBody, tries)
 }
 
-func (c *clientImpl) doWithTimeout(timeout time.Duration, endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
+func (c *clientImpl) doWithTimeoutAndHeaders(timeout time.Duration, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return c.doWithContext(ctx, endpoint, rqBody, rsBody, tries)
+	return c.doWithContextAndHeaders(ctx, endpoint, headers, rqBody, rsBody)
 }
 
 func (c *clientImpl) doWithContext(ctx context.Context, endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
+	return c.doWithContextAndHeaders(ctx, endpoint, nil, rqBody, rsBody)
+}
+
+func (c *clientImpl) doWithContextAndHeaders(ctx context.Context, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
 	var (
 		rawRequestBody []byte
 		err            error
@@ -104,6 +127,11 @@ func (c *clientImpl) doWithContext(ctx context.Context, endpoint *rest.CompiledE
 	if contentType != "" {
 		rq.Header.Set("Content-Type", contentType)
 	}
+	for k, v := range headers {
+		if v != "" {
+			rq.Header.Set(k, v)
+		}
+	}
 
 	resp, err := c.HTTPClient.Do(rq)
 	if err != nil {
@@ -112,7 +140,7 @@ func (c *clientImpl) doWithContext(ctx context.Context, endpoint *rest.CompiledE
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("request failed with status code %d", resp.StatusCode)
+		return &HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 	if rsBody != nil {
 		switch v := rsBody.(type) {

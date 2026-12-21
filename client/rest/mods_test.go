@@ -115,56 +115,148 @@ func TestClientImpl_ShareGame_UsesMultipartFormData(t *testing.T) {
 
 func TestClientImpl_RoomVoice(t *testing.T) {
 	roomKey := strings.Repeat("a", 64)
+	statusOverride := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			require.Equal(t, "/room_voice", r.URL.Path)
-			assert.Equal(t, roomKey, r.URL.Query().Get("room_key"))
-			require.NoError(t, json.MarshalWrite(w, restcommon.RoomVoiceStateResponse{
-				RoomKey: roomKey,
-				Enabled: true,
-			}))
-		case http.MethodPut:
-			require.Equal(t, "/room_voice", r.URL.Path)
-			assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
-			var req restcommon.SetRoomVoiceStateRequest
+		if statusOverride != 0 {
+			w.WriteHeader(statusOverride)
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case http.MethodPost + " /room_voice/sessions":
+			var req restcommon.RoomVoiceSessionRequest
 			require.NoError(t, json.UnmarshalRead(r.Body, &req))
 			assert.Equal(t, roomKey, req.RoomKey)
+			assert.Equal(t, 1, req.ClientID)
+			assert.Equal(t, 1, req.HostClientID)
+			require.NoError(t, json.MarshalWrite(w, restcommon.RoomVoiceSessionResponse{
+				RoomKey:          roomKey,
+				SessionToken:     "tok-1",
+				EffectiveHostID:  1,
+				IsAuthorizedHost: true,
+				Version:          1,
+			}))
+		case http.MethodPut + " /room_voice/sessions":
+			assert.Equal(t, "tok-1", r.Header.Get(restcommon.HeaderRoomVoiceToken))
+			var req restcommon.RoomVoiceSessionRequest
+			require.NoError(t, json.UnmarshalRead(r.Body, &req))
+			assert.Equal(t, 2, req.HostClientID)
+			require.NoError(t, json.MarshalWrite(w, restcommon.RoomVoiceSessionResponse{
+				RoomKey:         roomKey,
+				EffectiveHostID: 2,
+				Version:         2,
+			}))
+		case http.MethodDelete + " /room_voice/sessions":
+			assert.Equal(t, "tok-1", r.Header.Get(restcommon.HeaderRoomVoiceToken))
+			assert.Equal(t, roomKey, r.URL.Query().Get("room_key"))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut + " /room_voice/state":
+			assert.Equal(t, "tok-1", r.Header.Get(restcommon.HeaderRoomVoiceToken))
+			var req restcommon.SetRoomVoiceStateRequest
+			require.NoError(t, json.UnmarshalRead(r.Body, &req))
 			assert.True(t, req.Enabled)
-			assert.Equal(t, "hk-1", req.HostKey)
-			require.NoError(t, json.MarshalWrite(w, restcommon.RoomVoiceStateResponse{
-				RoomKey: roomKey,
-				Enabled: true,
-				HostKey: "hk-1",
+			require.NoError(t, json.MarshalWrite(w, restcommon.RoomVoiceSessionResponse{
+				RoomKey:          roomKey,
+				Enabled:          true,
+				EffectiveHostID:  1,
+				IsAuthorizedHost: true,
+				Version:          3,
 			}))
 		default:
-			t.Errorf("unexpected method: %s", r.Method)
-			w.WriteHeader(http.StatusMethodNotAllowed)
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer server.Close()
 
 	client := NewClient(server.URL)
-	got, err := client.GetRoomVoiceState(roomKey)
+	joined, err := client.JoinRoomVoiceSession(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	assert.Equal(t, roomKey, got.RoomKey)
-	assert.True(t, got.Enabled)
+	assert.Equal(t, "tok-1", joined.SessionToken)
+	assert.True(t, joined.IsAuthorizedHost)
 
-	updated, err := client.SetRoomVoiceState(restcommon.SetRoomVoiceStateRequest{
-		RoomKey: roomKey,
-		HostKey: "hk-1",
-		Enabled: true,
-	})
+	updated, err := client.UpdateRoomVoiceSession("tok-1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 2})
 	require.NoError(t, err)
-	assert.True(t, updated.Enabled)
-	assert.Equal(t, "hk-1", updated.HostKey)
+	assert.Equal(t, 2, updated.EffectiveHostID)
 
+	st, err := client.SetRoomVoiceState("tok-1", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	require.NoError(t, err)
+	assert.True(t, st.Enabled)
+
+	require.NoError(t, client.LeaveRoomVoiceSession(roomKey, "tok-1"))
+
+	// Sentinel error mappings
+	for code, want := range map[int]error{
+		http.StatusUnauthorized:    ErrRoomVoiceUnauthorized,
+		http.StatusForbidden:       ErrRoomVoiceForbidden,
+		http.StatusConflict:        ErrRoomVoiceConflict,
+		http.StatusTooManyRequests: ErrRoomVoiceRateLimited,
+	} {
+		statusOverride = code
+		_, err = client.SetRoomVoiceState("tok-1", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+		assert.ErrorIs(t, err, want)
+	}
+	statusOverride = 0
+
+	// FileClient returns ErrRoomVoiceUnavailable for all 5 methods.
 	fc, err := NewFileClient("unused.json")
 	require.NoError(t, err)
-	_, err = fc.GetRoomVoiceState(roomKey)
+	_, err = fc.JoinRoomVoiceSession(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
-	_, err = fc.SetRoomVoiceState(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = fc.UpdateRoomVoiceSession("tok-1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
+	assert.ErrorIs(t, fc.LeaveRoomVoiceSession(roomKey, "tok-1"), ErrRoomVoiceUnavailable)
+	_, err = fc.SetRoomVoiceState("tok-1", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
+	assert.ErrorIs(t, fc.SubscribeRoomVoiceEvents(context.Background(), roomKey, "tok-1", nil), ErrRoomVoiceUnavailable)
+}
+
+func TestClientImpl_RoomVoice_SSEAndIdleTimeout(t *testing.T) {
+	roomKey := strings.Repeat("e", 64)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/room_voice/events", r.URL.Path)
+		assert.Equal(t, roomKey, r.URL.Query().Get("room_key"))
+		assert.Equal(t, "tok-sse", r.Header.Get(restcommon.HeaderRoomVoiceToken))
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte(": ping\n\nevent: state\ndata: {\"room_key\":\"" + roomKey + "\",\"enabled\":false,\"effective_host_id\":1,\"is_authorized_host\":false,\"version\":1}\n\n"))
+		flusher.Flush()
+		_, _ = w.Write([]byte("event: state\ndata: {\"room_key\":\"" + roomKey + "\",\"enabled\":true,\"effective_host_id\":2,\"is_authorized_host\":true,\"version\":2}\n\n"))
+		flusher.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	client := NewClient(server.URL)
+	client.sseIdleTimeout = 150 * time.Millisecond
+
+	var events []restcommon.RoomVoiceEvent
+	start := time.Now()
+	err := client.SubscribeRoomVoiceEvents(context.Background(), roomKey, "tok-sse", func(ev restcommon.RoomVoiceEvent) {
+		events = append(events, ev)
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 2*time.Second)
+	require.Len(t, events, 2)
+	assert.False(t, events[0].Enabled)
+	assert.Equal(t, uint64(1), events[0].Version)
+	assert.True(t, events[1].Enabled)
+	assert.True(t, events[1].IsAuthorizedHost)
+	assert.Equal(t, uint64(2), events[1].Version)
+
+	// Cancelling context terminates stream cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	err = client.SubscribeRoomVoiceEvents(ctx, roomKey, "tok-sse", func(ev restcommon.RoomVoiceEvent) {
+		cancel()
+	})
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 func TestClientImpl_RoomVoice_TimeoutOnHangingBody(t *testing.T) {
@@ -188,13 +280,13 @@ func TestClientImpl_RoomVoice_TimeoutOnHangingBody(t *testing.T) {
 	roomKey := strings.Repeat("d", 64)
 
 	start := time.Now()
-	_, err := client.GetRoomVoiceState(roomKey)
+	_, err := client.JoinRoomVoiceSession(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 2*time.Second)
 
 	start = time.Now()
-	_, err = client.SetRoomVoiceState(restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = client.SetRoomVoiceState("tok-1", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 2*time.Second)

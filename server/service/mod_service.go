@@ -13,10 +13,18 @@ type ModService struct {
 }
 
 func NewModService(repo repository.ModRepository) *ModService {
+	rv := newRoomVoiceManager()
+	rv.startReaper()
 	return &ModService{
 		repo:      repo,
 		shareGame: newShareGameManager(),
-		roomVoice: newRoomVoiceManager(),
+		roomVoice: rv,
+	}
+}
+
+func (s *ModService) Close() {
+	if s.roomVoice != nil {
+		s.roomVoice.close()
 	}
 }
 
@@ -67,10 +75,22 @@ func (s *ModService) GetJoinGameMeta(sessionID string) (*restcommon.RoomInfo, er
 	return &room, nil
 }
 
-func (s *ModService) GetRoomVoiceState(roomKey string) (*restcommon.RoomVoiceStateResponse, error) {
-	return s.roomVoice.get(roomKey)
+func (s *ModService) JoinRoomVoiceSession(ip string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return s.roomVoice.joinSession(ip, req)
 }
 
-func (s *ModService) SetRoomVoiceState(ip string, req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceStateResponse, error) {
-	return s.roomVoice.set(ip, req)
+func (s *ModService) UpdateRoomVoiceSession(ip, token string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return s.roomVoice.updateSession(ip, token, req)
+}
+
+func (s *ModService) LeaveRoomVoiceSession(roomKey, token string) error {
+	return s.roomVoice.leaveSession(roomKey, token)
+}
+
+func (s *ModService) SetRoomVoiceState(ip, token string, req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return s.roomVoice.setState(ip, token, req)
+}
+
+func (s *ModService) SubscribeRoomVoiceEvents(roomKey, token string) (*RoomVoiceSubscription, error) {
+	return s.roomVoice.subscribeEvents(roomKey, token)
 }

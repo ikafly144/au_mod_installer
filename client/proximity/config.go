@@ -9,12 +9,11 @@ import (
 )
 
 const (
-	MetaKeyVersion          = "prox_ver"
-	MetaKeyHostUID          = "prox_host_uid"
-	MetaKeyRoomConfig       = "prox_cfg"
-	MetaKeyLauncherVersion  = "prox_launcher_ver"
-	MetaKeyRoomVoiceHostKey = "prox_rv_key"
-	MetaSchemaVersion       = "1"
+	MetaKeyVersion         = "prox_ver"
+	MetaKeyHostUID         = "prox_host_uid"
+	MetaKeyRoomConfig      = "prox_cfg"
+	MetaKeyLauncherVersion = "prox_launcher_ver"
+	MetaSchemaVersion      = "1"
 
 	MemberMetaClientID        = "au_client_id"
 	MemberMetaPlayerID        = "au_player_id"

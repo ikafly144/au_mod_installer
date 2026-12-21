@@ -88,12 +88,25 @@ func (m *mockRestClient) GetJoinGameDownload(sessionID string) (*restcommon.Join
 	return nil, nil
 }
 
-func (m *mockRestClient) GetRoomVoiceState(roomKey string) (*restcommon.RoomVoiceStateResponse, error) {
-	return &restcommon.RoomVoiceStateResponse{RoomKey: roomKey}, nil
+func (m *mockRestClient) JoinRoomVoiceSession(req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return &restcommon.RoomVoiceSessionResponse{RoomKey: req.RoomKey}, nil
 }
 
-func (m *mockRestClient) SetRoomVoiceState(req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceStateResponse, error) {
-	return &restcommon.RoomVoiceStateResponse{RoomKey: req.RoomKey, Enabled: req.Enabled}, nil
+func (m *mockRestClient) UpdateRoomVoiceSession(token string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return &restcommon.RoomVoiceSessionResponse{RoomKey: req.RoomKey}, nil
+}
+
+func (m *mockRestClient) LeaveRoomVoiceSession(roomKey, token string) error {
+	return nil
+}
+
+func (m *mockRestClient) SetRoomVoiceState(token string, req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return &restcommon.RoomVoiceSessionResponse{RoomKey: req.RoomKey, Enabled: req.Enabled}, nil
+}
+
+func (m *mockRestClient) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(restcommon.RoomVoiceEvent)) error {
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func TestCheckForUpdatesNoUpdate(t *testing.T) {

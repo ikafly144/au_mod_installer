@@ -78,6 +78,11 @@ func realMain(ctx context.Context) error {
 			}
 		}
 	}
+	if len(trustedProxies) > 0 {
+		slog.InfoContext(ctx, "Configured trusted proxies", "trusted_proxies", trustedProxies)
+	} else {
+		slog.InfoContext(ctx, "TRUSTED_PROXIES not set; forwarded IP headers will be ignored")
+	}
 
 	srv := &http.Server{
 		Addr:    *addr,
@@ -95,7 +100,10 @@ func realMain(ctx context.Context) error {
 	<-ctx.Done()
 
 	slog.InfoContext(ctx, "Server shutting down")
-	if err := srv.Shutdown(context.Background()); err != nil {
+	modSrv.Close()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.ErrorContext(ctx, "Server forced to shutdown: %s\n", "err", err)
 	}
 

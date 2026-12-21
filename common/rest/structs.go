@@ -50,15 +50,32 @@ type JoinGameDownloadResponse struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+type RoomVoiceSessionRequest struct {
+	RoomKey      string `json:"room_key"`
+	ClientID     int    `json:"client_id"`
+	HostClientID int    `json:"host_client_id"`
+}
+
+type RoomVoiceSessionResponse struct {
+	RoomKey          string    `json:"room_key"`
+	SessionToken     string    `json:"session_token,omitempty"`
+	Enabled          bool      `json:"enabled"`
+	EffectiveHostID  int       `json:"effective_host_id"`
+	IsAuthorizedHost bool      `json:"is_authorized_host"`
+	Version          uint64    `json:"version"`
+	ExpiresAt        time.Time `json:"expires_at,omitzero"`
+}
+
 type SetRoomVoiceStateRequest struct {
 	RoomKey string `json:"room_key"`
-	HostKey string `json:"host_key,omitempty"`
 	Enabled bool   `json:"enabled"`
 }
 
-type RoomVoiceStateResponse struct {
-	RoomKey   string    `json:"room_key"`
-	Enabled   bool      `json:"enabled"`
-	HostKey   string    `json:"host_key,omitempty"`
-	ExpiresAt time.Time `json:"expires_at,omitzero"`
+type RoomVoiceEvent struct {
+	RoomKey          string    `json:"room_key"`
+	Enabled          bool      `json:"enabled"`
+	EffectiveHostID  int       `json:"effective_host_id"`
+	IsAuthorizedHost bool      `json:"is_authorized_host"`
+	Version          uint64    `json:"version"`
+	ExpiresAt        time.Time `json:"expires_at,omitzero"`
 }

@@ -1,6 +1,7 @@
 package proximity
 
 import (
+	"context"
 	"errors"
 	"time"
 )
@@ -12,20 +13,34 @@ var (
 	ErrNotLoggedIn = errors.New("discord not logged in")
 	// ErrRoomVoiceUnavailable indicates the server room voice signaling API is unavailable.
 	ErrRoomVoiceUnavailable = errors.New("room voice api unavailable")
+	// ErrRoomVoiceUnauthorized indicates the room voice session token is invalid or expired.
+	ErrRoomVoiceUnauthorized = errors.New("room voice session unauthorized")
+	// ErrRoomVoiceForbidden indicates host authority could not be confirmed for room voice control.
+	ErrRoomVoiceForbidden = errors.New("host authority could not be confirmed")
+	// ErrRoomVoiceConflict indicates the client_id is already registered in the room.
+	ErrRoomVoiceConflict = errors.New("room voice client_id already registered")
+	// ErrRoomVoiceRateLimited indicates the room voice API rate limit was exceeded.
+	ErrRoomVoiceRateLimited = errors.New("room voice rate limited")
 )
 
-// RoomVoiceState represents server-backed per-room VC enablement state.
+// RoomVoiceState represents server-backed per-room VC session and enablement state.
 type RoomVoiceState struct {
-	RoomKey   string
-	Enabled   bool
-	HostKey   string
-	ExpiresAt time.Time
+	RoomKey          string
+	SessionToken     string
+	Enabled          bool
+	EffectiveHostID  int
+	IsAuthorizedHost bool
+	Version          uint64
+	ExpiresAt        time.Time
 }
 
-// RoomVoiceBackend abstracts server-backed per-room VC signaling.
+// RoomVoiceBackend abstracts server-backed per-room VC session signaling and SSE events.
 type RoomVoiceBackend interface {
-	GetRoomVoiceState(roomKey string) (RoomVoiceState, error)
-	SetRoomVoiceState(roomKey, hostKey string, enabled bool) (RoomVoiceState, error)
+	JoinRoomVoiceSession(roomKey string, clientID, hostClientID int) (RoomVoiceState, error)
+	UpdateRoomVoiceSession(roomKey, token string, clientID, hostClientID int) (RoomVoiceState, error)
+	LeaveRoomVoiceSession(roomKey, token string) error
+	SetRoomVoiceState(roomKey, token string, enabled bool) (RoomVoiceState, error)
+	SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(RoomVoiceState)) error
 }
 
 // LobbyMemberInfo represents a member inside a Discord Lobby.
@@ -106,41 +121,46 @@ type DiagnosticMemberView struct {
 
 // DiagnosticSnapshot is a point-in-time diagnostic view emitted by Controller.
 type DiagnosticSnapshot struct {
-	GeneratedAt        time.Time
-	RoomKey            string
-	RoomVCEnabled      bool
-	UserOptedIn        bool
-	StereoEnabled      bool
-	DiscordLoggedIn    bool
-	DiscordClientReady bool
-	LocalDiscordUID    uint64
-	ActiveLobbyID      uint64
-	SDKActiveLobbyIDs  []uint64
-	LobbySecretKey     string
-	LobbySecretPrefix  string
-	LobbyMetadata      map[string]string
-	HostVerified       bool
-	IsHost             bool
-	RateLimited        bool
-	RateLimitUntil     time.Time
-	LastError          string
-	NoAudioInput       bool
-	IPCConnected       bool
-	IPCStale           bool
-	LastSnapshotAgeMs  int64
-	InGameRoom         bool
-	LobbyCode          string
-	MatchMakerEndpoint string
-	ServerEndpoint     string
-	Phase              GamePhase
-	MapID              int
-	HostClientID       int
-	LocalClientID      int
-	LocalPlayerID      int
-	PlayerCount        int
-	UnlinkedPlayers    []PlayerState
-	Voice              VoiceDiagnostics
-	Members            []DiagnosticMemberView
+	GeneratedAt              time.Time
+	RoomKey                  string
+	RoomVCEnabled            bool
+	RoomVoiceSessionActive   bool
+	RoomVoiceSSEConnected    bool
+	RoomVoiceEffectiveHostID int
+	RoomVoiceAuthorizedHost  bool
+	RoomVoiceVersion         uint64
+	UserOptedIn              bool
+	StereoEnabled            bool
+	DiscordLoggedIn          bool
+	DiscordClientReady       bool
+	LocalDiscordUID          uint64
+	ActiveLobbyID            uint64
+	SDKActiveLobbyIDs        []uint64
+	LobbySecretKey           string
+	LobbySecretPrefix        string
+	LobbyMetadata            map[string]string
+	HostVerified             bool
+	IsHost                   bool
+	RateLimited              bool
+	RateLimitUntil           time.Time
+	LastError                string
+	NoAudioInput             bool
+	IPCConnected             bool
+	IPCStale                 bool
+	LastSnapshotAgeMs        int64
+	InGameRoom               bool
+	LobbyCode                string
+	MatchMakerEndpoint       string
+	ServerEndpoint           string
+	Phase                    GamePhase
+	MapID                    int
+	HostClientID             int
+	LocalClientID            int
+	LocalPlayerID            int
+	PlayerCount              int
+	UnlinkedPlayers          []PlayerState
+	Voice                    VoiceDiagnostics
+	Members                  []DiagnosticMemberView
 }
 
 // LobbyBackend abstracts Discord Lobby management so proximity.Controller can be unit-tested without the SDK.

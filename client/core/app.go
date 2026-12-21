@@ -351,52 +351,110 @@ type restRoomVoiceBackend struct {
 	client rest.Client
 }
 
-func (b restRoomVoiceBackend) GetRoomVoiceState(roomKey string) (proximity.RoomVoiceState, error) {
-	if b.client == nil {
-		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+func mapProximityRoomVoiceError(err error) error {
+	switch {
+	case errors.Is(err, rest.ErrRoomVoiceUnavailable):
+		return proximity.ErrRoomVoiceUnavailable
+	case errors.Is(err, rest.ErrRoomVoiceUnauthorized):
+		return proximity.ErrRoomVoiceUnauthorized
+	case errors.Is(err, rest.ErrRoomVoiceForbidden):
+		return proximity.ErrRoomVoiceForbidden
+	case errors.Is(err, rest.ErrRoomVoiceConflict):
+		return proximity.ErrRoomVoiceConflict
+	case errors.Is(err, rest.ErrRoomVoiceRateLimited):
+		return proximity.ErrRoomVoiceRateLimited
+	default:
+		return err
 	}
-	rs, err := b.client.GetRoomVoiceState(roomKey)
-	if err != nil {
-		if errors.Is(err, rest.ErrRoomVoiceUnavailable) {
-			return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
-		}
-		return proximity.RoomVoiceState{}, err
-	}
-	if rs == nil {
-		return proximity.RoomVoiceState{RoomKey: roomKey}, nil
-	}
-	return proximity.RoomVoiceState{
-		RoomKey:   rs.RoomKey,
-		Enabled:   rs.Enabled,
-		HostKey:   rs.HostKey,
-		ExpiresAt: rs.ExpiresAt,
-	}, nil
 }
 
-func (b restRoomVoiceBackend) SetRoomVoiceState(roomKey, hostKey string, enabled bool) (proximity.RoomVoiceState, error) {
+func roomVoiceStateFromResponse(roomKey string, rs *commonrest.RoomVoiceSessionResponse) proximity.RoomVoiceState {
+	if rs == nil {
+		return proximity.RoomVoiceState{RoomKey: roomKey}
+	}
+	return proximity.RoomVoiceState{
+		RoomKey:          rs.RoomKey,
+		SessionToken:     rs.SessionToken,
+		Enabled:          rs.Enabled,
+		EffectiveHostID:  rs.EffectiveHostID,
+		IsAuthorizedHost: rs.IsAuthorizedHost,
+		Version:          rs.Version,
+		ExpiresAt:        rs.ExpiresAt,
+	}
+}
+
+func (b restRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int) (proximity.RoomVoiceState, error) {
 	if b.client == nil {
 		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
 	}
-	rs, err := b.client.SetRoomVoiceState(commonrest.SetRoomVoiceStateRequest{
+	rs, err := b.client.JoinRoomVoiceSession(commonrest.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     clientID,
+		HostClientID: hostClientID,
+	})
+	if err != nil {
+		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
+	}
+	return roomVoiceStateFromResponse(roomKey, rs), nil
+}
+
+func (b restRoomVoiceBackend) UpdateRoomVoiceSession(roomKey, token string, clientID, hostClientID int) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.UpdateRoomVoiceSession(token, commonrest.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     clientID,
+		HostClientID: hostClientID,
+	})
+	if err != nil {
+		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
+	}
+	return roomVoiceStateFromResponse(roomKey, rs), nil
+}
+
+func (b restRoomVoiceBackend) LeaveRoomVoiceSession(roomKey, token string) error {
+	if b.client == nil {
+		return proximity.ErrRoomVoiceUnavailable
+	}
+	return mapProximityRoomVoiceError(b.client.LeaveRoomVoiceSession(roomKey, token))
+}
+
+func (b restRoomVoiceBackend) SetRoomVoiceState(roomKey, token string, enabled bool) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.SetRoomVoiceState(token, commonrest.SetRoomVoiceStateRequest{
 		RoomKey: roomKey,
-		HostKey: hostKey,
 		Enabled: enabled,
 	})
 	if err != nil {
-		if errors.Is(err, rest.ErrRoomVoiceUnavailable) {
-			return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
-		}
-		return proximity.RoomVoiceState{}, err
+		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
 	}
 	if rs == nil {
 		return proximity.RoomVoiceState{RoomKey: roomKey, Enabled: enabled}, nil
 	}
-	return proximity.RoomVoiceState{
-		RoomKey:   rs.RoomKey,
-		Enabled:   rs.Enabled,
-		HostKey:   rs.HostKey,
-		ExpiresAt: rs.ExpiresAt,
-	}, nil
+	return roomVoiceStateFromResponse(roomKey, rs), nil
+}
+
+func (b restRoomVoiceBackend) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(proximity.RoomVoiceState)) error {
+	if b.client == nil {
+		return proximity.ErrRoomVoiceUnavailable
+	}
+	err := b.client.SubscribeRoomVoiceEvents(ctx, roomKey, token, func(ev commonrest.RoomVoiceEvent) {
+		if onEvent == nil {
+			return
+		}
+		onEvent(proximity.RoomVoiceState{
+			RoomKey:          ev.RoomKey,
+			Enabled:          ev.Enabled,
+			EffectiveHostID:  ev.EffectiveHostID,
+			IsAuthorizedHost: ev.IsAuthorizedHost,
+			Version:          ev.Version,
+			ExpiresAt:        ev.ExpiresAt,
+		})
+	})
+	return mapProximityRoomVoiceError(err)
 }
 
 func (a *App) Close() {
