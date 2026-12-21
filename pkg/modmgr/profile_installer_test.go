@@ -342,3 +342,35 @@ func TestSyncBundledFilesDisablePreservesModOwnedDLL(t *testing.T) {
 	assert.Equal(t, dllData, got)
 	assert.Empty(t, meta.BundledFiles)
 }
+
+func TestSyncBundledFilesSkipsModOwnedPath(t *testing.T) {
+	profileDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(profileDir, "winhttp.dll"), []byte("bep"), 0644))
+
+	relPath := "BepInEx/patchers/ProfileIsolationPatcher.dll"
+	diskPath := filepath.Join(profileDir, filepath.FromSlash(relPath))
+	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0755))
+	modData := []byte("mod-owned-patcher")
+	require.NoError(t, os.WriteFile(diskPath, modData, 0644))
+
+	root, err := os.OpenRoot(profileDir)
+	require.NoError(t, err)
+	defer root.Close()
+
+	meta := &ProfileMetadata{
+		ModFiles:     []string{relPath},
+		BundledFiles: map[string]string{relPath: testSHA256([]byte("stale-bundled"))},
+	}
+	err = syncBundledFiles(root, profileDir, &meta, []BundledFile{
+		{
+			RelPath: relPath,
+			Data:    []byte("launcher-bundled-patcher"),
+		},
+	}, nil, aumgr.BinaryType64Bit, "2026.9.29")
+	require.NoError(t, err)
+
+	got, readErr := os.ReadFile(diskPath)
+	require.NoError(t, readErr, "ModFiles-owned file must not be overwritten by bundled file")
+	assert.Equal(t, modData, got)
+	assert.NotContains(t, meta.BundledFiles, relPath)
+}

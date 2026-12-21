@@ -156,8 +156,20 @@ func PrepareProfileDirectory(profileDir string, gamePath string, cacheDir string
 	defer cacheRoot.Close()
 
 	shouldInstall := force || meta == nil || !modVersionsEqual(meta.ModVersions, modVersions) || meta.GameVersion != gameVersion || meta.BinaryType != binaryType
+	var prevJunctionTarget string
 
 	if shouldInstall {
+		// Remove any managed Among Us_Data junction before deleting or extracting mod files
+		// so os.Root does not reject writes under Among Us_Data and existing mod data stays isolated.
+		if target, ok, jErr := getGameDataJunctionTarget(profileDir); jErr != nil {
+			slog.Warn("Failed to inspect existing game data junction before reinstall", "profileDir", profileDir, "error", jErr)
+		} else if ok {
+			prevJunctionTarget = target
+		}
+		if rmErr := RemoveGameDataJunction(profileDir); rmErr != nil {
+			return fmt.Errorf("failed to remove game data junction before reinstall: %w", rmErr)
+		}
+
 		if meta != nil {
 			// Delete existing mod files in profile directory
 			files := slices.Clone(meta.ModFiles)
@@ -366,7 +378,20 @@ func PrepareProfileDirectory(profileDir string, gamePath string, cacheDir string
 		if rmErr := os.Remove(filepath.Join(profileDir, "doorstop_config.ini")); rmErr != nil && !os.IsNotExist(rmErr) {
 			slog.Warn("Failed to remove stale doorstop_config.ini", "error", rmErr)
 		}
+		if rmErr := RemoveGameDataJunction(profileDir); rmErr != nil {
+			slog.Warn("Failed to remove stale game data junction", "error", rmErr)
+		}
 		return nil
+	}
+
+	if gamePath != "" {
+		if err := EnsureGameDataJunction(profileDir, gamePath); err != nil {
+			slog.Warn("Failed to ensure game data junction; Application.dataPath isolation will be skipped", "profileDir", profileDir, "gamePath", gamePath, "error", err)
+		}
+	} else if prevJunctionTarget != "" {
+		if err := ensureGameDataJunctionToTarget(profileDir, prevJunctionTarget); err != nil {
+			slog.Warn("Failed to restore game data junction after reinstall; Application.dataPath isolation will be skipped", "profileDir", profileDir, "target", prevJunctionTarget, "error", err)
+		}
 	}
 
 	// Generate doorstop_config.ini
@@ -606,16 +631,22 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 		*metaPtr = meta
 	}
 
-	if len(desired) > 0 {
-		if _, err := os.Stat(filepath.Join(profileDir, "winhttp.dll")); os.IsNotExist(err) {
-			return fmt.Errorf("BepInEx (winhttp.dll) is required for bundled plugins")
-		}
-	}
-
 	modFileSet := make(map[string]bool, len(meta.ModFiles))
 	for _, mf := range meta.ModFiles {
 		if key, err := validateBundledRelPath(mf); err == nil {
 			modFileSet[bundledPathKey(key)] = true
+		}
+	}
+	for key := range desired {
+		if modFileSet[bundledPathKey(key)] {
+			slog.Warn("Skipping bundled file because path is owned by a mod", "path", key)
+			delete(desired, key)
+		}
+	}
+
+	if len(desired) > 0 {
+		if _, err := os.Stat(filepath.Join(profileDir, "winhttp.dll")); os.IsNotExist(err) {
+			return fmt.Errorf("BepInEx (winhttp.dll) is required for bundled plugins")
 		}
 	}
 

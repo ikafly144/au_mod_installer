@@ -23,11 +23,11 @@ func LaunchAmongUs(launcherType LauncherType, amongUsDir string, dllDir string, 
 	case LauncherMicrosoft:
 		return launchMicrosoft(amongUsDir, dllDir, directJoinInfo, onStarted)
 	default:
-		return launchDefault(amongUsDir, dllDir, directJoinInfo, onStarted)
+		return launchDefault(amongUsDir, dllDir, directJoinInfo, false, onStarted)
 	}
 }
 
-func launchDefault(amongUsDir string, dllDir string, directJoinInfo DirectJoinInfo, onStarted func(pid int) error, args ...string) error {
+func launchDefault(amongUsDir string, dllDir string, directJoinInfo DirectJoinInfo, isSteam bool, onStarted func(pid int) error, args ...string) error {
 	exePath := filepath.Join(amongUsDir, "Among Us.exe")
 	if _, err := os.Stat(exePath); os.IsNotExist(err) {
 		return fmt.Errorf("among Us executable not found: %s", exePath)
@@ -66,6 +66,9 @@ func launchDefault(amongUsDir string, dllDir string, directJoinInfo DirectJoinIn
 
 	cmd := exec.Command(exePath, finalArgs...)
 	cmd.Dir = amongUsDir
+	if env := buildLaunchEnv(os.Environ(), amongUsDir, dllDir, isSteam); env != nil {
+		cmd.Env = env
+	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -106,7 +109,7 @@ func launchSteam(amongUsDir string, dllDir string, directJoinInfo DirectJoinInfo
 	}
 
 	// Directly launch the executable to support SetDllDirectory
-	return launchDefault(amongUsDir, dllDir, directJoinInfo, onStarted)
+	return launchDefault(amongUsDir, dllDir, directJoinInfo, true, onStarted)
 }
 
 func isSteamRunning() (bool, error) {
@@ -156,7 +159,7 @@ func launchEpicGames(amongUsDir string, dllDir string, exchangeCode string, dire
 		args = append(args, "-AUTH_TYPE=exchangecode")
 		args = append(args, "-AUTH_LOGIN=unused")
 	}
-	return launchDefault(amongUsDir, dllDir, directJoinInfo, onStarted, args...)
+	return launchDefault(amongUsDir, dllDir, directJoinInfo, false, onStarted, args...)
 }
 
 func launchMicrosoft(amongUsDir string, dllDir string, directJoinInfo DirectJoinInfo, onStarted func(pid int) error) error {

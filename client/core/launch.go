@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"uuid"
 
 	"github.com/ikafly144/au_mod_installer/client/bundled/lobbyutils"
+	"github.com/ikafly144/au_mod_installer/client/bundled/profileisolation"
 	"github.com/ikafly144/au_mod_installer/common/rest/model"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
@@ -74,31 +76,69 @@ func (a *App) ResolveDependenciesForProfile(prof profile.Profile) ([]modmgr.ModV
 	return slices.Collect(maps.Values(result)), nil
 }
 
+// HasBepInExDependency reports whether resolvedVersions includes BepInEx directly or embedded.
+func HasBepInExDependency(resolvedVersions []modmgr.ModVersion) bool {
+	for _, v := range resolvedVersions {
+		if v.ModID == modmgr.ModIDBepInEx {
+			return true
+		}
+		for _, dep := range v.Dependencies {
+			if dep.ModID != modmgr.ModIDBepInEx {
+				continue
+			}
+			if depType, err := modmgr.NormalizeDependencyType(dep.DependencyType); err == nil && depType == modmgr.ModDependencyTypeEmbedded {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ResolveBundledLobbyUtils locates the bundled (or env-overridden) LobbyUtils.dll asset.
 func (a *App) ResolveBundledLobbyUtils() (*lobbyutils.Asset, error) {
 	return lobbyutils.Resolve()
 }
 
-func (a *App) bundledFilesForProfile(prof profile.Profile) ([]modmgr.BundledFile, error) {
-	if !prof.IsLobbyUtilsEnabled() {
-		return []modmgr.BundledFile{
-			{
-				RelPath:  lobbyutils.PluginRelPath,
-				Disabled: true,
-			},
-		}, nil
-	}
-	asset, err := a.ResolveBundledLobbyUtils()
-	if err != nil {
-		return nil, err
-	}
-	return []modmgr.BundledFile{
-		{
+// ResolveBundledProfileIsolation locates the bundled (or env-overridden) ProfileIsolationPatcher.dll asset.
+func (a *App) ResolveBundledProfileIsolation() (*profileisolation.Asset, error) {
+	return profileisolation.Resolve()
+}
+
+func (a *App) bundledFilesForProfile(prof profile.Profile, resolvedVersions []modmgr.ModVersion) ([]modmgr.BundledFile, error) {
+	var files []modmgr.BundledFile
+	if prof.IsLobbyUtilsEnabled() {
+		asset, err := a.ResolveBundledLobbyUtils()
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, modmgr.BundledFile{
 			RelPath: lobbyutils.PluginRelPath,
 			Data:    asset.Data,
 			SHA256:  asset.SHA256,
-		},
-	}, nil
+		})
+	} else {
+		files = append(files, modmgr.BundledFile{
+			RelPath:  lobbyutils.PluginRelPath,
+			Disabled: true,
+		})
+	}
+	if HasBepInExDependency(resolvedVersions) {
+		asset, err := a.ResolveBundledProfileIsolation()
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, modmgr.BundledFile{
+			RelPath: profileisolation.PatcherRelPath,
+			Data:    asset.Data,
+			SHA256:  asset.SHA256,
+		})
+	} else {
+		files = append(files, modmgr.BundledFile{
+			RelPath:  profileisolation.PatcherRelPath,
+			Disabled: true,
+		})
+	}
+	return files, nil
 }
 
 func (a *App) ResolveDependencies(initialMods []modmgr.ModVersion) ([]modmgr.ModVersion, error) {
@@ -133,8 +173,11 @@ func (a *App) PrepareLaunch(gamePath string, profileID uuid.UUID) (string, func(
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to resolve dependencies: %w", err)
 	}
-	bundledFiles, err := a.bundledFilesForProfile(prof)
+	bundledFiles, err := a.bundledFilesForProfile(prof, resolvedVersions)
 	if err != nil {
+		if errors.Is(err, profileisolation.ErrNotAvailable) {
+			return "", nil, fmt.Errorf("failed to resolve bundled ProfileIsolationPatcher: %w", err)
+		}
 		return "", nil, fmt.Errorf("failed to resolve bundled LobbyUtils: %w", err)
 	}
 
@@ -214,8 +257,11 @@ func (a *App) SyncProfile(profileID uuid.UUID, binaryType aumgr.BinaryType, game
 	if err != nil {
 		return fmt.Errorf("failed to resolve dependencies: %w", err)
 	}
-	bundledFiles, err := a.bundledFilesForProfile(prof)
+	bundledFiles, err := a.bundledFilesForProfile(prof, resolvedVersions)
 	if err != nil {
+		if errors.Is(err, profileisolation.ErrNotAvailable) {
+			return fmt.Errorf("failed to resolve bundled ProfileIsolationPatcher: %w", err)
+		}
 		return fmt.Errorf("failed to resolve bundled LobbyUtils: %w", err)
 	}
 

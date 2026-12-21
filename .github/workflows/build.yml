@@ -62,6 +62,13 @@ jobs:
           if (-not (Test-Path "client\bundled\lobbyutils\LobbyUtils.dll")) {
             throw "Bundled LobbyUtils.dll was not generated"
           }
+      - name: Build bundled ProfileIsolationPatcher.dll
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/build_profile_isolation.ps1
+          if (-not (Test-Path "client\bundled\profileisolation\ProfileIsolationPatcher.dll")) {
+            throw "Bundled ProfileIsolationPatcher.dll was not generated"
+          }
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -79,6 +86,8 @@ jobs:
             !lobby-utils/bin/**
             !lobby-utils/obj/**
             !lobby-utils/.amongus-libs/**
+            !patchers/**/bin/**
+            !patchers/**/obj/**
           if-no-files-found: error
 
   snapshot:

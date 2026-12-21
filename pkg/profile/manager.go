@@ -3,10 +3,13 @@ package profile
 import (
 	"encoding/json/v2"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
 	"uuid"
+
+	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 )
 
 type Manager struct {
@@ -107,6 +110,9 @@ func (m *Manager) Remove(id uuid.UUID) error {
 			m.profiles = append(m.profiles[:i], m.profiles[i+1:]...)
 			if err := m.save(); err != nil {
 				return err
+			}
+			if err := modmgr.RemoveGameDataJunction(m.profileDir(id)); err != nil {
+				slog.Warn("Failed to remove game data junction before profile deletion", "profileId", id, "error", err)
 			}
 			if err := os.RemoveAll(m.profileDir(id)); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("failed to remove profile directory: %w", err)

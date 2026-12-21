@@ -1,9 +1,12 @@
 package aumgr
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestResolveMatchMakerPort(t *testing.T) {
@@ -30,4 +33,60 @@ func TestResolveMatchMakerPort(t *testing.T) {
 			assert.Equal(t, tc.want, ResolveMatchMakerPort(tc.rawIP, tc.port))
 		})
 	}
+}
+
+func TestBuildLaunchEnv(t *testing.T) {
+	envToMap := func(env []string) map[string]string {
+		m := make(map[string]string, len(env))
+		for _, entry := range env {
+			k, v, ok := strings.Cut(entry, "=")
+			if ok {
+				m[strings.ToLower(k)] = v
+			}
+		}
+		return m
+	}
+
+	gameDir := filepath.Join("games", "Among Us")
+	wantGameAssembly := filepath.Join(gameDir, "GameAssembly.dll")
+
+	t.Run("vanilla launch inherits environment unchanged", func(t *testing.T) {
+		env := buildLaunchEnv([]string{"FOO=bar"}, gameDir, "", true)
+		assert.Nil(t, env)
+	})
+
+	t.Run("non-Steam modded launch sets only BEPINEX_GAME_ASSEMBLY_PATH", func(t *testing.T) {
+		env := buildLaunchEnv([]string{"FOO=bar", "bepinex_game_assembly_path=old"}, gameDir, "profileDir", false)
+		require.NotNil(t, env)
+		m := envToMap(env)
+		assert.Equal(t, "bar", m["foo"])
+		assert.Equal(t, wantGameAssembly, m["bepinex_game_assembly_path"])
+		assert.NotContains(t, m, "steamappid")
+		assert.NotContains(t, m, "steamgameid")
+	})
+
+	t.Run("Steam modded launch sets SteamAppId and SteamGameId", func(t *testing.T) {
+		env := buildLaunchEnv([]string{"FOO=bar"}, gameDir, "profileDir", true)
+		require.NotNil(t, env)
+		m := envToMap(env)
+		assert.Equal(t, wantGameAssembly, m["bepinex_game_assembly_path"])
+		assert.Equal(t, SteamAmongUsAppID, m["steamappid"])
+		assert.Equal(t, SteamAmongUsAppID, m["steamgameid"])
+	})
+
+	t.Run("Steam modded launch preserves existing SteamAppId case-insensitively", func(t *testing.T) {
+		env := buildLaunchEnv([]string{"steamappid=12345"}, gameDir, "profileDir", true)
+		require.NotNil(t, env)
+		m := envToMap(env)
+		assert.Equal(t, "12345", m["steamappid"])
+		assert.Equal(t, SteamAmongUsAppID, m["steamgameid"])
+		count := 0
+		for _, entry := range env {
+			k, _, _ := strings.Cut(entry, "=")
+			if strings.EqualFold(k, "SteamAppId") {
+				count++
+			}
+		}
+		assert.Equal(t, 1, count)
+	})
 }

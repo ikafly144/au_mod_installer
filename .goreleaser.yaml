@@ -55,7 +55,7 @@ builds:
     flags:
       - -trimpath
       - -v
-      - -tags=embed_lobby_utils
+      - -tags=embed_lobby_utils,embed_profile_isolation
     binary: Mod of Us
     mod_timestamp: "{{ .CommitTimestamp }}"
     hooks:
