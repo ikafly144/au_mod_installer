@@ -188,8 +188,12 @@ func (v *VoiceManager) StartCallWithEpoch(lobbyID, epoch uint64) error {
 	v.dspTargets.Store(&empty)
 	v.dspStates.Clear()
 
+	const (
+		maxAudioChannels     = 8
+		maxSamplesPerChannel = 48000
+	)
 	receivedCb := func(userId uint64, data *int16, samplesPerChannel uint64, sampleRate int32, channels uint64, outShouldMute *bool) {
-		if data == nil || samplesPerChannel == 0 || channels == 0 {
+		if data == nil || samplesPerChannel == 0 || channels == 0 || channels > maxAudioChannels || samplesPerChannel > maxSamplesPerChannel {
 			return
 		}
 		totalSamples := int(samplesPerChannel * channels)

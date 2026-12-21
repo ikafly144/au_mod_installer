@@ -85,8 +85,10 @@ func realMain(ctx context.Context) error {
 	}
 
 	srv := &http.Server{
-		Addr:    *addr,
-		Handler: router(modSrv, versionSvc, *pathPrefix, *basePath, trustedProxies...),
+		Addr:              *addr,
+		Handler:           router(modSrv, versionSvc, *pathPrefix, *basePath, trustedProxies...),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {

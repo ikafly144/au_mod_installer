@@ -123,14 +123,13 @@ func PrepareProfileDirectory(profileDir string, gamePath string, cacheDir string
 	if shouldInstall {
 		if meta != nil {
 			// Delete existing mod files in profile directory
-			var files []string
-			copy(files, meta.ModFiles)
+			files := slices.Clone(meta.ModFiles)
 			// sort files by length desc to delete nested files before their parents
 			slices.SortFunc(files, func(a, b string) int {
 				return len(filepath.Dir(b)) - len(filepath.Dir(a))
 			})
 
-			for _, path := range meta.ModFiles {
+			for _, path := range files {
 				if err := profileRoot.Remove(path); err != nil && !os.IsNotExist(err) {
 					slog.Warn("Failed to remove existing mod file, will attempt to overwrite", "file", path, "error", err)
 				}

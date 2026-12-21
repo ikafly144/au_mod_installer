@@ -361,10 +361,12 @@ func (m *roomVoiceManager) leaveSession(roomKey, token string) error {
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cleanupLocked(now)
 
 	room, ok := m.rooms[key]
 	if !ok {
+		return nil
+	}
+	if m.cleanupRoomLocked(key, room, now) {
 		return nil
 	}
 	sess, ok := room.SessionsByToken[token]
@@ -446,10 +448,12 @@ func (m *roomVoiceManager) subscribeEvents(roomKey, token string) (*RoomVoiceSub
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cleanupLocked(now)
 
 	room, ok := m.rooms[key]
 	if !ok {
+		return nil, ErrRoomVoiceInvalidSession
+	}
+	if m.cleanupRoomLocked(key, room, now) {
 		return nil, ErrRoomVoiceInvalidSession
 	}
 	sess, ok := room.SessionsByToken[token]
@@ -644,6 +648,34 @@ func allowRateMapLocked(rateMap map[string]*ipRateState, ip string, maxPerWindow
 	return nil
 }
 
+func (m *roomVoiceManager) cleanupRoomLocked(key string, room *roomVoiceRoom, now time.Time) bool {
+	pruned := false
+	for token, sess := range room.SessionsByToken {
+		expired := !sess.ExpiresAt.After(now)
+		sseTimedOut := !sess.SSEDisconnectedAt.IsZero() && now.Sub(sess.SSEDisconnectedAt) >= roomVoiceSSEDisconnectGrace
+		if !expired && !sseTimedOut {
+			continue
+		}
+		if sess.Sub != nil {
+			sess.Sub.close()
+			sess.Sub = nil
+			sess.ActiveSubID = 0
+		}
+		delete(room.SessionsByToken, token)
+		delete(room.SessionsByClientID, sess.ClientID)
+		pruned = true
+	}
+	if len(room.SessionsByToken) == 0 {
+		delete(m.rooms, key)
+		return true
+	}
+	if pruned && recomputeEffectiveHostLocked(room) {
+		room.Version++
+		broadcastRoomLocked(room)
+	}
+	return false
+}
+
 func (m *roomVoiceManager) cleanupLocked(now time.Time) {
 	for ip, state := range m.joinRateByIP {
 		if now.Sub(state.WindowStart) >= roomVoiceRateWindow {
@@ -661,29 +693,6 @@ func (m *roomVoiceManager) cleanupLocked(now time.Time) {
 		}
 	}
 	for key, room := range m.rooms {
-		pruned := false
-		for token, sess := range room.SessionsByToken {
-			expired := !sess.ExpiresAt.After(now)
-			sseTimedOut := !sess.SSEDisconnectedAt.IsZero() && now.Sub(sess.SSEDisconnectedAt) >= roomVoiceSSEDisconnectGrace
-			if !expired && !sseTimedOut {
-				continue
-			}
-			if sess.Sub != nil {
-				sess.Sub.close()
-				sess.Sub = nil
-				sess.ActiveSubID = 0
-			}
-			delete(room.SessionsByToken, token)
-			delete(room.SessionsByClientID, sess.ClientID)
-			pruned = true
-		}
-		if len(room.SessionsByToken) == 0 {
-			delete(m.rooms, key)
-			continue
-		}
-		if pruned && recomputeEffectiveHostLocked(room) {
-			room.Version++
-			broadcastRoomLocked(room)
-		}
+		m.cleanupRoomLocked(key, room, now)
 	}
 }

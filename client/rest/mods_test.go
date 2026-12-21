@@ -312,3 +312,29 @@ func TestClientImpl_RoomVoice_RejectsInsecureExternalHTTP(t *testing.T) {
 	assert.ErrorIs(t, validateRoomVoiceURL("http://192.0.2.10:8180"), ErrRoomVoiceInsecureTransport)
 	assert.ErrorIs(t, validateRoomVoiceURL("ftp://example.com"), ErrRoomVoiceInsecureTransport)
 }
+
+func TestClientImpl_RoomVoice_RejectsRedirects(t *testing.T) {
+	roomKey := strings.Repeat("c", 64)
+	var targetHits int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	client := NewClient(redirector.URL)
+	_, err := client.JoinRoomVoiceSession(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	assert.ErrorIs(t, err, ErrRoomVoiceInsecureTransport)
+	_, err = client.UpdateRoomVoiceSession("tok-secret", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	assert.ErrorIs(t, err, ErrRoomVoiceInsecureTransport)
+	assert.ErrorIs(t, client.LeaveRoomVoiceSession(roomKey, "tok-secret"), ErrRoomVoiceInsecureTransport)
+	_, err = client.SetRoomVoiceState("tok-secret", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	assert.ErrorIs(t, err, ErrRoomVoiceInsecureTransport)
+	assert.ErrorIs(t, client.SubscribeRoomVoiceEvents(context.Background(), roomKey, "tok-secret", nil), ErrRoomVoiceInsecureTransport)
+	assert.Zero(t, targetHits)
+}

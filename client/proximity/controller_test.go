@@ -3265,3 +3265,46 @@ func TestControllerStaleEndCallUsesEpochToProtectReusedLobbyID(t *testing.T) {
 	assert.Equal(t, CallStatusDisconnected, voice.status)
 	voice.mu.Unlock()
 }
+
+func TestControllerAuthorizedHostTimeoutPreservesNetworkError(t *testing.T) {
+	rv := newMockRoomVoiceBackend()
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 986}
+	voice := &mockVoiceBackend{status: CallStatusConnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetRoomVoiceBackend(rv)
+	snap := &GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "ERR001",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	}
+	ctrl.OnGameSnapshot(snap)
+	ctrl.mu.Lock()
+	ctrl.roomKey = ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "ERR001")
+	ctrl.roomSessionToken = "tok-auth"
+	ctrl.roomSessionClientID = 1
+	ctrl.roomSessionHostClientID = 1
+	ctrl.roomSessionAuthorizedHost = true
+	ctrl.roomSessionServerEnabled = false
+	v := true
+	ctrl.roomVCEnabled = true
+	ctrl.pendingHostVCIntent = &v
+	ctrl.pendingHostVCGen = 1
+	ctrl.pendingHostVCRequestedAt = time.Now().Add(-roomVCHandoverTimeout - time.Second)
+	ctrl.lastError = "request failed with status code 500"
+	ctrl.lastRoomVCSyncErr = true
+	ctrl.mu.Unlock()
+
+	ctrl.reconcileMembership(time.Now(), true)
+	assert.False(t, ctrl.SnapshotViewState().RoomVCEnabled)
+	assert.Equal(t, "request failed with status code 500", ctrl.SnapshotViewState().LastError)
+}

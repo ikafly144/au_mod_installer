@@ -199,6 +199,57 @@ func TestPlayerMapperPriorities(t *testing.T) {
 	assert.Equal(t, uint64(101), uid)
 }
 
+func TestPlayerMapperRejectsAmbiguousPlayerIDAndSpoofedHost(t *testing.T) {
+	m := NewPlayerMapper()
+	m.SyncMembers([]LobbyMemberInfo{
+		{
+			UserID:      101,
+			DisplayName: "RealHost",
+			Metadata: map[string]string{
+				MemberMetaClientID:   "1",
+				MemberMetaPlayerID:   "0",
+				MemberMetaPlayerName: "Host",
+			},
+		},
+		{
+			UserID:      202,
+			DisplayName: "Spoofer",
+			Metadata: map[string]string{
+				MemberMetaClientID:   "1",
+				MemberMetaPlayerID:   "0",
+				MemberMetaPlayerName: "Host",
+			},
+		},
+	})
+	players := []PlayerState{
+		{ClientID: 1, PlayerID: 0, Name: "Host"},
+		{ClientID: 2, PlayerID: 1, Name: "Guest"},
+	}
+	linked, unlinked := m.Resolve(players)
+	assert.Nil(t, linked[101])
+	assert.Nil(t, linked[202])
+	assert.Len(t, unlinked, 2)
+	_, ok := m.DiscordUserByClientID(1)
+	assert.False(t, ok)
+
+	// A member linked only by PlayerID/Name (without au_client_id) must NOT verify as host.
+	m2 := NewPlayerMapper()
+	m2.SyncMembers([]LobbyMemberInfo{
+		{
+			UserID:      303,
+			DisplayName: "Host",
+			Metadata: map[string]string{
+				MemberMetaPlayerID:   "0",
+				MemberMetaPlayerName: "Host",
+			},
+		},
+	})
+	linked2, _ := m2.Resolve(players)
+	require.NotNil(t, linked2[303])
+	_, ok = m2.DiscordUserByClientID(1)
+	assert.False(t, ok)
+}
+
 func TestEvaluatorRulesAndDistances(t *testing.T) {
 	mapper := NewPlayerMapper()
 	mapper.SyncMembers([]LobbyMemberInfo{

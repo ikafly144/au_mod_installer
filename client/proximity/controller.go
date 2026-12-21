@@ -1536,7 +1536,9 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 				c.roomVCEnabled = c.roomSessionServerEnabled
 				c.pendingHostVCIntent = nil
 				c.pendingHostVCRequestedAt = time.Time{}
-				c.lastError = ErrRoomVoiceForbidden.Error()
+				if !c.roomSessionAuthorizedHost || c.lastError == "" {
+					c.lastError = ErrRoomVoiceForbidden.Error()
+				}
 				c.lastRoomVCSyncErr = true
 				c.lastLeaveErrLobbyID = 0
 				if prevEnabled && !c.roomVCEnabled {

@@ -3,6 +3,7 @@ package service
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -171,7 +172,7 @@ func (m *shareGameManager) delete(sessionID, hostKey string) error {
 	if !ok {
 		return ErrShareGameNotFound
 	}
-	if s.HostKey != hostKey {
+	if subtle.ConstantTimeCompare([]byte(s.HostKey), []byte(hostKey)) != 1 {
 		return ErrShareGameUnauthorized
 	}
 	m.deleteSessionLocked(sessionID)
@@ -188,7 +189,7 @@ func (m *shareGameManager) updateExpiration(sessionID, hostKey string) (*restcom
 	if !ok {
 		return nil, ErrShareGameNotFound
 	}
-	if s.HostKey != hostKey {
+	if subtle.ConstantTimeCompare([]byte(s.HostKey), []byte(hostKey)) != 1 {
 		return nil, ErrShareGameUnauthorized
 	}
 
@@ -222,6 +223,11 @@ func (m *shareGameManager) cleanupLocked(now time.Time) {
 	for id, s := range m.sessions {
 		if now.After(s.ExpiresAt) {
 			m.deleteSessionLocked(id)
+		}
+	}
+	for ip, state := range m.rateByIP {
+		if now.Sub(state.WindowStart) >= shareGameRateWindow {
+			delete(m.rateByIP, ip)
 		}
 	}
 }

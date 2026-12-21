@@ -439,3 +439,79 @@ func TestRouter_RoomVoice_CloseTerminatesSSE(t *testing.T) {
 		t.Fatal("expected SSE stream to terminate after ModService.Close()")
 	}
 }
+
+func TestRouter_ShareGame_RejectsOversizedAupack(t *testing.T) {
+	srv := service.NewModService(nil)
+	defer srv.Close()
+	handler := router(srv, staticVersionInfoProvider{}, "", "")
+
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	part, err := writer.CreateFormFile("aupack", "huge.aupack")
+	require.NoError(t, err)
+	_, err = part.Write(bytes.Repeat([]byte("a"), maxShareGameAupackBytes+1))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	req := httptest.NewRequest(http.MethodPost, "/share_game", body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+}
+
+func TestRouter_AbsoluteURL_RespectsTrustedProxiesAndScheme(t *testing.T) {
+	srv := service.NewModService(nil)
+	defer srv.Close()
+
+	// Without trusted proxies, X-Forwarded-Proto is ignored.
+	untrusted := router(srv, staticVersionInfoProvider{}, "", "")
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	part, err := writer.CreateFormFile("aupack", "ok.aupack")
+	require.NoError(t, err)
+	_, err = part.Write([]byte("ok"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	req := httptest.NewRequest(http.MethodPost, "/share_game", body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Host = "example.com"
+	rec := httptest.NewRecorder()
+	untrusted.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var rs1 restcommon.ShareGameResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rs1))
+	assert.True(t, strings.HasPrefix(rs1.URL, "http://example.com/"))
+
+	// With trusted proxies, valid https is accepted and invalid schemes are ignored.
+	trusted := router(srv, staticVersionInfoProvider{}, "", "", "192.0.2.10")
+	for _, tc := range []struct {
+		proto string
+		want  string
+	}{
+		{"https", "https://example.com/"},
+		{"javascript", "http://example.com/"},
+	} {
+		b := &bytes.Buffer{}
+		w := multipart.NewWriter(b)
+		p, err := w.CreateFormFile("aupack", "ok.aupack")
+		require.NoError(t, err)
+		_, err = p.Write([]byte("ok"))
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+
+		r := httptest.NewRequest(http.MethodPost, "/share_game", b)
+		r.RemoteAddr = "192.0.2.10:1234"
+		r.Header.Set("Content-Type", w.FormDataContentType())
+		r.Header.Set("X-Forwarded-Proto", tc.proto)
+		r.Host = "example.com"
+		rc := httptest.NewRecorder()
+		trusted.ServeHTTP(rc, r)
+		require.Equal(t, http.StatusOK, rc.Code)
+		var rs restcommon.ShareGameResponse
+		require.NoError(t, json.Unmarshal(rc.Body.Bytes(), &rs))
+		assert.True(t, strings.HasPrefix(rs.URL, tc.want))
+	}
+}

@@ -240,26 +240,48 @@ func resolveFromState(
 		}
 	}
 
-	// Pass 3: Exact PlayerID match
+	// Pass 3: Exact PlayerID match (skip duplicate claims and players with ambiguous ClientID claims)
+	playerIDClaims := make(map[int]int, len(members))
 	for uid, rec := range members {
 		if _, already := linked[uid]; already || rec.PlayerID < 0 {
 			continue
 		}
+		playerIDClaims[rec.PlayerID]++
+	}
+	for uid, rec := range members {
+		if _, already := linked[uid]; already || rec.PlayerID < 0 || playerIDClaims[rec.PlayerID] != 1 {
+			continue
+		}
 		if idx, ok := byPlayerID[rec.PlayerID]; ok && !claimedIdx[idx] {
+			if playerCopies[idx].ClientID > 0 && clientIDClaims[playerCopies[idx].ClientID] > 1 {
+				continue
+			}
 			claim(uid, idx)
 		}
 	}
 
-	// Pass 4: Unique case-insensitive name match
+	// Pass 4: Unique case-insensitive name match (skip duplicate member claims and ambiguous ClientID targets)
+	memberNameClaims := make(map[string]int, len(members))
+	for uid, rec := range members {
+		if _, already := linked[uid]; already {
+			continue
+		}
+		if norm := normalizeName(rec.PlayerName); norm != "" {
+			memberNameClaims[norm]++
+		}
+	}
 	for uid, rec := range members {
 		if _, already := linked[uid]; already {
 			continue
 		}
 		norm := normalizeName(rec.PlayerName)
-		if norm == "" || nameCounts[norm] != 1 {
+		if norm == "" || nameCounts[norm] != 1 || memberNameClaims[norm] != 1 {
 			continue
 		}
 		if idx, ok := byUniqueName[norm]; ok && !claimedIdx[idx] {
+			if playerCopies[idx].ClientID > 0 && clientIDClaims[playerCopies[idx].ClientID] > 1 {
+				continue
+			}
 			claim(uid, idx)
 		}
 	}
@@ -298,16 +320,6 @@ func (m *PlayerMapper) DiscordUserByClientID(clientID int) (uint64, bool) {
 		if rec.ClientID == clientID {
 			matchedUID = uid
 			claimCount++
-		}
-	}
-	if claimCount > 1 {
-		return 0, false
-	}
-	for uid, cid := range m.lastResolved {
-		if cid == clientID {
-			if _, exists := m.members[uid]; exists {
-				return uid, true
-			}
 		}
 	}
 	if claimCount == 1 {

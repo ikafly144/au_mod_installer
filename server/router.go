@@ -23,6 +23,8 @@ import (
 	"github.com/ikafly144/au_mod_installer/server/service"
 )
 
+const maxShareGameAupackBytes = 10 << 20 // 10 MiB
+
 func router(srv *service.ModService, versionProvider service.VersionInfoProvider, pathPrefix string, basePath string, trustedProxies ...string) http.Handler {
 	r := gin.Default()
 	var proxyList []string
@@ -148,8 +150,14 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 		ctx.JSON(http.StatusOK, info)
 	})
 	api.POST(rest.EndpointShareGame.Route, func(ctx *gin.Context) {
+		ctx.Request.Body = http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxShareGameAupackBytes+(1<<20))
 		fileHeader, err := ctx.FormFile("aupack")
 		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "aupack too large"})
+				return
+			}
 			if errors.Is(err, http.ErrMissingFile) {
 				ctx.JSON(http.StatusBadRequest, gin.H{"error": "aupack is required"})
 				return
@@ -164,9 +172,18 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 		}
 		defer file.Close()
 
-		aupack, err := io.ReadAll(file)
+		aupack, err := io.ReadAll(io.LimitReader(file, maxShareGameAupackBytes+1))
 		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "aupack too large"})
+				return
+			}
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": "failed to read aupack file"})
+			return
+		}
+		if len(aupack) > maxShareGameAupackBytes {
+			ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "aupack too large"})
 			return
 		}
 		serverPort := uint16(0)
@@ -217,7 +234,7 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 			return
 		}
 		joinPath := combinePath(pathPrefix, basePath, rest.EndpointJoinGame.Route)
-		rs.URL = absoluteURL(ctx, joinPath+"?session_id="+url.QueryEscape(rs.SessionID))
+		rs.URL = absoluteURL(ctx, joinPath+"?session_id="+url.QueryEscape(rs.SessionID), len(proxyList) > 0)
 		ctx.JSON(http.StatusOK, rs)
 	})
 	api.DELETE(rest.EndpointDeleteShareGame.Route, func(ctx *gin.Context) {
@@ -413,7 +430,7 @@ func router(srv *service.ModService, versionProvider service.VersionInfoProvider
 			return
 		}
 
-		serverBase := absoluteURL(ctx, combinePath(pathPrefix, basePath, ""))
+		serverBase := absoluteURL(ctx, combinePath(pathPrefix, basePath, ""), len(proxyList) > 0)
 		_, err := srv.GetJoinGameMeta(sessionID)
 		if err != nil {
 			message := "この参加リンクは無効です。時間切れの可能性があります。"
@@ -516,10 +533,14 @@ func combinePath(parts ...string) string {
 	return "/" + strings.Join(buf, "/")
 }
 
-func absoluteURL(ctx *gin.Context, path string) string {
+func absoluteURL(ctx *gin.Context, path string, trustProxyHeaders bool) string {
 	scheme := "http"
-	if proto := strings.TrimSpace(ctx.GetHeader("X-Forwarded-Proto")); proto != "" {
-		scheme = proto
+	if trustProxyHeaders {
+		if proto := strings.ToLower(strings.TrimSpace(ctx.GetHeader("X-Forwarded-Proto"))); proto == "http" || proto == "https" {
+			scheme = proto
+		} else if ctx.Request.TLS != nil {
+			scheme = "https"
+		}
 	} else if ctx.Request.TLS != nil {
 		scheme = "https"
 	}

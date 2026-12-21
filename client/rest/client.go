@@ -81,10 +81,24 @@ func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any,
 	return c.doWithContext(context.Background(), endpoint, rqBody, rsBody, tries)
 }
 
-func (c *clientImpl) doWithTimeoutAndHeaders(timeout time.Duration, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
+func (c *clientImpl) roomVoiceHTTPClient(streaming bool) *http.Client {
+	var cp http.Client
+	if c.HTTPClient != nil {
+		cp = *c.HTTPClient
+	}
+	if streaming && cp.Timeout > 0 {
+		cp.Timeout = 0
+	}
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return ErrRoomVoiceInsecureTransport
+	}
+	return &cp
+}
+
+func (c *clientImpl) doRoomVoiceWithHeaders(timeout time.Duration, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return c.doWithContextAndHeaders(ctx, endpoint, headers, rqBody, rsBody)
+	return c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, headers, rqBody, rsBody)
 }
 
 func (c *clientImpl) doWithContext(ctx context.Context, endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
@@ -92,6 +106,13 @@ func (c *clientImpl) doWithContext(ctx context.Context, endpoint *rest.CompiledE
 }
 
 func (c *clientImpl) doWithContextAndHeaders(ctx context.Context, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
+	return c.doWithClientContextAndHeaders(ctx, c.HTTPClient, endpoint, headers, rqBody, rsBody)
+}
+
+func (c *clientImpl) doWithClientContextAndHeaders(ctx context.Context, httpClient *http.Client, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
+	if httpClient == nil {
+		httpClient = &http.Client{}
+	}
 	var (
 		rawRequestBody []byte
 		err            error
@@ -133,7 +154,7 @@ func (c *clientImpl) doWithContextAndHeaders(ctx context.Context, endpoint *rest
 		}
 	}
 
-	resp, err := c.HTTPClient.Do(rq)
+	resp, err := httpClient.Do(rq)
 	if err != nil {
 		return err
 	}

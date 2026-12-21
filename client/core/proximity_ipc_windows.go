@@ -37,8 +37,9 @@ func (a *App) StartProximityIPC(ctx context.Context, pid int, onSnapshot func(*p
 				return
 			}
 
-			dialTimeout := 2 * time.Second
-			conn, err := winio.DialPipe(pipeName, &dialTimeout)
+			dialCtx, cancelDial := context.WithTimeout(ctx, 2*time.Second)
+			conn, err := winio.DialPipeContext(dialCtx, pipeName)
+			cancelDial()
 			if err != nil {
 				if onConnected != nil {
 					onConnected(false)

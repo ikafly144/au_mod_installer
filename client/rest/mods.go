@@ -216,7 +216,7 @@ func (c *clientImpl) JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*re
 		return nil, err
 	}
 	var rs rest.RoomVoiceSessionResponse
-	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointJoinRoomVoiceSession.Compile(nil), nil, req, &rs); err != nil {
+	if err := c.doRoomVoiceWithHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointJoinRoomVoiceSession.Compile(nil), nil, req, &rs); err != nil {
 		return nil, mapRoomVoiceError(err)
 	}
 	return &rs, nil
@@ -228,7 +228,7 @@ func (c *clientImpl) UpdateRoomVoiceSession(token string, req rest.RoomVoiceSess
 	}
 	var rs rest.RoomVoiceSessionResponse
 	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
-	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointUpdateRoomVoiceSession.Compile(nil), headers, req, &rs); err != nil {
+	if err := c.doRoomVoiceWithHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointUpdateRoomVoiceSession.Compile(nil), headers, req, &rs); err != nil {
 		return nil, mapRoomVoiceError(err)
 	}
 	return &rs, nil
@@ -241,7 +241,7 @@ func (c *clientImpl) LeaveRoomVoiceSession(roomKey, token string) error {
 	values := make(url.Values)
 	values.Set("room_key", roomKey)
 	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
-	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointLeaveRoomVoiceSession.Compile(values), headers, nil, nil); err != nil {
+	if err := c.doRoomVoiceWithHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointLeaveRoomVoiceSession.Compile(values), headers, nil, nil); err != nil {
 		return mapRoomVoiceError(err)
 	}
 	return nil
@@ -253,7 +253,7 @@ func (c *clientImpl) SetRoomVoiceState(token string, req rest.SetRoomVoiceStateR
 	}
 	var rs rest.RoomVoiceSessionResponse
 	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
-	if err := c.doWithTimeoutAndHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointSetRoomVoiceState.Compile(nil), headers, req, &rs); err != nil {
+	if err := c.doRoomVoiceWithHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointSetRoomVoiceState.Compile(nil), headers, req, &rs); err != nil {
 		return nil, mapRoomVoiceError(err)
 	}
 	return &rs, nil
@@ -281,14 +281,7 @@ func (c *clientImpl) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, toke
 		rq.Header.Set(rest.HeaderRoomVoiceToken, token)
 	}
 
-	httpClient := c.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{}
-	} else if httpClient.Timeout > 0 {
-		cp := *httpClient
-		cp.Timeout = 0
-		httpClient = &cp
-	}
+	httpClient := c.roomVoiceHTTPClient(true)
 
 	idleTimeout := c.effectiveSSEIdleTimeout()
 	var idleTimedOut atomic.Bool
