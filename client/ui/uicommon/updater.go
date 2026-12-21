@@ -278,7 +278,7 @@ func (s *State) StartPeriodicUpdateChecker(ctx context.Context) {
 	}()
 }
 
-const latestReleasePageURL = "https://github.com/ikafly144/au_mod_installer/v2/releases/latest"
+const latestReleasePageURL = "https://github.com/ikafly144/au_mod_installer/releases/latest"
 
 var errNoNewerVersionAvailable = errors.New("no newer version available")
 

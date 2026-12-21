@@ -786,7 +786,7 @@ var joinGameTemplateFS embed.FS
 
 var joinGameTemplate = template.Must(template.ParseFS(joinGameTemplateFS, "templates/join_game.tmpl"))
 
-const launcherReleaseURL = "https://github.com/ikafly144/au_mod_installer/v2/releases/latest"
+const launcherReleaseURL = "https://github.com/ikafly144/au_mod_installer/releases/latest"
 
 type joinGameData struct {
 	Status     string

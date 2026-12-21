@@ -79,7 +79,7 @@ const (
 	displayScaleMax  = float32(2.0)
 	displayScaleStep = float32(0.1)
 
-	projectLicenseURL = "https://github.com/ikafly144/au_mod_installer/v2/blob/master/LICENSE"
+	projectLicenseURL = "https://github.com/ikafly144/au_mod_installer/blob/master/LICENSE"
 )
 
 var projectModulePath = func() string {
