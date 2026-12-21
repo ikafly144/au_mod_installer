@@ -38,6 +38,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/client/bundled/lobbyutils"
 	"github.com/ikafly144/au_mod_installer/client/core"
 	"github.com/ikafly144/au_mod_installer/client/discord"
+	"github.com/ikafly144/au_mod_installer/client/proximity"
 	"github.com/ikafly144/au_mod_installer/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/client/ui/uitheme"
 	"github.com/ikafly144/au_mod_installer/common/rest"
@@ -264,6 +265,10 @@ func (l *Launcher) trySendDirectJoin(pid int, joinInfo core.LaunchJoinInfo) bool
 }
 
 func (l *Launcher) HandleJoinLink(s string) {
+	l.handleJoinLinkWithVoiceDecision(s, proximity.RoomDecisionUndecided)
+}
+
+func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision proximity.RoomDecision) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return
@@ -277,7 +282,7 @@ func (l *Launcher) HandleJoinLink(s string) {
 		}
 	})
 	if strings.HasPrefix(s, "mod-of-us://") {
-		l.handleJoinGameURI(s)
+		l.handleJoinGameURIWithVoiceDecision(s, presetDecision)
 		return
 	}
 	uri, err := url.Parse(s)
@@ -303,7 +308,7 @@ func (l *Launcher) HandleJoinLink(s string) {
 		SessionID:  sessionID,
 		ServerBase: l.state.Rest.ServerBaseURL(),
 	}
-	l.handleGameLink(gameLink)
+	l.handleGameLinkWithVoiceDecision(gameLink, presetDecision)
 }
 
 func (l *Launcher) getDiscordUserName(userID uint64) string {
@@ -376,7 +381,11 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 		senderID := clonedInvite.SenderId()
 		senderName := l.getDiscordUserName(senderID)
 
-		if l.state.Core.DiscordService.ConsumeSentJoinRequest(senderID) {
+		if found, joinVC := l.state.Core.DiscordService.ConsumeSentJoinRequestWithVoice(senderID); found {
+			decision := proximity.RoomDecisionDeclined
+			if joinVC {
+				decision = proximity.RoomDecisionAccepted
+			}
 			uicommon.Notify(
 				lang.LocalizeKey("notification.invite.title", "Game Invite Received"),
 				lang.LocalizeKey("notification.invite.message", "Received game invite."),
@@ -387,7 +396,7 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 				client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
 					defer clonedInvite.Drop()
 					if result.Successful() && secret != "" {
-						l.HandleJoinLink(secret)
+						l.handleJoinLinkWithVoiceDecision(secret, decision)
 					}
 				})
 			} else {
@@ -410,32 +419,46 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 			}
 
 			title := lang.LocalizeKey("launcher.discord_friends.invite_received_title", "Game Invite Received")
-			msg := lang.LocalizeKey(
+			msgLabel := widget.NewLabel(lang.LocalizeKey(
 				"launcher.discord_friends.invite_received_message",
 				"{{.Name}} has invited you to join their game. Join?",
 				map[string]any{"Name": senderName},
+			))
+			msgLabel.Wrapping = fyne.TextWrapWord
+			joinVCCheck := widget.NewCheck(
+				lang.LocalizeKey("voice.join_prompt.checkbox", "Join proximity voice chat if enabled in this room"),
+				nil,
 			)
+			content := container.NewVBox(msgLabel, joinVCCheck)
 
-			d := dialog.NewConfirm(
+			d := dialog.NewCustomConfirm(
 				title,
-				msg,
+				lang.LocalizeKey("launcher.discord_friends.invite_accept", "Join"),
+				lang.LocalizeKey("launcher.discord_friends.invite_reject", "Decline"),
+				content,
 				func(accept bool) {
-					defer clonedInvite.Drop()
-					if accept {
-						client := l.state.Core.DiscordService.Client()
-						if client != nil {
-							client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
-								if result.Successful() && secret != "" {
-									l.HandleJoinLink(secret)
-								}
-							})
-						}
+					if !accept {
+						clonedInvite.Drop()
+						return
+					}
+					decision := proximity.RoomDecisionDeclined
+					if joinVCCheck.Checked {
+						decision = proximity.RoomDecisionAccepted
+					}
+					client := l.state.Core.DiscordService.Client()
+					if client != nil {
+						client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
+							defer clonedInvite.Drop()
+							if result.Successful() && secret != "" {
+								l.handleJoinLinkWithVoiceDecision(secret, decision)
+							}
+						})
+					} else {
+						clonedInvite.Drop()
 					}
 				},
 				l.state.Window,
 			)
-			d.SetDismissText(lang.LocalizeKey("launcher.discord_friends.invite_reject", "Decline"))
-			d.SetConfirmText(lang.LocalizeKey("launcher.discord_friends.invite_accept", "Join"))
 			d.Show()
 		})
 	default:
@@ -1117,18 +1140,42 @@ func (l *Launcher) showDiscordFriendsDialog() {
 			friendID := entry.UserID
 			friendName := entry.DisplayName
 			joinButton.OnTapped = func() {
-				ds.SendActivityJoinRequest(friendID, func(err error) {
-					fyne.Do(func() {
-						if err != nil {
-							l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.join_request_failed_title", "Failed to Send Join Request")))
-						} else {
-							l.state.ShowInfoDialog(
-								lang.LocalizeKey("launcher.discord_friends.join_request_sent_title", "Join Request Sent"),
-								lang.LocalizeKey("launcher.discord_friends.join_request_sent_message", "Sent join request to {{.Name}}.", map[string]any{"Name": friendName}),
-							)
+				msgLabel := widget.NewLabel(lang.LocalizeKey(
+					"launcher.discord_friends.join_request_confirm_message",
+					"Send a request to join {{.Name}}'s room?",
+					map[string]any{"Name": friendName},
+				))
+				msgLabel.Wrapping = fyne.TextWrapWord
+				joinVCCheck := widget.NewCheck(
+					lang.LocalizeKey("voice.join_prompt.checkbox", "Join proximity voice chat if enabled in this room"),
+					nil,
+				)
+				content := container.NewVBox(msgLabel, joinVCCheck)
+				d := dialog.NewCustomConfirm(
+					lang.LocalizeKey("launcher.discord_friends.join_request_confirm_title", "Send Join Request"),
+					lang.LocalizeKey("launcher.discord_friends.join_request_send", "Send Request"),
+					lang.LocalizeKey("common.cancel", "Cancel"),
+					content,
+					func(send bool) {
+						if !send {
+							return
 						}
-					})
-				})
+						ds.SendActivityJoinRequestWithVoice(friendID, joinVCCheck.Checked, func(err error) {
+							fyne.Do(func() {
+								if err != nil {
+									l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.join_request_failed_title", "Failed to Send Join Request")))
+								} else {
+									l.state.ShowInfoDialog(
+										lang.LocalizeKey("launcher.discord_friends.join_request_sent_title", "Join Request Sent"),
+										lang.LocalizeKey("launcher.discord_friends.join_request_sent_message", "Sent join request to {{.Name}}.", map[string]any{"Name": friendName}),
+									)
+								}
+							})
+						})
+					},
+					l.state.Window,
+				)
+				d.Show()
 			}
 			actionButtons = append(actionButtons, joinButton)
 		}
@@ -1825,6 +1872,10 @@ func (l *Launcher) joinGameErrorMessage(errorType string) string {
 }
 
 func (l *Launcher) handleJoinGameURI(sharedURI string) {
+	l.handleJoinGameURIWithVoiceDecision(sharedURI, proximity.RoomDecisionUndecided)
+}
+
+func (l *Launcher) handleJoinGameURIWithVoiceDecision(sharedURI string, presetDecision proximity.RoomDecision) {
 	joinURI, err := l.state.Core.ParseJoinGameURI(sharedURI)
 	if err != nil {
 		uicommon.Alert(
@@ -1843,10 +1894,10 @@ func (l *Launcher) handleJoinGameURI(sharedURI string) {
 		l.state.ShowErrorDialog(errors.New(errMsg))
 		return
 	}
-	l.handleGameLink(joinURI)
+	l.handleGameLinkWithVoiceDecision(joinURI, presetDecision)
 }
 
-func (l *Launcher) handleGameLink(joinURI *core.JoinGameLink) {
+func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, presetDecision proximity.RoomDecision) {
 	if joinURI == nil || strings.TrimSpace(joinURI.SessionID) == "" {
 		return
 	}
@@ -1938,42 +1989,116 @@ func (l *Launcher) handleGameLink(joinURI *core.JoinGameLink) {
 				return
 			}
 
-			runningProfileID, runningPID := l.state.Core.CurrentRunningProfileAndPID()
-			if runningProfile, ok := l.state.Core.ProfileManager.Get(runningProfileID); ok && runningPID > 0 && runningProfile.MatchesShared(*shared) && l.state.Core.IsDirectJoinEnabledForRunningProfile() {
-				if !l.trySendDirectJoin(runningPID, *joinInfo) {
+			proceedJoin := func(decision proximity.RoomDecision) {
+				if decision != proximity.RoomDecisionUndecided && joinInfo != nil && l.state.Core != nil && l.state.Core.Proximity != nil {
+					rk := proximity.ComputeRoomVoiceKey(
+						joinInfo.MatchMakerIp,
+						int(joinInfo.MatchMakerPort),
+						joinInfo.ServerIP,
+						int(joinInfo.ServerPort),
+						joinInfo.LobbyCode,
+					)
+					l.state.Core.Proximity.SetPresetGuestVoiceDecision(rk, decision)
+				}
+
+				runningProfileID, runningPID := l.state.Core.CurrentRunningProfileAndPID()
+				if runningProfile, ok := l.state.Core.ProfileManager.Get(runningProfileID); ok && runningPID > 0 && runningProfile.MatchesShared(*shared) && l.state.Core.IsDirectJoinEnabledForRunningProfile() {
+					if !l.trySendDirectJoin(runningPID, *joinInfo) {
+						return
+					}
+					if errCh := l.state.Core.SendLobbyJoinByPID(runningPID, *joinInfo); errCh != nil {
+						go func() {
+							if err := <-errCh; err != nil {
+								uicommon.Alert(
+									lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
+									lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
+								)
+								fyne.Do(func() {
+									dialog.ShowError(errors.New(lang.LocalizeKey("launcher.error.failed_to_send_join_request", "Could not send the join request to Among Us: {{.Error}}", map[string]any{"Error": err.Error()})), l.state.Window)
+								})
+							}
+						}()
+					}
+					uicommon.Notify(
+						lang.LocalizeKey("notification.game_launch_success.title", "Game Launched"),
+						lang.LocalizeKey("launcher.join_link.join_sent", "Joining the room in Among Us..."),
+					)
+					l.state.ShowInfoDialog(
+						lang.LocalizeKey("common.success", "Success"),
+						lang.LocalizeKey("launcher.join_link.join_sent", "Joining the room in Among Us..."),
+					)
 					return
 				}
-				if errCh := l.state.Core.SendLobbyJoinByPID(runningPID, *joinInfo); errCh != nil {
-					go func() {
-						if err := <-errCh; err != nil {
-							uicommon.Alert(
-								lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
-								lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
-							)
-							fyne.Do(func() {
-								dialog.ShowError(errors.New(lang.LocalizeKey("launcher.error.failed_to_send_join_request", "Failed to send join request to game process: {{.Error}}", map[string]any{"Error": err.Error()})), l.state.Window)
-							})
-						}
-					}()
+				if err := l.importProfileWithJoinInfo(shared, iconPNG, joinInfo); err != nil {
+					uicommon.Alert(
+						lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
+						lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
+					)
+					dialog.ShowError(err, l.state.Window)
+					return
 				}
-				uicommon.Notify(
-					lang.LocalizeKey("notification.game_launch_success.title", "Game Launched"),
-					lang.LocalizeKey("launcher.join_link.join_sent", "Sent room join request to running game."),
-				)
-				l.state.ShowInfoDialog(
-					lang.LocalizeKey("common.success", "Success"),
-					lang.LocalizeKey("launcher.join_link.join_sent", "Sent room join request to running game."),
-				)
+			}
+
+			if presetDecision != proximity.RoomDecisionUndecided {
+				proceedJoin(presetDecision)
 				return
 			}
-			if err := l.importProfileWithJoinInfo(shared, iconPNG, joinInfo); err != nil {
-				uicommon.Alert(
-					lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
-					lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
+			if joinInfo != nil && joinInfo.VoiceEnabled {
+				loggedIn := l.state.Core != nil && l.state.Core.DiscordService != nil && l.state.Core.DiscordService.IsLoggedIn()
+				msgText := lang.LocalizeKey("voice.join_prompt.message", "Proximity voice chat is enabled in this room. Join voice chat when entering?")
+				if !loggedIn {
+					msgText = lang.LocalizeKey("voice.join_prompt.message_login_required", "Proximity voice chat is enabled in this room. Sign in with Discord to join voice chat.")
+				}
+				msgLabel := widget.NewLabel(msgText)
+				msgLabel.Wrapping = fyne.TextWrapWord
+
+				var modal *dialog.CustomDialog
+				cancelBtn := widget.NewButton(lang.LocalizeKey("common.cancel", "Cancel"), func() {
+					if modal != nil {
+						modal.Hide()
+					}
+				})
+				withoutVCBtn := widget.NewButton(lang.LocalizeKey("voice.join_prompt.without_vc", "Join Without VC"), func() {
+					if modal != nil {
+						modal.Hide()
+					}
+					proceedJoin(proximity.RoomDecisionDeclined)
+				})
+				var primaryBtn fyne.CanvasObject
+				if loggedIn {
+					btn := widget.NewButton(lang.LocalizeKey("voice.join_prompt.with_vc", "Join with VC"), func() {
+						if modal != nil {
+							modal.Hide()
+						}
+						proceedJoin(proximity.RoomDecisionAccepted)
+					})
+					btn.Importance = widget.HighImportance
+					primaryBtn = btn
+				} else {
+					primaryBtn = uicommon.NewDiscordBlurpleButton(lang.LocalizeKey("voice.join_prompt.login_and_join", "Sign in & Join VC"), func() {
+						if modal != nil {
+							modal.Hide()
+						}
+						uicommon.StartDiscordAccountLinking(l.state, func() {
+							fyne.Do(func() {
+								proceedJoin(proximity.RoomDecisionAccepted)
+							})
+						})
+					})
+				}
+
+				modal = dialog.NewCustomWithoutButtons(
+					lang.LocalizeKey("voice.join_prompt.title", "Proximity Voice Chat"),
+					container.NewPadded(msgLabel),
+					l.state.Window,
 				)
-				dialog.ShowError(err, l.state.Window)
+				modal.SetButtons([]fyne.CanvasObject{cancelBtn, withoutVCBtn, primaryBtn})
+				modal.Resize(fyne.NewSize(460, 200))
+				modal.Show()
 				return
 			}
+
+			proceedJoin(proximity.RoomDecisionUndecided)
 		})
 	}()
 }

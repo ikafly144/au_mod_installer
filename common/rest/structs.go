@@ -52,10 +52,11 @@ type ShareGameResponse struct {
 }
 
 type JoinGameDownloadResponse struct {
-	SessionID string    `json:"session_id"`
-	Aupack    []byte    `json:"aupack"`
-	Room      RoomInfo  `json:"room"`
-	ExpiresAt time.Time `json:"expires_at"`
+	SessionID    string    `json:"session_id"`
+	Aupack       []byte    `json:"aupack"`
+	Room         RoomInfo  `json:"room"`
+	VoiceEnabled bool      `json:"voice_enabled,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at"`
 }
 
 type RoomVoiceSessionRequest struct {

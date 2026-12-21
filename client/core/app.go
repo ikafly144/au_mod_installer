@@ -679,6 +679,7 @@ func (a *App) HandleJoinGameDownload(sessionID string, serverBase string) (*prof
 		MatchMakerPort:  rs.Room.MatchMakerPort,
 		GameVersion:     rs.Room.GameVersion,
 		LauncherVersion: launcherVer,
+		VoiceEnabled:    rs.VoiceEnabled,
 	}
 	return shared, iconPNG, joinInfo, nil
 }

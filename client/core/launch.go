@@ -26,6 +26,7 @@ type LaunchJoinInfo struct {
 	MatchMakerPort  uint16
 	GameVersion     string
 	LauncherVersion string
+	VoiceEnabled    bool
 }
 
 // ResolveProfileDependencies resolves all required dependencies for the given profile.

@@ -2184,7 +2184,7 @@ func TestControllerGuestPromptsOnVCEnabledRoomAndRespectsChoice(t *testing.T) {
 	ctrl.OnGameSnapshot(guestSnap)
 	require.Eventually(t, func() bool {
 		vs := ctrl.SnapshotViewState()
-		return vs.RoomVCEnabled && vs.NeedsGuestJoinPrompt && !vs.ConnectedToVCRoom && !vs.DiscordLoggedIn
+		return vs.RoomVCEnabled && !vs.NeedsGuestJoinPrompt && vs.CanReconnectVC && !vs.ConnectedToVCRoom && !vs.DiscordLoggedIn
 	}, 2*time.Second, 30*time.Millisecond)
 
 	// Declining hides prompt and exposes minimal reconnect bar.
@@ -2585,11 +2585,11 @@ func TestControllerHostMigrationPreservesVCAndTransfersControl(t *testing.T) {
 		return ok
 	}, 2*time.Second, 20*time.Millisecond)
 
-	// Guest joins room, sees VC enabled, declines joining VC itself.
+	// Guest joins room, sees VC enabled (non-intrusive reconnect bar), declines joining VC itself.
 	guestCtrl.OnGameSnapshot(&guestSnap)
 	require.Eventually(t, func() bool {
 		vs := guestCtrl.SnapshotViewState()
-		return vs.RoomVCEnabled && vs.NeedsGuestJoinPrompt
+		return vs.RoomVCEnabled && !vs.NeedsGuestJoinPrompt && vs.CanReconnectVC
 	}, 2*time.Second, 20*time.Millisecond)
 	guestCtrl.DeclineRoomVoice()
 
@@ -3858,5 +3858,167 @@ func TestControllerStaleTokenLeaveRetriesAndGatesRejoin(t *testing.T) {
 		rv.mu2.Lock()
 		assert.Equal(t, 1, rv.leaveCount, "ErrRoomVoiceUnauthorized must stop retries immediately")
 		rv.mu2.Unlock()
+	})
+}
+
+func TestControllerHostDefaultConfigBehavior(t *testing.T) {
+	hostSnap := func(code string) *GameSnapshot {
+		return &GameSnapshot{
+			Version: 2, Connected: true, LobbyCode: code, ServerIP: "10.0.0.1", ServerPort: 22023,
+			Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+			Players: []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+		}
+	}
+
+	t.Run("unprompted shows first-time dialog", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 995}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+
+		ctrl.OnGameSnapshot(hostSnap("DEF001"))
+		require.Eventually(t, func() bool {
+			return ctrl.SnapshotViewState().NeedsHostEnablePrompt
+		}, 2*time.Second, 30*time.Millisecond)
+	})
+
+	t.Run("prompted off skips prompt and stays disabled", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 996}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+		ctrl.SetHostDefaultConfig(false, true)
+
+		ctrl.OnGameSnapshot(hostSnap("DEF002"))
+		ctrl.wakeRunLoop(true)
+		time.Sleep(600 * time.Millisecond)
+		vs := ctrl.SnapshotViewState()
+		assert.False(t, vs.NeedsHostEnablePrompt)
+		assert.False(t, vs.RoomVCEnabled)
+	})
+
+	t.Run("prompted on auto-enables when logged in", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 997}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+		ctrl.SetHostDefaultConfig(true, true)
+
+		ctrl.OnGameSnapshot(hostSnap("DEF003"))
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.RoomVCEnabled && vs.UserOptedIn && !vs.NeedsHostEnablePrompt
+		}, 2*time.Second, 20*time.Millisecond)
+	})
+
+	t.Run("prompted on does not auto-enable when logged out", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: false}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+		ctrl.SetHostDefaultConfig(true, true)
+
+		ctrl.OnGameSnapshot(hostSnap("DEF004"))
+		ctrl.wakeRunLoop(true)
+		time.Sleep(150 * time.Millisecond)
+		vs := ctrl.SnapshotViewState()
+		assert.False(t, vs.RoomVCEnabled)
+		assert.False(t, vs.NeedsHostEnablePrompt)
+	})
+
+	t.Run("guest promoted to host does not auto-enable or prompt", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 998}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		defer ctrl.Close()
+		ctrl.SetHostDefaultConfig(true, true)
+
+		guestSnap := &GameSnapshot{
+			Version: 2, Connected: true, LobbyCode: "DEF005", ServerIP: "10.0.0.1", ServerPort: 22023,
+			Phase: PhaseLobby, HostClientID: 2, LocalClientID: 1, LocalPlayerID: 0,
+			Players: []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Guest", IsLocal: true}, {ClientID: 2, PlayerID: 1, Name: "Host"}},
+		}
+		ctrl.OnGameSnapshot(guestSnap)
+		ctrl.wakeRunLoop(true)
+		time.Sleep(100 * time.Millisecond)
+
+		promotedSnap := *guestSnap
+		promotedSnap.HostClientID = 1
+		ctrl.OnGameSnapshot(&promotedSnap)
+		ctrl.wakeRunLoop(true)
+		time.Sleep(600 * time.Millisecond)
+		vs := ctrl.SnapshotViewState()
+		assert.False(t, vs.RoomVCEnabled)
+		assert.False(t, vs.NeedsHostEnablePrompt)
+	})
+}
+
+func TestControllerPresetGuestVoiceDecision(t *testing.T) {
+	t.Run("accepted preset auto-joins VC on room entry", func(t *testing.T) {
+		rv := newMockRoomVoiceBackend()
+		roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "PRE001")
+		rv.presetEnabled(roomKey, true, 2)
+
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 999}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		ctrl.SetRoomVoiceBackend(rv)
+		defer ctrl.Close()
+
+		ctrl.SetPresetGuestVoiceDecision(roomKey, RoomDecisionAccepted)
+		ctrl.OnGameSnapshot(&GameSnapshot{
+			Version: 2, Connected: true, LobbyCode: "PRE001", ServerIP: "10.0.0.1", ServerPort: 22023,
+			Phase: PhaseLobby, HostClientID: 2, LocalClientID: 1, LocalPlayerID: 0,
+		})
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.RoomVCEnabled && vs.UserOptedIn && vs.ConnectedToVCRoom && !vs.NeedsGuestJoinPrompt
+		}, 2*time.Second, 20*time.Millisecond)
+	})
+
+	t.Run("declined preset stays out of VC and shows reconnect bar", func(t *testing.T) {
+		rv := newMockRoomVoiceBackend()
+		roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "PRE002")
+		rv.presetEnabled(roomKey, true, 2)
+
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 1000}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		ctrl.SetRoomVoiceBackend(rv)
+		defer ctrl.Close()
+
+		ctrl.SetPresetGuestVoiceDecision(roomKey, RoomDecisionDeclined)
+		ctrl.OnGameSnapshot(&GameSnapshot{
+			Version: 2, Connected: true, LobbyCode: "PRE002", ServerIP: "10.0.0.1", ServerPort: 22023,
+			Phase: PhaseLobby, HostClientID: 2, LocalClientID: 1, LocalPlayerID: 0,
+		})
+		require.Eventually(t, func() bool {
+			vs := ctrl.SnapshotViewState()
+			return vs.RoomVCEnabled && !vs.UserOptedIn && !vs.ConnectedToVCRoom && vs.CanReconnectVC && !vs.NeedsGuestJoinPrompt
+		}, 2*time.Second, 20*time.Millisecond)
+	})
+
+	t.Run("expired preset is ignored", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		stopControllerLoop(ctrl)
+		defer ctrl.Close()
+
+		roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "PRE003")
+		ctrl.mu.Lock()
+		ctrl.presetGuestDecisions[roomKey] = presetGuestDecision{
+			decision: RoomDecisionAccepted,
+			setAt:    time.Now().Add(-presetGuestDecisionTTL - time.Minute),
+		}
+		ctrl.resetPerRoomStateLocked(roomKey, false)
+		optedIn := ctrl.userOptedIn
+		dec := ctrl.guestDecision
+		_, exists := ctrl.presetGuestDecisions[roomKey]
+		ctrl.mu.Unlock()
+
+		assert.False(t, optedIn)
+		assert.Equal(t, RoomDecisionUndecided, dec)
+		assert.False(t, exists)
 	})
 }

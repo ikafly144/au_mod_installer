@@ -85,7 +85,21 @@ func (s *ModService) UpdateSharedGameExpiration(pool RoomPool, sessionID, hostKe
 }
 
 func (s *ModService) GetJoinGameDownload(pool RoomPool, sessionID string) (*restcommon.JoinGameDownloadResponse, error) {
-	return s.shareGamePool(pool).getDownload(sessionID)
+	rs, err := s.shareGamePool(pool).getDownload(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if rs != nil && pool == RoomPoolV2 && s.roomVoice != nil {
+		roomKey := restcommon.ComputeRoomVoiceKey(
+			rs.Room.MatchMakerIp,
+			int(rs.Room.MatchMakerPort),
+			rs.Room.ServerIP,
+			int(rs.Room.ServerPort),
+			rs.Room.LobbyCode,
+		)
+		rs.VoiceEnabled = s.roomVoice.isRoomEnabled(roomKey)
+	}
+	return rs, nil
 }
 
 func (s *ModService) GetJoinGameMeta(pool RoomPool, sessionID string) (*restcommon.RoomInfo, error) {

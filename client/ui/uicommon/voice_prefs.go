@@ -17,47 +17,51 @@ import (
 )
 
 const (
-	prefVoiceStereoEnabled  = "voice.stereo_enabled"
-	prefVoiceInputDevice    = "voice.input_device"
-	prefVoiceOutputDevice   = "voice.output_device"
-	prefVoiceInputVolume    = "voice.input_volume"
-	prefVoiceOutputVolume   = "voice.output_volume"
-	prefVoiceInputMode      = "voice.input_mode"
-	prefVoiceVADAuto        = "voice.vad_auto"
-	prefVoiceVADThreshold   = "voice.vad_threshold"
-	prefVoicePTTDelayMs     = "voice.ptt_delay_ms"
-	prefVoiceNoiseMode      = "voice.noise_mode"
-	prefVoiceEchoCancel     = "voice.echo_cancel"
-	prefVoiceAGC            = "voice.agc"
-	prefVoiceNoAudioAlert   = "voice.no_audio_alert"
-	prefVoiceHotkeyMute     = "voice.hotkey.mute"
-	prefVoiceHotkeyDeaf     = "voice.hotkey.deafen"
-	prefVoiceHotkeyPTT      = "voice.hotkey.ptt"
-	prefVoiceDefaultRoomCfg = "voice.default_room_config"
-	prefVoiceUserVolumes    = "voice.user_volumes"
-	prefVoiceUserMutes      = "voice.user_mutes"
+	prefVoiceStereoEnabled       = "voice.stereo_enabled"
+	prefVoiceHostDefaultEnabled  = "voice.host_default_enabled"
+	prefVoiceHostDefaultPrompted = "voice.host_default_prompted"
+	prefVoiceInputDevice         = "voice.input_device"
+	prefVoiceOutputDevice        = "voice.output_device"
+	prefVoiceInputVolume         = "voice.input_volume"
+	prefVoiceOutputVolume        = "voice.output_volume"
+	prefVoiceInputMode           = "voice.input_mode"
+	prefVoiceVADAuto             = "voice.vad_auto"
+	prefVoiceVADThreshold        = "voice.vad_threshold"
+	prefVoicePTTDelayMs          = "voice.ptt_delay_ms"
+	prefVoiceNoiseMode           = "voice.noise_mode"
+	prefVoiceEchoCancel          = "voice.echo_cancel"
+	prefVoiceAGC                 = "voice.agc"
+	prefVoiceNoAudioAlert        = "voice.no_audio_alert"
+	prefVoiceHotkeyMute          = "voice.hotkey.mute"
+	prefVoiceHotkeyDeaf          = "voice.hotkey.deafen"
+	prefVoiceHotkeyPTT           = "voice.hotkey.ptt"
+	prefVoiceDefaultRoomCfg      = "voice.default_room_config"
+	prefVoiceUserVolumes         = "voice.user_volumes"
+	prefVoiceUserMutes           = "voice.user_mutes"
 )
 
 // VoicePreferences holds persisted voice & proximity chat settings.
 type VoicePreferences struct {
-	StereoEnabled     bool
-	InputDeviceID     string
-	OutputDeviceID    string
-	InputVolume       float32
-	OutputVolume      float32
-	InputMode         proximity.AudioInputMode
-	VADAuto           bool
-	VADThreshold      float32
-	PTTReleaseDelayMs uint32
-	NoiseMode         discord.NoiseReductionMode
-	EchoCancellation  bool
-	AGC               bool
-	NoAudioAlert      bool
-	HotkeyMute        string
-	HotkeyDeafen      string
-	HotkeyPTT         string
-	DefaultRoomConfig proximity.RoomConfig
-	UserPrefs         proximity.UserAudioPrefs
+	HostDefaultEnabled  bool
+	HostDefaultPrompted bool
+	StereoEnabled       bool
+	InputDeviceID       string
+	OutputDeviceID      string
+	InputVolume         float32
+	OutputVolume        float32
+	InputMode           proximity.AudioInputMode
+	VADAuto             bool
+	VADThreshold        float32
+	PTTReleaseDelayMs   uint32
+	NoiseMode           discord.NoiseReductionMode
+	EchoCancellation    bool
+	AGC                 bool
+	NoAudioAlert        bool
+	HotkeyMute          string
+	HotkeyDeafen        string
+	HotkeyPTT           string
+	DefaultRoomConfig   proximity.RoomConfig
+	UserPrefs           proximity.UserAudioPrefs
 }
 
 // LoadVoicePreferences reads voice preferences from Fyne app preferences with safe defaults.
@@ -109,23 +113,25 @@ func LoadVoicePreferences() VoicePreferences {
 	}
 
 	return VoicePreferences{
-		StereoEnabled:     prefs.BoolWithFallback(prefVoiceStereoEnabled, true),
-		InputDeviceID:     prefs.String(prefVoiceInputDevice),
-		OutputDeviceID:    prefs.String(prefVoiceOutputDevice),
-		InputVolume:       float32(prefs.FloatWithFallback(prefVoiceInputVolume, 100)),
-		OutputVolume:      float32(prefs.FloatWithFallback(prefVoiceOutputVolume, 100)),
-		InputMode:         inputMode,
-		VADAuto:           prefs.BoolWithFallback(prefVoiceVADAuto, true),
-		VADThreshold:      float32(prefs.FloatWithFallback(prefVoiceVADThreshold, -50)),
-		PTTReleaseDelayMs: uint32(max(0, prefs.IntWithFallback(prefVoicePTTDelayMs, 100))),
-		NoiseMode:         noiseMode,
-		EchoCancellation:  prefs.BoolWithFallback(prefVoiceEchoCancel, true),
-		AGC:               prefs.BoolWithFallback(prefVoiceAGC, true),
-		NoAudioAlert:      prefs.BoolWithFallback(prefVoiceNoAudioAlert, true),
-		HotkeyMute:        prefs.StringWithFallback(prefVoiceHotkeyMute, "Ctrl+Shift+M"),
-		HotkeyDeafen:      prefs.StringWithFallback(prefVoiceHotkeyDeaf, "Ctrl+Shift+D"),
-		HotkeyPTT:         prefs.StringWithFallback(prefVoiceHotkeyPTT, "V"),
-		DefaultRoomConfig: roomCfg,
+		HostDefaultEnabled:  prefs.BoolWithFallback(prefVoiceHostDefaultEnabled, false),
+		HostDefaultPrompted: prefs.BoolWithFallback(prefVoiceHostDefaultPrompted, false),
+		StereoEnabled:       prefs.BoolWithFallback(prefVoiceStereoEnabled, true),
+		InputDeviceID:       prefs.String(prefVoiceInputDevice),
+		OutputDeviceID:      prefs.String(prefVoiceOutputDevice),
+		InputVolume:         float32(prefs.FloatWithFallback(prefVoiceInputVolume, 100)),
+		OutputVolume:        float32(prefs.FloatWithFallback(prefVoiceOutputVolume, 100)),
+		InputMode:           inputMode,
+		VADAuto:             prefs.BoolWithFallback(prefVoiceVADAuto, true),
+		VADThreshold:        float32(prefs.FloatWithFallback(prefVoiceVADThreshold, -50)),
+		PTTReleaseDelayMs:   uint32(max(0, prefs.IntWithFallback(prefVoicePTTDelayMs, 100))),
+		NoiseMode:           noiseMode,
+		EchoCancellation:    prefs.BoolWithFallback(prefVoiceEchoCancel, true),
+		AGC:                 prefs.BoolWithFallback(prefVoiceAGC, true),
+		NoAudioAlert:        prefs.BoolWithFallback(prefVoiceNoAudioAlert, true),
+		HotkeyMute:          prefs.StringWithFallback(prefVoiceHotkeyMute, "Ctrl+Shift+M"),
+		HotkeyDeafen:        prefs.StringWithFallback(prefVoiceHotkeyDeaf, "Ctrl+Shift+D"),
+		HotkeyPTT:           prefs.StringWithFallback(prefVoiceHotkeyPTT, "V"),
+		DefaultRoomConfig:   roomCfg,
 		UserPrefs: proximity.UserAudioPrefs{
 			ParticipantVolumes: userVols,
 			LocalMuted:         userMutes,
@@ -136,6 +142,8 @@ func LoadVoicePreferences() VoicePreferences {
 // Save persists VoicePreferences to Fyne app preferences.
 func (vp VoicePreferences) Save() {
 	prefs := fyne.CurrentApp().Preferences()
+	prefs.SetBool(prefVoiceHostDefaultEnabled, vp.HostDefaultEnabled)
+	prefs.SetBool(prefVoiceHostDefaultPrompted, vp.HostDefaultPrompted)
 	prefs.SetBool(prefVoiceStereoEnabled, vp.StereoEnabled)
 	prefs.SetString(prefVoiceInputDevice, vp.InputDeviceID)
 	prefs.SetString(prefVoiceOutputDevice, vp.OutputDeviceID)
@@ -174,6 +182,18 @@ func (vp VoicePreferences) Save() {
 	}
 }
 
+// SaveHostDefaultPreference persists the host default proximity VC preference and marks the first-time prompt completed.
+func SaveHostDefaultPreference(state *State, enabled bool) {
+	vp := LoadVoicePreferences()
+	vp.HostDefaultEnabled = enabled
+	vp.HostDefaultPrompted = true
+	vp.Save()
+	if state != nil {
+		state.ApplyVoicePreferences(vp)
+		state.NotifyVoicePrefsChanged(vp)
+	}
+}
+
 // SaveUserVolume persists a single participant volume override.
 func SaveUserVolume(uid uint64, pct float32) {
 	vp := LoadVoicePreferences()
@@ -202,6 +222,7 @@ func SaveUserLocalMute(uid uint64, muted bool) {
 func (s *State) ApplyVoicePreferences(vp VoicePreferences) {
 	if s.Core != nil {
 		if s.Core.Proximity != nil {
+			s.Core.Proximity.SetHostDefaultConfig(vp.HostDefaultEnabled, vp.HostDefaultPrompted)
 			s.Core.Proximity.SetStereoEnabled(vp.StereoEnabled)
 			s.Core.Proximity.SetDefaultHostConfig(vp.DefaultRoomConfig)
 			s.Core.Proximity.SetUserPrefs(vp.UserPrefs)

@@ -648,6 +648,24 @@ func allowRateMapLocked(rateMap map[string]*ipRateState, ip string, maxPerWindow
 	return nil
 }
 
+func (m *roomVoiceManager) isRoomEnabled(roomKey string) bool {
+	if !isValidRoomKey(roomKey) {
+		return false
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	room, ok := m.rooms[roomKey]
+	if !ok {
+		return false
+	}
+	if m.cleanupRoomLocked(roomKey, room, now) {
+		return false
+	}
+	room, ok = m.rooms[roomKey]
+	return ok && room.Enabled
+}
+
 func (m *roomVoiceManager) cleanupRoomLocked(key string, room *roomVoiceRoom, now time.Time) bool {
 	pruned := false
 	for token, sess := range room.SessionsByToken {

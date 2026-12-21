@@ -41,7 +41,14 @@ const (
 	roomVCSyncRetryInterval      = 2 * time.Second
 	staleRoomLeaveRetryBaseDelay = 200 * time.Millisecond
 	staleRoomLeaveMaxRetries     = 3
+	presetGuestDecisionTTL       = 15 * time.Minute
+	maxPresetGuestDecisions      = 16
 )
+
+type presetGuestDecision struct {
+	decision RoomDecision
+	setAt    time.Time
+}
 
 type staleRoomSessionKey struct {
 	roomKey  string
@@ -68,6 +75,10 @@ type Controller struct {
 	roomKey                    string
 	roomVCEnabled              bool
 	userOptedIn                bool
+	hostDefaultEnabled         bool
+	hostDefaultPrompted        bool
+	wasNonHostInRoom           bool
+	presetGuestDecisions       map[string]presetGuestDecision
 	hostPromptState            RoomDecision
 	guestDecision              RoomDecision
 	pendingHostEnable          bool
@@ -206,11 +217,12 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 			ParticipantVolumes: make(map[uint64]float32),
 			LocalMuted:         make(map[uint64]bool),
 		},
-		prevTargets:         make(map[uint64]ParticipantAudioTarget),
-		revealedDeadPlayers: make(map[int]bool),
-		pendingStaleLeaves:  make(map[staleRoomSessionKey]int),
-		listeners:           make(map[int]func(ViewState)),
-		reconcileCh:         make(chan struct{}, 1),
+		prevTargets:          make(map[uint64]ParticipantAudioTarget),
+		revealedDeadPlayers:  make(map[int]bool),
+		pendingStaleLeaves:   make(map[staleRoomSessionKey]int),
+		presetGuestDecisions: make(map[string]presetGuestDecision),
+		listeners:            make(map[int]func(ViewState)),
+		reconcileCh:          make(chan struct{}, 1),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -428,10 +440,26 @@ func (c *Controller) resetPerRoomStateLocked(newRoomKey string, isHost bool) (ol
 	c.hostPromptState = RoomDecisionUndecided
 	c.guestDecision = RoomDecisionUndecided
 	c.wasHostInRoom = isHost
+	c.wasNonHostInRoom = false
 	c.manualDisconnected = false
 	c.manualDisconnectedSecret = ""
 	c.manualJoinSecret = ""
 	c.manualJoinPending = false
+	if newRoomKey != "" && !isHost {
+		if preset, ok := c.presetGuestDecisions[newRoomKey]; ok {
+			delete(c.presetGuestDecisions, newRoomKey)
+			if time.Since(preset.setAt) <= presetGuestDecisionTTL {
+				switch preset.decision {
+				case RoomDecisionAccepted:
+					c.guestDecision = RoomDecisionAccepted
+					c.userOptedIn = true
+				case RoomDecisionDeclined:
+					c.guestDecision = RoomDecisionDeclined
+					c.manualDisconnected = true
+				}
+			}
+		}
+	}
 	c.lastSentMemberMeta = nil
 	c.lastSentHostCfg = nil
 	c.lastError = ""
@@ -440,6 +468,86 @@ func (c *Controller) resetPerRoomStateLocked(newRoomKey string, isHost bool) (ol
 	c.roomCallEpochFloor = c.callEpoch
 	c.joinAttemptID++
 	return oldRoomKey, oldToken, cancelSSE
+}
+
+// SetHostDefaultConfig sets the persisted host default proximity VC preference and whether
+// the first-time host confirmation dialog has already been answered.
+func (c *Controller) SetHostDefaultConfig(defaultEnabled, prompted bool) {
+	c.mu.Lock()
+	c.hostDefaultEnabled = defaultEnabled
+	c.hostDefaultPrompted = prompted
+	c.mu.Unlock()
+	c.notifyUI(true)
+}
+
+// SetPresetGuestVoiceDecision stores a guest's proximity VC choice made during a join action
+// (invite link, Discord invite acceptance, or friend join request) for roomKey.
+func (c *Controller) SetPresetGuestVoiceDecision(roomKey string, decision RoomDecision) {
+	roomKey = strings.TrimSpace(roomKey)
+	if roomKey == "" || decision == RoomDecisionUndecided {
+		return
+	}
+	now := time.Now()
+	var shouldLeave, shouldWake bool
+	c.mu.Lock()
+	if c.presetGuestDecisions == nil {
+		c.presetGuestDecisions = make(map[string]presetGuestDecision)
+	}
+	for k, v := range c.presetGuestDecisions {
+		if now.Sub(v.setAt) > presetGuestDecisionTTL {
+			delete(c.presetGuestDecisions, k)
+		}
+	}
+	for len(c.presetGuestDecisions) >= maxPresetGuestDecisions {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range c.presetGuestDecisions {
+			if oldestKey == "" || v.setAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.setAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(c.presetGuestDecisions, oldestKey)
+	}
+	if c.roomKey == roomKey && !c.isLocalHost {
+		secret := c.currentSecret
+		switch decision {
+		case RoomDecisionAccepted:
+			c.applyAcceptRoomVoiceLocked(secret)
+			shouldWake = true
+		case RoomDecisionDeclined:
+			c.guestDecision = RoomDecisionDeclined
+			c.userOptedIn = false
+			c.manualDisconnected = true
+			c.manualDisconnectedSecret = secret
+			c.manualJoinSecret = ""
+			c.manualJoinPending = false
+			c.roomCallEpochFloor = c.callEpoch
+			c.lastError = ""
+			c.lastRoomVCSyncErr = false
+			c.lastLeaveErrLobbyID = 0
+			c.callRetryAt = time.Time{}
+			c.callFailCount = 0
+			shouldLeave = c.activeLobbyID != 0 || c.joiningSecret != ""
+		}
+		c.mu.Unlock()
+		if shouldLeave {
+			c.leaveActiveLobbyAndCall()
+		}
+		if shouldWake {
+			c.wakeRunLoop(true)
+		}
+		c.notifyUI(true)
+		return
+	}
+	c.presetGuestDecisions[roomKey] = presetGuestDecision{
+		decision: decision,
+		setAt:    now,
+	}
+	c.mu.Unlock()
 }
 
 // SetHostRoomVoiceEnabled enables or disables proximity VC for the current room as host.
@@ -1723,6 +1831,20 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 		}
 	}
 
+	var autoEnabledNotify bool
+	if roomKey != "" && hasReadyIDs {
+		if !isHost {
+			c.wasNonHostInRoom = true
+		} else if !c.wasNonHostInRoom && !c.roomVCEnabled && c.hostPromptState == RoomDecisionUndecided && c.hostDefaultPrompted {
+			if c.hostDefaultEnabled && c.lobby != nil && c.lobby.IsLoggedIn() {
+				_, _, _, _ = c.applyHostRoomVoiceLocked(roomKey, secret, true, true, now)
+				autoEnabledNotify = true
+			} else {
+				c.hostPromptState = RoomDecisionDeclined
+			}
+		}
+	}
+
 	roomVCEnabled := c.roomVCEnabled
 	userOptedIn := c.userOptedIn
 	manualDisc := c.manualDisconnected
@@ -1777,6 +1899,10 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	}
 	if rollbackNotify {
 		c.notifyUI(true)
+	}
+	if autoEnabledNotify {
+		c.notifyUI(true)
+		c.wakeRunLoop(true)
 	}
 
 	// Room disconnected for >= grace period (or no room active).
@@ -2723,11 +2849,11 @@ func (c *Controller) SnapshotViewState() ViewState {
 	sameRoom := roomKey != "" && c.roomKey == roomKey
 	roomVCEnabled := sameRoom && c.roomVCEnabled
 	userOptedIn := sameRoom && c.userOptedIn
+	wasNonHostInRoom := sameRoom && c.wasNonHostInRoom
+	hostDefaultPrompted := c.hostDefaultPrompted
 	hostPromptState := RoomDecisionUndecided
-	guestDecision := RoomDecisionUndecided
 	if sameRoom {
 		hostPromptState = c.hostPromptState
-		guestDecision = c.guestDecision
 	}
 	roomDetectedAt := c.roomDetectedAt
 	lobbyID := c.activeLobbyID
@@ -2844,9 +2970,9 @@ func (c *Controller) SnapshotViewState() ViewState {
 	}
 	vs.Joining = (joiningSecret != "") || (lobbyID != 0 && callStartedLobbyID == 0 && !manualDisconnected && roomVCEnabled && userOptedIn && vs.CallStatus == CallStatusDisconnected && !vs.RateLimited)
 	vs.ConnectedToVCRoom = vs.InGameRoom && roomVCEnabled && userOptedIn && vs.DiscordLoggedIn && !manualDisconnected
-	vs.NeedsHostEnablePrompt = vs.InGameRoom && inGameHost && !roomVCEnabled && hostPromptState == RoomDecisionUndecided && hasReadyIDs && !roomDetectedAt.IsZero() && now.Sub(roomDetectedAt) >= roomPromptSettleDelay
-	vs.NeedsGuestJoinPrompt = vs.InGameRoom && roomVCEnabled && !vs.ConnectedToVCRoom && guestDecision == RoomDecisionUndecided && (!inGameHost || hostPromptState != RoomDecisionAccepted)
-	vs.CanReconnectVC = vs.InGameRoom && roomVCEnabled && !vs.ConnectedToVCRoom && !vs.NeedsGuestJoinPrompt
+	vs.NeedsHostEnablePrompt = vs.InGameRoom && inGameHost && !wasNonHostInRoom && !roomVCEnabled && !hostDefaultPrompted && hostPromptState == RoomDecisionUndecided && hasReadyIDs && !roomDetectedAt.IsZero() && now.Sub(roomDetectedAt) >= roomPromptSettleDelay
+	vs.NeedsGuestJoinPrompt = false
+	vs.CanReconnectVC = vs.InGameRoom && roomVCEnabled && !vs.ConnectedToVCRoom
 
 	var localUID uint64
 	if c.lobby != nil && c.lobby.IsLoggedIn() {

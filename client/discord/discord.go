@@ -18,7 +18,7 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 		client:                       client,
 		relationShipChangedCallbacks: make(map[int]func([]discord.UserHandle)),
 		activityInviteCallbacks:      make(map[int]func(*discord.ActivityInvite)),
-		sentJoinRequests:             make(map[uint64]time.Time),
+		sentJoinRequests:             make(map[uint64]sentJoinRequestRecord),
 		pendingCleanupLobbies:        make(map[uint64]pendingOrphanLobbyCleanup),
 		joiningSecrets:               make(map[string]int),
 		lobbyChangedCallbacks:        make(map[int]func(uint64)),
@@ -175,7 +175,7 @@ type DiscordService struct {
 	activityInviteMu             sync.Mutex
 
 	sentJoinRequestsMu sync.Mutex
-	sentJoinRequests   map[uint64]time.Time
+	sentJoinRequests   map[uint64]sentJoinRequestRecord
 
 	// Lock order: lobbyOpMu -> lobbyMu. Async SDK callbacks must never acquire lobbyOpMu.
 	lobbyOpMu                  sync.Mutex
@@ -204,6 +204,11 @@ type DiscordService struct {
 
 	voiceLogsMu sync.Mutex
 	voiceLogs   []string
+}
+
+type sentJoinRequestRecord struct {
+	sentAt time.Time
+	joinVC bool
 }
 
 type pendingOrphanLobbyCleanup struct {

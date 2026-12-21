@@ -208,12 +208,19 @@ func (s *DiscordService) SendInviteWithCallback(userId uint64, inviteUrl string,
 const joinRequestTTL = 10 * time.Minute
 
 func (s *DiscordService) RecordSentJoinRequest(userId uint64) {
+	s.RecordSentJoinRequestWithVoice(userId, false)
+}
+
+func (s *DiscordService) RecordSentJoinRequestWithVoice(userId uint64, joinVC bool) {
 	s.sentJoinRequestsMu.Lock()
 	defer s.sentJoinRequestsMu.Unlock()
 	if s.sentJoinRequests == nil {
-		s.sentJoinRequests = make(map[uint64]time.Time)
+		s.sentJoinRequests = make(map[uint64]sentJoinRequestRecord)
 	}
-	s.sentJoinRequests[userId] = time.Now()
+	s.sentJoinRequests[userId] = sentJoinRequestRecord{
+		sentAt: time.Now(),
+		joinVC: joinVC,
+	}
 }
 
 func (s *DiscordService) RemoveSentJoinRequest(userId uint64) {
@@ -223,21 +230,33 @@ func (s *DiscordService) RemoveSentJoinRequest(userId uint64) {
 }
 
 func (s *DiscordService) ConsumeSentJoinRequest(userId uint64) bool {
+	ok, _ := s.ConsumeSentJoinRequestWithVoice(userId)
+	return ok
+}
+
+func (s *DiscordService) ConsumeSentJoinRequestWithVoice(userId uint64) (bool, bool) {
 	s.sentJoinRequestsMu.Lock()
 	defer s.sentJoinRequestsMu.Unlock()
 	if s.sentJoinRequests == nil {
-		return false
+		return false, false
 	}
-	t, ok := s.sentJoinRequests[userId]
+	rec, ok := s.sentJoinRequests[userId]
 	if !ok {
-		return false
+		return false, false
 	}
 	delete(s.sentJoinRequests, userId)
-	return time.Since(t) <= joinRequestTTL
+	if time.Since(rec.sentAt) > joinRequestTTL {
+		return false, false
+	}
+	return true, rec.joinVC
 }
 
 func (s *DiscordService) SendActivityJoinRequest(userId uint64, callback func(error)) {
-	s.RecordSentJoinRequest(userId)
+	s.SendActivityJoinRequestWithVoice(userId, false, callback)
+}
+
+func (s *DiscordService) SendActivityJoinRequestWithVoice(userId uint64, joinVC bool, callback func(error)) {
+	s.RecordSentJoinRequestWithVoice(userId, joinVC)
 	s.client.SendActivityJoinRequest(userId, func(result *discord.ClientResult) {
 		if !result.Successful() {
 			s.RemoveSentJoinRequest(userId)

@@ -103,4 +103,10 @@ func TestSentJoinRequestTracking(t *testing.T) {
 	service.RecordSentJoinRequest(userID)
 	service.RemoveSentJoinRequest(userID)
 	assert.False(t, service.ConsumeSentJoinRequest(userID))
+
+	// Record with voice opt-in flag
+	service.RecordSentJoinRequestWithVoice(userID, true)
+	found, joinVC := service.ConsumeSentJoinRequestWithVoice(userID)
+	assert.True(t, found)
+	assert.True(t, joinVC)
 }

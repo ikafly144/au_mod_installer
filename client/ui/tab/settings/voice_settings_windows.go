@@ -93,7 +93,8 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	}
 
 	// --- Section 1: General ---
-	stereoEnabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.stereo_enabled", "Enable Stereo Spatial Audio (Left/Right Panning)"), nil, voiceRefresh.Request)
+	hostDefaultEnabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.host_default_enabled", "Automatically enable proximity voice chat when hosting a room"), nil, voiceRefresh.Request)
+	stereoEnabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.stereo_enabled", "Enable stereo spatial audio (left/right direction)"), nil, voiceRefresh.Request)
 
 	// --- Section 2: Audio Devices & Volume ---
 	defaultDevLabel := lang.LocalizeKey("settings.voice.device.system_default", "System Default")
@@ -590,6 +591,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	syncWidgetsToUI := func() {
 		updating = true
 
+		hostDefaultEnabledCheck.SetChecked(cur.HostDefaultEnabled)
 		stereoEnabledCheck.SetChecked(cur.StereoEnabled)
 
 		inputVolSlider.SetValue(float64(cur.InputVolume))
@@ -630,6 +632,24 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	syncWidgetsToUI()
 
 	// Wire widget callbacks after initial sync.
+	hostDefaultEnabledCheck.SetOnChanged(func(b bool) {
+		if updating {
+			return
+		}
+		cur.HostDefaultEnabled = b
+		cur.HostDefaultPrompted = true
+		persistAndApply(false)
+	})
+	s.state.RegisterVoicePrefsChanged(func(vp uicommon.VoicePreferences) {
+		fyne.Do(func() {
+			cur.HostDefaultEnabled = vp.HostDefaultEnabled
+			cur.HostDefaultPrompted = vp.HostDefaultPrompted
+			prev := updating
+			updating = true
+			hostDefaultEnabledCheck.SetChecked(vp.HostDefaultEnabled)
+			updating = prev
+		})
+	})
 	stereoEnabledCheck.SetOnChanged(func(b bool) {
 		if updating {
 			return
@@ -901,11 +921,13 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	}
 
 	generalCard := widget.NewCard(
-		lang.LocalizeKey("settings.voice.card.general", "Proximity Voice General"),
+		lang.LocalizeKey("settings.voice.card.general", "Basic Settings"),
 		"",
 		container.NewVBox(
+			hostDefaultEnabledCheck,
+			newHintLabel(lang.LocalizeKey("settings.voice.host_default_enabled.hint", "When enabled, proximity voice chat turns on automatically whenever you create a room while signed in to Discord. You can also toggle it per room.")),
 			stereoEnabledCheck,
-			newHintLabel(lang.LocalizeKey("settings.voice.stereo_enabled.hint", "Pans voice left and right based on player position. Distance attenuation and wall muffling remain active even when disabled.")),
+			newHintLabel(lang.LocalizeKey("settings.voice.stereo_enabled.hint", "Makes voices sound like they come from each player's direction. Distance volume and wall muffling stay active even when turned off.")),
 		),
 	)
 

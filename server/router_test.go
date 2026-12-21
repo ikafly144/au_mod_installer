@@ -262,6 +262,49 @@ func TestRouter_MultiVersion_IsolatedRoomPoolsAndAliases(t *testing.T) {
 	stagingRV := httptest.NewRecorder()
 	handler.ServeHTTP(stagingRV, httptest.NewRequest(http.MethodPost, "/api/staging/room_voice/sessions", bytes.NewReader(rvBody)))
 	assert.Equal(t, http.StatusConflict, stagingRV.Code)
+
+	// Join download reports voice_enabled=true on v2 only after host enables room voice.
+	voiceRec := postShareGameMultipart(t, handler, "/api/v2/share_game", map[string]string{
+		"lobby_code":       "V2VC",
+		"server_ip":        "10.0.0.2",
+		"server_port":      "22023",
+		"game_version":     "2026.9.29",
+		"launcher_version": "v2.0.0",
+	}, []byte("v2-vc-pack"))
+	require.Equal(t, http.StatusOK, voiceRec.Code)
+	var voiceShare restcommon.ShareGameResponse
+	require.NoError(t, json.Unmarshal(voiceRec.Body.Bytes(), &voiceShare))
+
+	dlBefore := httptest.NewRecorder()
+	handler.ServeHTTP(dlBefore, httptest.NewRequest(http.MethodGet, "/api/v2/join_game?session_id="+voiceShare.SessionID+"&download=1", nil))
+	require.Equal(t, http.StatusOK, dlBefore.Code)
+	var dataBefore restcommon.JoinGameDownloadResponse
+	require.NoError(t, json.Unmarshal(dlBefore.Body.Bytes(), &dataBefore))
+	assert.False(t, dataBefore.VoiceEnabled)
+
+	v2VoiceKey := restcommon.ComputeRoomVoiceKey("", 0, "10.0.0.2", 22023, "V2VC")
+	rvJoinBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: v2VoiceKey, ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	rvJoinRec := httptest.NewRecorder()
+	handler.ServeHTTP(rvJoinRec, httptest.NewRequest(http.MethodPost, "/api/v2/room_voice/sessions", bytes.NewReader(rvJoinBody)))
+	require.Equal(t, http.StatusOK, rvJoinRec.Code)
+	var rvJoinRs restcommon.RoomVoiceSessionResponse
+	require.NoError(t, json.Unmarshal(rvJoinRec.Body.Bytes(), &rvJoinRs))
+
+	rvStateBody, err := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: v2VoiceKey, Enabled: true})
+	require.NoError(t, err)
+	rvStateReq := httptest.NewRequest(http.MethodPut, "/api/v2/room_voice/state", bytes.NewReader(rvStateBody))
+	rvStateReq.Header.Set(restcommon.HeaderRoomVoiceToken, rvJoinRs.SessionToken)
+	rvStateRec := httptest.NewRecorder()
+	handler.ServeHTTP(rvStateRec, rvStateReq)
+	require.Equal(t, http.StatusOK, rvStateRec.Code)
+
+	dlAfter := httptest.NewRecorder()
+	handler.ServeHTTP(dlAfter, httptest.NewRequest(http.MethodGet, "/api/v2/join_game?session_id="+voiceShare.SessionID+"&download=1", nil))
+	require.Equal(t, http.StatusOK, dlAfter.Code)
+	var dataAfter restcommon.JoinGameDownloadResponse
+	require.NoError(t, json.Unmarshal(dlAfter.Body.Bytes(), &dataAfter))
+	assert.True(t, dataAfter.VoiceEnabled)
 }
 
 func TestRouter_DeprecatedSchema(t *testing.T) {

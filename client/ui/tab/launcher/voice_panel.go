@@ -491,11 +491,8 @@ func (vp *voicePanel) syncPrompts(vs proximity.ViewState) {
 		return
 	}
 	wantKind := ""
-	switch {
-	case vs.NeedsHostEnablePrompt:
+	if vs.NeedsHostEnablePrompt {
 		wantKind = "host"
-	case vs.NeedsGuestJoinPrompt:
-		wantKind = "guest"
 	}
 	if vp.activePromptDialog != nil {
 		if wantKind == "" || vp.activePromptKind != wantKind || vp.activePromptRoom != vs.RoomKey {
@@ -521,111 +518,54 @@ func (vp *voicePanel) syncPrompts(vs proximity.ViewState) {
 		}
 	}
 
-	switch wantKind {
-	case "host":
-		confirm := dialog.NewConfirm(
-			lang.LocalizeKey("voice.host_prompt.title", "Proximity Voice Chat"),
-			lang.LocalizeKey("voice.host_prompt.message", "Enable proximity voice chat for this room? (Disabled by default)"),
-			func(enable bool) {
-				if handled {
-					return
-				}
-				handled = true
-				clearPrompt()
-				if vp.launcher.state.Core == nil || vp.launcher.state.Core.Proximity == nil {
-					return
-				}
-				if !enable {
-					vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
-					return
-				}
-				ds := vp.launcher.state.Core.DiscordService
-				if ds != nil && ds.IsLoggedIn() {
-					vp.launcher.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
-					return
-				}
-				// Mark dismissed first so the prompt does not re-open over the Discord login flow.
-				targetRoom := roomKey
-				vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
-				uicommon.StartDiscordAccountLinking(vp.launcher.state, func() {
-					fyne.Do(func() {
-						if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-							vp.launcher.state.Core.Proximity.SetHostRoomVoiceEnabledForRoom(targetRoom, true)
-						}
-					})
-				})
-			},
-			vp.launcher.state.Window,
-		)
-		confirm.SetConfirmText(lang.LocalizeKey("voice.host_prompt.enable", "Enable"))
-		confirm.SetDismissText(lang.LocalizeKey("voice.host_prompt.keep_off", "Keep Off"))
-		confirm.SetOnClosed(func() {
+	confirm := dialog.NewConfirm(
+		lang.LocalizeKey("voice.host_prompt.title", "Default Proximity Voice Chat Setting"),
+		lang.LocalizeKey("voice.host_prompt.message", "Automatically turn on proximity voice chat whenever you host a room?\nYou can change this anytime in Voice Settings."),
+		func(enable bool) {
 			if handled {
 				return
 			}
 			handled = true
 			clearPrompt()
-			if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-				vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
+			if vp.launcher.state.Core == nil || vp.launcher.state.Core.Proximity == nil {
+				return
 			}
-		})
-		d = confirm
-
-	case "guest":
-		loggedIn := vs.DiscordLoggedIn
-		msg := lang.LocalizeKey("voice.guest_prompt.message", "Proximity voice chat is enabled in this room. Connect now?")
-		confirmText := lang.LocalizeKey("voice.guest_prompt.connect", "Connect")
-		if !loggedIn {
-			msg = lang.LocalizeKey("voice.guest_prompt.message_login_required", "Proximity voice chat is enabled in this room. Sign in with Discord to connect.")
-			confirmText = lang.LocalizeKey("voice.guest_prompt.login_and_connect", "Sign in & Connect")
+			uicommon.SaveHostDefaultPreference(vp.launcher.state, enable)
+			if !enable {
+				vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
+				return
+			}
+			ds := vp.launcher.state.Core.DiscordService
+			if ds != nil && ds.IsLoggedIn() {
+				vp.launcher.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
+				return
+			}
+			// Mark dismissed first so the prompt does not re-open over the Discord login flow.
+			targetRoom := roomKey
+			vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
+			uicommon.StartDiscordAccountLinking(vp.launcher.state, func() {
+				fyne.Do(func() {
+					if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+						vp.launcher.state.Core.Proximity.SetHostRoomVoiceEnabledForRoom(targetRoom, true)
+					}
+				})
+			})
+		},
+		vp.launcher.state.Window,
+	)
+	confirm.SetConfirmText(lang.LocalizeKey("voice.host_prompt.enable", "Enable Automatically"))
+	confirm.SetDismissText(lang.LocalizeKey("voice.host_prompt.keep_off", "Keep Off"))
+	confirm.SetOnClosed(func() {
+		if handled {
+			return
 		}
-		confirm := dialog.NewConfirm(
-			lang.LocalizeKey("voice.guest_prompt.title", "Proximity Voice Chat"),
-			msg,
-			func(connect bool) {
-				if handled {
-					return
-				}
-				handled = true
-				clearPrompt()
-				if vp.launcher.state.Core == nil || vp.launcher.state.Core.Proximity == nil {
-					return
-				}
-				if !connect {
-					vp.launcher.state.Core.Proximity.DeclineRoomVoice()
-					return
-				}
-				if loggedIn {
-					vp.launcher.state.Core.Proximity.AcceptRoomVoice()
-					return
-				}
-				// Mark declined first so the prompt does not re-open over the Discord login flow.
-				targetRoom := roomKey
-				vp.launcher.state.Core.Proximity.DeclineRoomVoice()
-				uicommon.StartDiscordAccountLinking(vp.launcher.state, func() {
-					fyne.Do(func() {
-						if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-							vp.launcher.state.Core.Proximity.AcceptRoomVoiceForRoom(targetRoom)
-						}
-					})
-				})
-			},
-			vp.launcher.state.Window,
-		)
-		confirm.SetConfirmText(confirmText)
-		confirm.SetDismissText(lang.LocalizeKey("voice.guest_prompt.decline", "Don't Connect"))
-		confirm.SetOnClosed(func() {
-			if handled {
-				return
-			}
-			handled = true
-			clearPrompt()
-			if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-				vp.launcher.state.Core.Proximity.DeclineRoomVoice()
-			}
-		})
-		d = confirm
-	}
+		handled = true
+		clearPrompt()
+		if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
+			vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
+		}
+	})
+	d = confirm
 
 	vp.activePromptKind = wantKind
 	vp.activePromptRoom = roomKey

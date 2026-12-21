@@ -166,6 +166,8 @@ type State struct {
 	voiceCleanups       []func()
 	voiceTestStopMu     sync.Mutex
 	voiceTestStoppers   []func()
+	voicePrefsChangedMu sync.Mutex
+	voicePrefsChanged   []func(VoicePreferences)
 
 	ModInstalledInfo *widget.Label
 	InstallSelect    *widget.Select
@@ -218,6 +220,26 @@ func (s *State) RegisterVoiceCleanup(fn func()) {
 	s.voiceCleanupMu.Lock()
 	s.voiceCleanups = append(s.voiceCleanups, fn)
 	s.voiceCleanupMu.Unlock()
+}
+
+// RegisterVoicePrefsChanged registers a listener invoked when persisted voice preferences change outside settings.
+func (s *State) RegisterVoicePrefsChanged(fn func(VoicePreferences)) {
+	if fn == nil {
+		return
+	}
+	s.voicePrefsChangedMu.Lock()
+	s.voicePrefsChanged = append(s.voicePrefsChanged, fn)
+	s.voicePrefsChangedMu.Unlock()
+}
+
+// NotifyVoicePrefsChanged notifies registered listeners about updated voice preferences.
+func (s *State) NotifyVoicePrefsChanged(vp VoicePreferences) {
+	s.voicePrefsChangedMu.Lock()
+	cbs := append([]func(VoicePreferences){}, s.voicePrefsChanged...)
+	s.voicePrefsChangedMu.Unlock()
+	for _, fn := range cbs {
+		fn(vp)
+	}
 }
 
 // RegisterVoiceTestStopper registers a callback invoked when voice settings leave view or hide to tray.
