@@ -36,6 +36,7 @@ import (
 	discordsdk "github.com/ikafly144/discord_social_sdk"
 
 	"github.com/ikafly144/au_mod_installer/client/bundled/lobbyutils"
+	"github.com/ikafly144/au_mod_installer/client/bundled/profileisolation"
 	"github.com/ikafly144/au_mod_installer/client/core"
 	"github.com/ikafly144/au_mod_installer/client/discord"
 	"github.com/ikafly144/au_mod_installer/client/proximity"
@@ -3011,6 +3012,13 @@ func (l *Launcher) runLaunch() {
 				return
 			}
 		}
+		if core.HasBepInExDependency(resolvedVersions) {
+			if _, err := l.state.Core.ResolveBundledProfileIsolation(); err != nil {
+				slog.Error("Failed to resolve bundled ProfileIsolationPatcher.dll", "error", err)
+				launchErr = errors.New(lang.LocalizeKey("profile.error.bundled_profile_isolation_missing", "Bundled ProfileIsolationPatcher.dll not found."))
+				return
+			}
+		}
 
 		// Download mods to cache
 		configDir, err := os.UserConfigDir()
@@ -3171,6 +3179,13 @@ func (l *Launcher) syncProfile(prof profile.Profile) {
 				return
 			}
 		}
+		if core.HasBepInExDependency(resolvedVersions) {
+			if _, err := l.state.Core.ResolveBundledProfileIsolation(); err != nil {
+				slog.Error("Failed to resolve bundled ProfileIsolationPatcher.dll", "error", err)
+				syncErr = errors.New(lang.LocalizeKey("profile.error.bundled_profile_isolation_missing", "Bundled ProfileIsolationPatcher.dll not found."))
+				return
+			}
+		}
 
 		// Download mods to cache with force=false (don't clear global cache)
 		configDir, err := os.UserConfigDir()
@@ -3192,6 +3207,11 @@ func (l *Launcher) syncProfile(prof profile.Profile) {
 			if errors.Is(err, lobbyutils.ErrNotAvailable) {
 				slog.Error("Failed to resolve bundled LobbyUtils.dll", "error", err)
 				syncErr = errors.New(lang.LocalizeKey("profile.error.bundled_lobby_utils_missing", "Bundled LobbyUtils.dll not found."))
+				return
+			}
+			if errors.Is(err, profileisolation.ErrNotAvailable) {
+				slog.Error("Failed to resolve bundled ProfileIsolationPatcher.dll", "error", err)
+				syncErr = errors.New(lang.LocalizeKey("profile.error.bundled_profile_isolation_missing", "Bundled ProfileIsolationPatcher.dll not found."))
 				return
 			}
 			syncErr = err

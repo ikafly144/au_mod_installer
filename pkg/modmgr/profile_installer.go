@@ -366,7 +366,16 @@ func PrepareProfileDirectory(profileDir string, gamePath string, cacheDir string
 		if rmErr := os.Remove(filepath.Join(profileDir, "doorstop_config.ini")); rmErr != nil && !os.IsNotExist(rmErr) {
 			slog.Warn("Failed to remove stale doorstop_config.ini", "error", rmErr)
 		}
+		if rmErr := RemoveGameDataJunction(profileDir); rmErr != nil {
+			slog.Warn("Failed to remove stale game data junction", "error", rmErr)
+		}
 		return nil
+	}
+
+	if gamePath != "" {
+		if err := EnsureGameDataJunction(profileDir, gamePath); err != nil {
+			slog.Warn("Failed to ensure game data junction; Application.dataPath isolation will be skipped", "profileDir", profileDir, "gamePath", gamePath, "error", err)
+		}
 	}
 
 	// Generate doorstop_config.ini

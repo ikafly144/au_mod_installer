@@ -491,6 +491,7 @@
     "voice.participant_dialog.unlinked_hint": "ゲーム内のプレイヤーとまだ関連付けられていません。",
     "profile.lobby_utils.enabled": "ランチャー連携機能を有効にする",
     "profile.error.bundled_lobby_utils_missing": "ランチャー連携に必要なファイルが見つかりません。アプリを再インストールしてください。",
+    "profile.error.bundled_profile_isolation_missing": "プロファイル隔離に必要なファイルが見つかりません。アプリを再インストールしてください。",
     "launcher.error.launcher_version_mismatch": "ルームのランチャーバージョン ({{.RoomVersion}}) と現在のランチャーバージョン ({{.LauncherVersion}}) が一致しません。ランチャーを同じバージョンに更新してください。",
     "launcher.error.launcher_version_legacy_host": "ルームのホストが旧バージョンのランチャーを使用しているため参加できません (現在のバージョン: {{.LauncherVersion}})。ホストにランチャーの更新を依頼してください。",
     "voice.warning.launcher_version_mismatch": "ホストとランチャーのバージョンが異なります (ホスト: {{.HostVersion}} / 自分: {{.LocalVersion}})。正常に動作しない場合はランチャーを更新してください。",

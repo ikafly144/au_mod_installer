@@ -3,14 +3,16 @@ package aumgr
 import (
 	"net"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 const (
-	EpicCatalogId  = "729a86a5146640a2ace9e8c595414c56"
-	EpicNamespace  = "33956bcb55d4452d8c47e16b94e294bd"
-	EpicArtifactId = "963137e4c29d4c79a81323b8fab03a40"
+	EpicCatalogId     = "729a86a5146640a2ace9e8c595414c56"
+	EpicNamespace     = "33956bcb55d4452d8c47e16b94e294bd"
+	EpicArtifactId    = "963137e4c29d4c79a81323b8fab03a40"
+	SteamAmongUsAppID = "945360"
 )
 
 type DirectJoinInfo struct {
@@ -55,4 +57,43 @@ func ResolveMatchMakerPort(rawIP string, port uint16) uint16 {
 		}
 	}
 	return 0
+}
+
+func buildLaunchEnv(baseEnv []string, amongUsDir string, dllDir string, isSteam bool) []string {
+	if dllDir == "" {
+		return nil
+	}
+
+	env := make([]string, 0, len(baseEnv)+3)
+	hasSteamAppID := false
+	hasSteamGameID := false
+
+	for _, entry := range baseEnv {
+		key, _, hasEq := strings.Cut(entry, "=")
+		if !hasEq {
+			env = append(env, entry)
+			continue
+		}
+		if strings.EqualFold(key, "BEPINEX_GAME_ASSEMBLY_PATH") {
+			continue
+		}
+		if strings.EqualFold(key, "SteamAppId") {
+			hasSteamAppID = true
+		}
+		if strings.EqualFold(key, "SteamGameId") {
+			hasSteamGameID = true
+		}
+		env = append(env, entry)
+	}
+
+	env = append(env, "BEPINEX_GAME_ASSEMBLY_PATH="+filepath.Join(amongUsDir, "GameAssembly.dll"))
+	if isSteam {
+		if !hasSteamAppID {
+			env = append(env, "SteamAppId="+SteamAmongUsAppID)
+		}
+		if !hasSteamGameID {
+			env = append(env, "SteamGameId="+SteamAmongUsAppID)
+		}
+	}
+	return env
 }
