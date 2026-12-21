@@ -3412,11 +3412,60 @@ func TestControllerJoinSeqPreventsCrossRoomClearAndSharedNonceLeave(t *testing.T
 	}, 2*time.Second, 10*time.Millisecond)
 
 	rv.releaseChan(callB2) <- RoomVoiceState{RoomKey: "ROOMB", SessionToken: "tok-b", Version: 1}
-	time.Sleep(50 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return !ctrl.roomSessionJoinInFlight
+	}, 2*time.Second, 5*time.Millisecond)
 
 	rv.mu2.Lock()
 	defer rv.mu2.Unlock()
 	assert.Equal(t, []string{"ROOMA|tok-a"}, rv.leaveCalls, "adopted token returned by duplicate nonce response must not be left")
+}
+
+func TestControllerJoinDiscardDuringIPCDisconnectClearsJoinNonce(t *testing.T) {
+	rv := newBlockingJoinRoomVoiceBackend()
+	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 994}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
+	ctrl := NewController(lobby, voice)
+	stopControllerLoop(ctrl)
+	defer ctrl.Close()
+
+	ctrl.SetRoomVoiceBackend(rv)
+	roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "IPCDROP")
+	snap := &GameSnapshot{
+		Version: 2, Connected: true, LobbyCode: "IPCDROP", ServerIP: "10.0.0.1", ServerPort: 22023,
+		Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+	}
+	ctrl.OnGameSnapshot(snap)
+	ctrl.mu.Lock()
+	ctrl.roomStateGen = 1
+	ctrl.roomKey = roomKey
+	ctrl.roomJoinNonce = "nonce-ipc-drop"
+	ctrl.roomJoinNonceClientID = 1
+	ctrl.mu.Unlock()
+
+	ctrl.joinRoomVoiceSessionAsync(roomKey, 1, 1, "nonce-ipc-drop", 1)
+	call := <-rv.joinStarted
+
+	// Simulate temporary IPC disconnect while join is in flight (curLocalClientID becomes 0).
+	ctrl.mu.Lock()
+	ctrl.lastSnapshot = nil
+	ctrl.lastSnapshotAt = time.Time{}
+	ctrl.mu.Unlock()
+
+	rv.releaseChan(call) <- RoomVoiceState{RoomKey: roomKey, SessionToken: "tok-ipc-drop", Version: 1}
+	require.Eventually(t, func() bool {
+		rv.mu2.Lock()
+		defer rv.mu2.Unlock()
+		return len(rv.leaveCalls) == 1 && rv.leaveCalls[0] == roomKey+"|tok-ipc-drop"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	ctrl.mu.Lock()
+	assert.Empty(t, ctrl.roomSessionToken, "discarded token must not be adopted")
+	assert.Empty(t, ctrl.roomJoinNonce, "nonce for discarded join during IPC disconnect must be cleared")
+	assert.Zero(t, ctrl.roomJoinNonceClientID)
+	ctrl.mu.Unlock()
 }
 
 func TestControllerJoinRejectsStaleLocalClientIDInSameRoom(t *testing.T) {

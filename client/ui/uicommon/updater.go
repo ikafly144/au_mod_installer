@@ -280,7 +280,9 @@ func (s *State) StartPeriodicUpdateChecker(ctx context.Context) {
 
 const latestReleasePageURL = "https://github.com/ikafly144/au_mod_installer/releases/latest"
 
-func resolveUpdateTagForDeprecatedClient(restClient rest.Client, a fyne.App) (string, error) {
+var errNoNewerVersionAvailable = errors.New("no newer version available")
+
+func resolveUpdateTagForDeprecatedClient(restClient rest.Client, a fyne.App, currentVersion string) (string, error) {
 	if restClient == nil {
 		return "", errors.New("server client is unavailable")
 	}
@@ -293,11 +295,26 @@ func resolveUpdateTagForDeprecatedClient(restClient rest.Client, a fyne.App) (st
 	if err != nil {
 		return "", err
 	}
-	if tag := FindBranchVersion(info, branch.String()); tag != "" {
-		return tag, nil
+	compareCurrent := currentVersion != "" && currentVersion != "(devel)" && semver.IsValid(currentVersion)
+	isAcceptable := func(tag string) bool {
+		if tag == "" || !semver.IsValid(tag) {
+			return false
+		}
+		if !compareCurrent {
+			return true
+		}
+		return semver.Compare(tag, currentVersion) > 0
 	}
-	if tag := FindBranchVersion(info, versioning.BranchStable.String()); tag != "" {
-		return tag, nil
+	branchTag := FindBranchVersion(info, branch.String())
+	if isAcceptable(branchTag) {
+		return branchTag, nil
+	}
+	stableTag := FindBranchVersion(info, versioning.BranchStable.String())
+	if isAcceptable(stableTag) {
+		return stableTag, nil
+	}
+	if compareCurrent && (semver.IsValid(branchTag) || semver.IsValid(stableTag)) {
+		return "", errNoNewerVersionAvailable
 	}
 	return "", errors.New("no release tag available for update")
 }
@@ -359,8 +376,22 @@ func RunDeprecatedVersionUpdateWindow(a fyne.App, restClient rest.Client, curren
 		statusLabel.Show()
 
 		go func() {
-			tag, err := resolveUpdateTagForDeprecatedClient(restClient, a)
+			tag, err := resolveUpdateTagForDeprecatedClient(restClient, a, currentVersion)
 			if err != nil {
+				if errors.Is(err, errNoNewerVersionAvailable) {
+					slog.Warn("No newer release tag available for deprecated client", "current_version", currentVersion)
+					fyne.Do(func() {
+						progressBar.Hide()
+						statusLabel.SetText(lang.LocalizeKey(
+							"update.api_deprecated_no_newer_release",
+							"A newer version has not been published on the server yet. Please try again later or check the releases page.",
+						))
+						releaseBtn.Show()
+						updateBtn.Enable()
+						exitBtn.Enable()
+					})
+					return
+				}
 				slog.Error("Failed to fetch update info for deprecated client", "error", err)
 				openReleasePage()
 				fyne.Do(func() {

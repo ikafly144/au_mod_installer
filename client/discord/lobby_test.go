@@ -36,14 +36,13 @@ func TestLeaveOrphanLobbyWithRetry_SucceedsAfterTransientFailures(t *testing.T) 
 
 	require.Eventually(t, func() bool {
 		mu.Lock()
-		defer mu.Unlock()
-		return len(attempts) == 3
+		count := len(attempts)
+		mu.Unlock()
+		ds.lobbyMu.RLock()
+		_, stillPending := ds.pendingCleanupLobbies[777]
+		ds.lobbyMu.RUnlock()
+		return count == 3 && !stillPending
 	}, time.Second, 5*time.Millisecond)
-
-	ds.lobbyMu.RLock()
-	_, stillPending := ds.pendingCleanupLobbies[777]
-	ds.lobbyMu.RUnlock()
-	assert.False(t, stillPending)
 }
 
 func TestLeaveOrphanLobbyWithRetry_CancelsWhenOwnershipReacquired(t *testing.T) {

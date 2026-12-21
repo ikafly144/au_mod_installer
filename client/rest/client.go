@@ -13,6 +13,7 @@ import (
 )
 
 const (
+	defaultHTTPTimeout      = 30 * time.Second
 	roomVoiceRequestTimeout = 10 * time.Second
 	roomVoiceSSEIdleTimeout = 45 * time.Second
 )
@@ -57,8 +58,16 @@ type clientImpl struct {
 	BaseURL          string
 	UserAgent        string
 	HTTPClient       *http.Client
+	defaultTimeout   time.Duration
 	roomVoiceTimeout time.Duration
 	sseIdleTimeout   time.Duration
+}
+
+func (c *clientImpl) effectiveDefaultTimeout() time.Duration {
+	if c.defaultTimeout > 0 {
+		return c.defaultTimeout
+	}
+	return defaultHTTPTimeout
 }
 
 func (c *clientImpl) effectiveRoomVoiceTimeout() time.Duration {
@@ -93,7 +102,7 @@ func WithHTTPClient(httpClient *http.Client) config {
 func NewClient(baseURL string, configs ...config) *clientImpl {
 	client := &clientImpl{
 		BaseURL:    baseURL,
-		HTTPClient: &http.Client{},
+		HTTPClient: &http.Client{Timeout: defaultHTTPTimeout},
 	}
 	for _, config := range configs {
 		config(client)
@@ -139,7 +148,14 @@ func (c *clientImpl) doWithContextAndHeaders(ctx context.Context, endpoint *rest
 
 func (c *clientImpl) doWithClientContextAndHeaders(ctx context.Context, httpClient *http.Client, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = &http.Client{Timeout: c.effectiveDefaultTimeout()}
+	}
+	if httpClient.Timeout == 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, c.effectiveDefaultTimeout())
+			defer cancel()
+		}
 	}
 	var (
 		rawRequestBody []byte

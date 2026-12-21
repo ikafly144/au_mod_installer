@@ -16,6 +16,7 @@
     "update.error.offline": "オフラインモードのため更新を確認できません。",
     "update.api_deprecated_message": "このバージョンの Mod of Us はサーバーでのサポートが終了しました。\n続行するには最新バージョンへアップデートしてください。",
     "update.api_deprecated_open_release": "自動更新の取得に失敗したため、ブラウザでリリースページを開きました。最新版をダウンロードしてインストールしてください。",
+    "update.api_deprecated_no_newer_release": "サーバーに現在より新しいバージョンがまだ公開されていません。時間をおいて再度お試しいただくか、リリースページを確認してください。",
     "update.open_release_page": "リリースページを開く",
     "common.exit": "終了",
     "settings.check_for_updates": "更新を確認",

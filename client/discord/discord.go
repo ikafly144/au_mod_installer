@@ -176,6 +176,8 @@ type DiscordService struct {
 	sentJoinRequestsMu sync.Mutex
 	sentJoinRequests   map[uint64]time.Time
 
+	// Lock order: lobbyOpMu -> lobbyMu. Async SDK callbacks must never acquire lobbyOpMu.
+	lobbyOpMu                  sync.Mutex
 	lobbyMu                    sync.RWMutex
 	lobbyGen                   uint64
 	activeLobbyID              uint64

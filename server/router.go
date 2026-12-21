@@ -498,6 +498,8 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 			}
 			return
 		}
+		joinPath := combinePath(pathPrefix, mountBasePath, rest.EndpointJoinGame.Route)
+		rs.URL = absoluteURL(ctx, joinPath+"?session_id="+url.QueryEscape(rs.SessionID), trustProxyHeaders)
 		ctx.JSON(http.StatusOK, rs)
 	})
 	api.GET(rest.EndpointJoinGame.Route, func(ctx *gin.Context) {

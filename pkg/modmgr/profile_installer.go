@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -19,6 +20,13 @@ import (
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 	"github.com/ikafly144/au_mod_installer/pkg/progress"
 )
+
+func bundledPathKey(p string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(p)
+	}
+	return p
+}
 
 func fileDestinationPath(file model.ModVersionFile) string {
 	path := file.ExtractPath
@@ -607,7 +615,7 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 	modFileSet := make(map[string]bool, len(meta.ModFiles))
 	for _, mf := range meta.ModFiles {
 		if key, err := validateBundledRelPath(mf); err == nil {
-			modFileSet[key] = true
+			modFileSet[bundledPathKey(key)] = true
 		}
 	}
 
@@ -676,7 +684,7 @@ func syncBundledFiles(profileRoot *os.Root, profileDir string, metaPtr **Profile
 		}
 	}
 	for managedKey := range disabledManaged {
-		if _, keep := desired[managedKey]; keep || modFileSet[managedKey] {
+		if _, keep := desired[managedKey]; keep || modFileSet[bundledPathKey(managedKey)] {
 			continue
 		}
 		removeKeySet[managedKey] = true

@@ -323,6 +323,12 @@ func (c *clientImpl) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, toke
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errReadTimeout := min(idleTimeout, 5*time.Second)
+		timerMu.Lock()
+		if !stopped {
+			idleTimer.Reset(errReadTimeout)
+		}
+		timerMu.Unlock()
 		return mapRoomVoiceError(parseHTTPStatusError(resp.StatusCode, resp.Body))
 	}
 	resetIdle()

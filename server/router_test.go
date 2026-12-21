@@ -226,6 +226,25 @@ func TestRouter_MultiVersion_IsolatedRoomPoolsAndAliases(t *testing.T) {
 	require.Equal(t, http.StatusOK, stagingHTML.Code)
 	assert.Contains(t, stagingHTML.Body.String(), "mod-of-us://join_game/v2/"+v2Rs.SessionID+"?server=http%3A%2F%2Fexample.com%2Fapi%2Fstaging")
 
+	// Updating expiration on v2 and staging preserves mount-scoped absolute URLs.
+	for _, tc := range []struct {
+		mount string
+		want  string
+	}{
+		{"/api/v2", "http://example.com/api/v2/join_game?session_id=" + v2Rs.SessionID},
+		{"/api/staging", "http://example.com/api/staging/join_game?session_id=" + v2Rs.SessionID},
+	} {
+		putRec := httptest.NewRecorder()
+		putURL := tc.mount + "/share_game?session_id=" + v2Rs.SessionID + "&host_key=" + v2Rs.HostKey
+		putReq := httptest.NewRequest(http.MethodPut, putURL, nil)
+		putReq.Host = "example.com"
+		handler.ServeHTTP(putRec, putReq)
+		require.Equal(t, http.StatusOK, putRec.Code, tc.mount)
+		var putRs restcommon.ShareGameResponse
+		require.NoError(t, json.Unmarshal(putRec.Body.Bytes(), &putRs))
+		assert.Equal(t, tc.want, putRs.URL, tc.mount)
+	}
+
 	// room_voice is absent on v1 (404) and shared between v2 and staging.
 	roomKey := strings.Repeat("1234567890abcdef", 4)
 	rvBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
@@ -298,6 +317,7 @@ func TestRouter_DeprecatedSchema(t *testing.T) {
 	assert.Equal(t, "true", htmlRec.Header().Get(restcommon.HeaderDeprecation))
 	assert.Equal(t, "text/html; charset=utf-8", htmlRec.Header().Get("Content-Type"))
 	assert.Contains(t, htmlRec.Body.String(), "最新版をダウンロード")
+	assert.Contains(t, htmlRec.Body.String(), "新しい参加リンク")
 	assert.Contains(t, htmlRec.Body.String(), launcherReleaseURL)
 	assert.NotContains(t, htmlRec.Body.String(), "mod-of-us://join_game/")
 }
@@ -335,6 +355,7 @@ func TestJoinGameHTML(t *testing.T) {
 		html := joinGameHTML("サポートが終了しました。", "", false)
 		assert.Contains(t, html, "サポートが終了しました。")
 		assert.Contains(t, html, "最新版をダウンロード")
+		assert.Contains(t, html, "新しい参加リンク")
 		assert.NotContains(t, html, "window.location.href")
 		assert.Contains(t, html, launcherReleaseURL)
 	})

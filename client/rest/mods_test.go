@@ -3,6 +3,7 @@ package rest
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -380,5 +381,60 @@ func TestClientImpl_APIVersionDeprecatedAndRoomVoiceUnavailable(t *testing.T) {
 	err = client.SubscribeRoomVoiceEvents(context.Background(), roomKey, "tok-1", nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrRoomVoiceUnavailable)
+	assert.ErrorIs(t, err, ErrAPIVersionDeprecated)
+}
+
+func TestClientImpl_StalledErrorBodyTimesOut(t *testing.T) {
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health", "/room_voice/events":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		case "/deprecated":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte(`{"error":"deprecated","code":"api_version_deprecated","deprecated_version":"v1","latest_version":"v2"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer func() {
+		close(release)
+		ts.Close()
+	}()
+
+	client := NewClient(ts.URL, WithHTTPClient(&http.Client{}))
+	client.defaultTimeout = 100 * time.Millisecond
+	client.sseIdleTimeout = 100 * time.Millisecond
+
+	start := time.Now()
+	_, err := client.GetHealthStatus()
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 2*time.Second)
+	var statusErr *HTTPStatusError
+	require.True(t, errors.As(err, &statusErr))
+	assert.Equal(t, http.StatusServiceUnavailable, statusErr.StatusCode)
+
+	roomKey := strings.Repeat("a", 64)
+	start = time.Now()
+	err = client.SubscribeRoomVoiceEvents(context.Background(), roomKey, "tok-1", nil)
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 2*time.Second)
+	statusErr = nil
+	require.True(t, errors.As(err, &statusErr))
+	assert.Equal(t, http.StatusServiceUnavailable, statusErr.StatusCode)
+
+	// Non-stalled 410 api_version_deprecated still parses properly.
+	ep := restcommon.Endpoint{Method: http.MethodGet, Route: "/deprecated"}
+	err = client.do(ep.Compile(nil), nil, nil, 1)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrAPIVersionDeprecated)
 }

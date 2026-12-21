@@ -163,29 +163,53 @@ func TestResolveDependenciesWithExtraRequired(t *testing.T) {
 }
 
 func TestSyncBundledFilesRollsBackOnMetadataSaveFailure(t *testing.T) {
-	profileDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(profileDir, "winhttp.dll"), []byte("bep"), 0644))
-	// Make metadata path a directory so saveProfileMetadata fails.
-	require.NoError(t, os.Mkdir(getProfileMetadataPath(profileDir), 0755))
+	const (
+		relPath  = "BepInEx/plugins/LobbyUtils.dll"
+		dummySHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	)
 
-	root, err := os.OpenRoot(profileDir)
-	require.NoError(t, err)
-	defer root.Close()
+	t.Run("phase1 write-ahead ownership failure prevents DLL creation", func(t *testing.T) {
+		profileDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(profileDir, "winhttp.dll"), []byte("bep"), 0644))
+		// Make metadata path a directory so saveProfileMetadata fails.
+		require.NoError(t, os.Mkdir(getProfileMetadataPath(profileDir), 0755))
 
-	meta := &ProfileMetadata{}
-	data := []byte("lobby-utils-dll")
-	err = syncBundledFiles(root, profileDir, &meta, []BundledFile{
-		{
-			RelPath: "BepInEx/plugins/LobbyUtils.dll",
-			Data:    data,
-			SHA256:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-		},
-	}, nil, aumgr.BinaryType64Bit, "2026.9.29")
-	require.Error(t, err)
+		root, err := os.OpenRoot(profileDir)
+		require.NoError(t, err)
+		defer root.Close()
 
-	_, statErr := os.Stat(filepath.Join(profileDir, "BepInEx", "plugins", "LobbyUtils.dll"))
-	assert.True(t, os.IsNotExist(statErr), "newly created bundled DLL must be rolled back when metadata save fails")
-	assert.Empty(t, meta.BundledFiles)
+		meta := &ProfileMetadata{}
+		err = syncBundledFiles(root, profileDir, &meta, []BundledFile{
+			{RelPath: relPath, Data: []byte("lobby-utils-dll"), SHA256: dummySHA},
+		}, nil, aumgr.BinaryType64Bit, "2026.9.29")
+		require.Error(t, err)
+
+		_, statErr := os.Stat(filepath.Join(profileDir, filepath.FromSlash(relPath)))
+		assert.True(t, os.IsNotExist(statErr), "DLL must not be written when phase 1 ownership save fails")
+		assert.Empty(t, meta.BundledFiles)
+	})
+
+	t.Run("phase3 final metadata save failure rolls back created DLL", func(t *testing.T) {
+		profileDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(profileDir, "winhttp.dll"), []byte("bep"), 0644))
+		// Make metadata path a directory so final saveProfileMetadata fails after DLL write.
+		require.NoError(t, os.Mkdir(getProfileMetadataPath(profileDir), 0755))
+
+		root, err := os.OpenRoot(profileDir)
+		require.NoError(t, err)
+		defer root.Close()
+
+		// Seed write-ahead ownership marker so Phase 1 is skipped and Phase 3 runs.
+		meta := &ProfileMetadata{BundledFiles: map[string]string{relPath: ""}}
+		err = syncBundledFiles(root, profileDir, &meta, []BundledFile{
+			{RelPath: relPath, Data: []byte("lobby-utils-dll"), SHA256: dummySHA},
+		}, nil, aumgr.BinaryType64Bit, "2026.9.29")
+		require.Error(t, err)
+
+		_, statErr := os.Stat(filepath.Join(profileDir, filepath.FromSlash(relPath)))
+		assert.True(t, os.IsNotExist(statErr), "newly created bundled DLL must be rolled back when phase 3 metadata save fails")
+		assert.Equal(t, map[string]string{relPath: ""}, meta.BundledFiles)
+	})
 }
 
 func TestSyncBundledFilesOverwritesUntrackedExistingDLL(t *testing.T) {

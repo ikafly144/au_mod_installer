@@ -81,6 +81,8 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 	}
 
 	doJoin := func() {
+		s.lobbyOpMu.Lock()
+		defer s.lobbyOpMu.Unlock()
 		clearPendingForSecret()
 		lobbyProps, cleanupLobby := discord.PropertiesFromMap(lobbyMeta)
 		defer cleanupLobby()
@@ -241,6 +243,15 @@ func (s *DiscordService) leaveOrphanLobbyWithRetry(lobbyID uint64, secret string
 
 	var attempt func(remaining int, backoff time.Duration)
 	attempt = func(remaining int, backoff time.Duration) {
+		s.lobbyOpMu.Lock()
+		defer s.lobbyOpMu.Unlock()
+		s.lobbyMu.Lock()
+		cur, ok := s.pendingCleanupLobbies[lobbyID]
+		owned := ok && cur.gen == cleanupGen && s.activeLobbyID != lobbyID
+		s.lobbyMu.Unlock()
+		if !owned || !s.IsLoggedIn() {
+			return
+		}
 		s.leaveSDKOrInjectedLobby(lobbyID, func(err error) {
 			if err == nil {
 				s.lobbyMu.Lock()
@@ -261,13 +272,6 @@ func (s *DiscordService) leaveOrphanLobbyWithRetry(lobbyID uint64, secret string
 				return
 			}
 			time.AfterFunc(backoff, func() {
-				s.lobbyMu.Lock()
-				cur, ok := s.pendingCleanupLobbies[lobbyID]
-				owned := ok && cur.gen == cleanupGen && s.activeLobbyID != lobbyID
-				s.lobbyMu.Unlock()
-				if !owned || !s.IsLoggedIn() {
-					return
-				}
 				attempt(remaining-1, backoff*2)
 			})
 		})
@@ -276,6 +280,7 @@ func (s *DiscordService) leaveOrphanLobbyWithRetry(lobbyID uint64, secret string
 }
 
 func (s *DiscordService) LeaveProximityLobby(lobbyID uint64, cb func(err error)) {
+	s.lobbyOpMu.Lock()
 	s.lobbyMu.Lock()
 	if lobbyID == 0 {
 		lobbyID = s.activeLobbyID
@@ -286,6 +291,7 @@ func (s *DiscordService) LeaveProximityLobby(lobbyID uint64, cb func(err error))
 	}
 	if lobbyID == 0 {
 		s.lobbyMu.Unlock()
+		s.lobbyOpMu.Unlock()
 		if cb != nil {
 			cb(nil)
 		}
@@ -310,6 +316,7 @@ func (s *DiscordService) LeaveProximityLobby(lobbyID uint64, cb func(err error))
 			cb(nil)
 		}
 	})
+	s.lobbyOpMu.Unlock()
 }
 
 func (s *DiscordService) ActiveLobbyIDs() []uint64 {

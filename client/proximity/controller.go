@@ -1165,11 +1165,12 @@ func (c *Controller) joinRoomVoiceSessionAsync(roomKey string, clientID, hostCli
 			if state.SessionToken != "" && (c.roomKey != roomKey || c.roomSessionToken != state.SessionToken) {
 				staleToken = state.SessionToken
 			}
-			if c.roomStateGen == gen && c.roomKey == roomKey && c.roomSessionToken == "" && curLocalClientID > 0 && curLocalClientID != clientID {
-				if c.roomJoinNonce == joinNonce {
-					c.roomJoinNonce = ""
-					c.roomJoinNonceClientID = 0
-				}
+			sameRoomClientChanged := c.roomStateGen == gen && c.roomKey == roomKey && c.roomSessionToken == "" && curLocalClientID > 0 && curLocalClientID != clientID
+			if (staleToken != "" || sameRoomClientChanged) && c.roomJoinNonce == joinNonce {
+				c.roomJoinNonce = ""
+				c.roomJoinNonceClientID = 0
+			}
+			if sameRoomClientChanged {
 				c.roomSessionNextAttemptAt = time.Time{}
 				wake = true
 			}
