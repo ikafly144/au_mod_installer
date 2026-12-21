@@ -20,8 +20,15 @@ func EnsureGameDataJunction(profileDir, gamePath string) error {
 	if strings.TrimSpace(gamePath) == "" {
 		return nil
 	}
+	return ensureGameDataJunctionToTarget(profileDir, filepath.Join(gamePath, GameDataDirName))
+}
 
-	src, err := filepath.Abs(filepath.Clean(filepath.Join(gamePath, GameDataDirName)))
+func ensureGameDataJunctionToTarget(profileDir, targetDataDir string) error {
+	if strings.TrimSpace(targetDataDir) == "" {
+		return fmt.Errorf("game data target path is empty")
+	}
+
+	src, err := filepath.Abs(filepath.Clean(targetDataDir))
 	if err != nil {
 		return fmt.Errorf("failed to resolve game data path: %w", err)
 	}
@@ -66,6 +73,30 @@ func EnsureGameDataJunction(profileDir, gamePath string) error {
 	}
 
 	return createJunction(dstPtr, dst, src)
+}
+
+func getGameDataJunctionTarget(profileDir string) (string, bool, error) {
+	dst := filepath.Clean(filepath.Join(profileDir, GameDataDirName))
+	dstPtr, err := windows.UTF16PtrFromString(dst)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid junction path %q: %w", dst, err)
+	}
+
+	attrs, err := windows.GetFileAttributes(dstPtr)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("failed to inspect junction path (%s): %w", dst, err)
+	}
+	if (attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+		return "", false, nil
+	}
+	target, err := readJunctionTarget(dst)
+	if err != nil {
+		return "", false, nil
+	}
+	return target, true, nil
 }
 
 // RemoveGameDataJunction removes <profileDir>\Among Us_Data only when it is an

@@ -50,6 +50,18 @@ public sealed class ProfileIsolationPatcher : BasePatcher
                 return;
             }
 
+            // Capture the active game's data path before mutating Paths.GameRootPath or Paths.GameDataPath.
+            var realGameDataRaw = !string.IsNullOrEmpty(Paths.GameDataPath)
+                ? Paths.GameDataPath
+                : Path.Combine(realGameRootNorm, DefaultGameDataDirName);
+
+            var dataDirName = DefaultGameDataDirName;
+            var detectedName = Path.GetFileName(Path.TrimEndingDirectorySeparator(realGameDataRaw));
+            if (!string.IsNullOrEmpty(detectedName))
+            {
+                dataDirName = detectedName;
+            }
+
             // Preserve the real GameAssembly.dll path before mutating Paths.GameRootPath
             // so BepInEx's DllImportResolver continues to resolve GameAssembly (including MS Store).
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(GameAssemblyEnvVar)))
@@ -83,18 +95,8 @@ public sealed class ProfileIsolationPatcher : BasePatcher
             _profileRootDir = profileRootNorm;
             EnsureCurrentDirectory();
 
-            var dataDirName = DefaultGameDataDirName;
-            if (!string.IsNullOrEmpty(Paths.GameDataPath))
-            {
-                var detectedName = Path.GetFileName(Path.TrimEndingDirectorySeparator(Paths.GameDataPath));
-                if (!string.IsNullOrEmpty(detectedName))
-                {
-                    dataDirName = detectedName;
-                }
-            }
-
             var isolatedDataDir = Path.Combine(profileRootNorm, dataDirName);
-            if (Directory.Exists(isolatedDataDir))
+            if (IsVerifiedGameDataLink(isolatedDataDir, realGameDataRaw, out var skipReason))
             {
                 var gameDataProp = typeof(Paths).GetProperty(nameof(Paths.GameDataPath), BindingFlags.Public | BindingFlags.Static);
                 gameDataProp?.SetValue(null, isolatedDataDir);
@@ -103,7 +105,7 @@ public sealed class ProfileIsolationPatcher : BasePatcher
             }
             else
             {
-                Log.LogWarning($"Isolated {dataDirName} junction not found at {isolatedDataDir}; Application.dataPath redirection will be skipped while GameRootPath and CurrentDirectory remain isolated.");
+                Log.LogWarning($"Skipping GameDataPath / Application.dataPath redirection for {isolatedDataDir} ({skipReason}); GameRootPath and CurrentDirectory remain isolated.");
             }
 
             var executeMethod = typeof(BaseChainloader<BasePlugin>).GetMethod(
@@ -208,4 +210,84 @@ public sealed class ProfileIsolationPatcher : BasePatcher
     }
 
     private static string GetIsolatedDataPathHook(Func<string> orig) => _isolatedDataPath ?? orig();
+
+    private static bool IsVerifiedGameDataLink(string isolatedDataDir, string realGameDataPath, out string skipReason)
+    {
+        skipReason = string.Empty;
+        try
+        {
+            var dirInfo = new DirectoryInfo(isolatedDataDir);
+            if (!dirInfo.Exists)
+            {
+                skipReason = "path does not exist";
+                return false;
+            }
+            if ((dirInfo.Attributes & FileAttributes.ReparsePoint) == 0)
+            {
+                skipReason = "path is a regular directory, not a junction";
+                return false;
+            }
+
+            var linkTarget = dirInfo.LinkTarget;
+            if (string.IsNullOrEmpty(linkTarget))
+            {
+                skipReason = "reparse point has no link target";
+                return false;
+            }
+
+            var resolvedDirect = Path.IsPathRooted(linkTarget)
+                ? linkTarget
+                : Path.GetFullPath(linkTarget, Path.GetDirectoryName(isolatedDataDir) ?? isolatedDataDir);
+            if (!Directory.Exists(resolvedDirect))
+            {
+                skipReason = $"link target '{resolvedDirect}' does not exist";
+                return false;
+            }
+
+            if (string.Equals(NormalizeWindowsPath(resolvedDirect), NormalizeWindowsPath(realGameDataPath), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var finalIsolated = dirInfo.ResolveLinkTarget(returnFinalTarget: true)?.FullName;
+            var expectedFinal = new DirectoryInfo(realGameDataPath).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? realGameDataPath;
+            if (!string.IsNullOrEmpty(finalIsolated) &&
+                Directory.Exists(finalIsolated) &&
+                string.Equals(NormalizeWindowsPath(finalIsolated), NormalizeWindowsPath(expectedFinal), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            skipReason = $"link target '{resolvedDirect}' does not match active game data path '{realGameDataPath}'";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            skipReason = $"failed to verify link target: {ex.Message}";
+            return false;
+        }
+    }
+
+    private static string NormalizeWindowsPath(string path)
+    {
+        var p = path.Trim().Replace('/', '\\');
+        if (p.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            p = @"\\" + p[@"\\?\UNC\".Length..];
+        }
+        else if (p.StartsWith(@"\??\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            p = @"\\" + p[@"\??\UNC\".Length..];
+        }
+        else if (p.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            p = p[@"\\?\".Length..];
+        }
+        else if (p.StartsWith(@"\??\", StringComparison.Ordinal))
+        {
+            p = p[@"\??\".Length..];
+        }
+
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(p)).Replace('/', '\\');
+    }
 }

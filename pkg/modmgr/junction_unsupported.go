@@ -11,3 +11,11 @@ func EnsureGameDataJunction(profileDir, gamePath string) error {
 func RemoveGameDataJunction(profileDir string) error {
 	return nil
 }
+
+func ensureGameDataJunctionToTarget(profileDir, targetDataDir string) error {
+	return nil
+}
+
+func getGameDataJunctionTarget(profileDir string) (string, bool, error) {
+	return "", false, nil
+}

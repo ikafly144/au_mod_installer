@@ -598,6 +598,11 @@ func matchesDependencyConstraint(resolvedDep ModVersion, dep model.ModVersionDep
 	return version.NewConstrainGroupFromString(constraint).Match(resolvedDep.VersionID), dep.VersionID, nil
 }
 
+// NormalizeDependencyType trims and lowercases depType to match dependency resolution semantics.
+func NormalizeDependencyType(depType model.DependencyType) (ModDependencyType, error) {
+	return normalizeDependencyType(depType)
+}
+
 func normalizeDependencyType(depType model.DependencyType) (ModDependencyType, error) {
 	switch strings.ToLower(strings.TrimSpace(string(depType))) {
 	case "", string(ModDependencyTypeRequired):

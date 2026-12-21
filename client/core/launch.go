@@ -83,7 +83,10 @@ func HasBepInExDependency(resolvedVersions []modmgr.ModVersion) bool {
 			return true
 		}
 		for _, dep := range v.Dependencies {
-			if dep.ModID == modmgr.ModIDBepInEx && dep.DependencyType == modmgr.ModDependencyTypeEmbedded {
+			if dep.ModID != modmgr.ModIDBepInEx {
+				continue
+			}
+			if depType, err := modmgr.NormalizeDependencyType(dep.DependencyType); err == nil && depType == modmgr.ModDependencyTypeEmbedded {
 				return true
 			}
 		}

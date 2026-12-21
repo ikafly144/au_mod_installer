@@ -41,6 +41,32 @@ func TestHasBepInExDependency(t *testing.T) {
 	}
 	assert.True(t, HasBepInExDependency(embeddedBep))
 
+	whitespaceEmbeddedBep := []modmgr.ModVersion{
+		{
+			ModVersionDetails: model.ModVersionDetails{
+				ModID:     "mod-with-padded-embedded-bep",
+				VersionID: "1.0.0",
+				Dependencies: []model.ModVersionDependency{
+					{ModID: modmgr.ModIDBepInEx, VersionID: "any", DependencyType: " Embedded "},
+				},
+			},
+		},
+	}
+	assert.True(t, HasBepInExDependency(whitespaceEmbeddedBep))
+
+	upperEmbeddedBep := []modmgr.ModVersion{
+		{
+			ModVersionDetails: model.ModVersionDetails{
+				ModID:     "mod-with-upper-embedded-bep",
+				VersionID: "1.0.0",
+				Dependencies: []model.ModVersionDependency{
+					{ModID: modmgr.ModIDBepInEx, VersionID: "any", DependencyType: "EMBEDDED"},
+				},
+			},
+		},
+	}
+	assert.True(t, HasBepInExDependency(upperEmbeddedBep))
+
 	optionalBep := []modmgr.ModVersion{
 		{
 			ModVersionDetails: model.ModVersionDetails{
@@ -53,6 +79,32 @@ func TestHasBepInExDependency(t *testing.T) {
 		},
 	}
 	assert.False(t, HasBepInExDependency(optionalBep))
+
+	paddedOptionalBep := []modmgr.ModVersion{
+		{
+			ModVersionDetails: model.ModVersionDetails{
+				ModID:     "mod-with-padded-optional-bep",
+				VersionID: "1.0.0",
+				Dependencies: []model.ModVersionDependency{
+					{ModID: modmgr.ModIDBepInEx, VersionID: "any", DependencyType: " Optional "},
+				},
+			},
+		},
+	}
+	assert.False(t, HasBepInExDependency(paddedOptionalBep))
+
+	emptyDepTypeBep := []modmgr.ModVersion{
+		{
+			ModVersionDetails: model.ModVersionDetails{
+				ModID:     "mod-with-empty-bep",
+				VersionID: "1.0.0",
+				Dependencies: []model.ModVersionDependency{
+					{ModID: modmgr.ModIDBepInEx, VersionID: "any", DependencyType: ""},
+				},
+			},
+		},
+	}
+	assert.False(t, HasBepInExDependency(emptyDepTypeBep))
 }
 
 func TestBundledFilesForProfile(t *testing.T) {
