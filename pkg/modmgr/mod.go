@@ -23,7 +23,13 @@ const (
 	ModTypeModPack ModType = "modpack"
 )
 
-const FeatureDirectJoin = "direct_join"
+const (
+	ModIDLobbyUtils = "lobby-utils"
+	ModIDBepInEx    = "bepinex"
+
+	FeatureDirectJoin     = "direct_join"
+	FeatureProximityVoice = "proximity_voice"
+)
 
 func (mt ModType) IsVisible() bool {
 	switch mt {

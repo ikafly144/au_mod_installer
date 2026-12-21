@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -24,7 +23,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/common/versioning"
 )
 
-var defaultServer = "https://modofus.sabafly.net/api/v1"
+var defaultServer = "https://modofus.sabafly.net/api/v2"
 
 func isMainAppRunning() bool {
 	pd, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
@@ -79,10 +78,16 @@ func main() {
 		serverURL = defaultServer
 	}
 
-	currentVersion := readCurrentVersion()
+	targetExe := resolveTargetPath(targetFlag)
+	currentVersion, readErr := readClientVersion(targetExe)
+	if readErr != nil {
+		slog.Warn("Failed to read client build info; will attempt update if available", "path", targetExe, "error", readErr)
+	} else if versioning.IsDevLauncherVersion(currentVersion) {
+		slog.Info("Client build is development or unversioned; skipping automatic update", "path", targetExe)
+	}
 
 	// If not in offline or local mode, and main app is not running, perform update check without confirmation
-	if !offlineFlag && localMode == "" && !isMainAppRunning() {
+	if !offlineFlag && localMode == "" && !isMainAppRunning() && (readErr != nil || !versioning.IsDevLauncherVersion(currentVersion)) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
@@ -92,7 +97,7 @@ func main() {
 			slog.Warn("Failed to check for updates on startup", "error", err)
 		} else if info != nil {
 			tag := versioning.FindBranchVersion(info, branch.String())
-			if tag != "" && shouldPerformUpdate(currentVersion, tag) {
+			if shouldUpdateClient(currentVersion, readErr, tag) {
 				slog.Info("Update available on startup, downloading and installing with /passive without confirmation", "target", tag, "current", currentVersion)
 				msiPath, err := versioning.DownloadUpdate(ctx, tag)
 				if err != nil {
@@ -139,22 +144,28 @@ func readUpdateBranchPreference() string {
 	return "stable"
 }
 
-func shouldPerformUpdate(currentVersion, targetVersion string) bool {
+func shouldUpdateClient(currentVersion string, readErr error, targetVersion string) bool {
 	if targetVersion == "" {
 		return false
 	}
-	if currentVersion == "" || currentVersion == "unknown" || semver.Build(currentVersion) != "" || semver.Prerelease(currentVersion) != "" {
+	if readErr != nil {
+		return true
+	}
+	return shouldPerformUpdate(currentVersion, targetVersion)
+}
+
+func shouldPerformUpdate(currentVersion, targetVersion string) bool {
+	if targetVersion == "" || versioning.IsDevLauncherVersion(currentVersion) {
+		return false
+	}
+	if semver.Build(currentVersion) != "" || semver.Prerelease(currentVersion) != "" {
 		return currentVersion != targetVersion
 	}
 	return semver.Compare(targetVersion, currentVersion) > 0
 }
 
-func readCurrentVersion() string {
-	info, ok := debug.ReadBuildInfo()
-	if ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
-		return info.Main.Version
-	}
-	return ""
+func readClientVersion(targetPath string) (string, error) {
+	return versioning.ReadBinaryVersion(targetPath)
 }
 
 func resolveTargetPath(targetFlag string) string {
@@ -162,8 +173,10 @@ func resolveTargetPath(targetFlag string) string {
 	if err != nil {
 		execPath = os.Args[0]
 	}
-	dir := filepath.Dir(execPath)
+	return resolveTargetPathInDir(filepath.Dir(execPath), targetFlag)
+}
 
+func resolveTargetPathInDir(dir, targetFlag string) string {
 	if targetFlag != "" {
 		if filepath.IsAbs(targetFlag) {
 			return targetFlag
@@ -172,12 +185,20 @@ func resolveTargetPath(targetFlag string) string {
 		if _, err := os.Stat(relPath); err == nil {
 			return relPath
 		}
+		if absPath, err := filepath.Abs(targetFlag); err == nil {
+			if _, statErr := os.Stat(absPath); statErr == nil {
+				return absPath
+			}
+		}
 		return targetFlag
 	}
 
 	mainExe := filepath.Join(dir, "Mod of Us.exe")
 	if _, err := os.Stat(mainExe); os.IsNotExist(err) {
-		mainExe = filepath.Join(dir, "client.exe")
+		clientExe := filepath.Join(dir, "client.exe")
+		if _, clientErr := os.Stat(clientExe); clientErr == nil {
+			return clientExe
+		}
 	}
 	return mainExe
 }

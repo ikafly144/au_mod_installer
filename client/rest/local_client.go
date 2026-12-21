@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"log/slog"
@@ -151,4 +152,24 @@ func (f *FileClient) UpdateSharedGameExpiration(sessionID, hostKey string) (*res
 
 func (f *FileClient) GetJoinGameDownload(sessionID string) (*rest.JoinGameDownloadResponse, error) {
 	return nil, fmt.Errorf("local mode: join game download not available")
+}
+
+func (f *FileClient) JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) UpdateRoomVoiceSession(token string, req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) LeaveRoomVoiceSession(roomKey, token string) error {
+	return ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) SetRoomVoiceState(token string, req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceSessionResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(rest.RoomVoiceEvent)) error {
+	return ErrRoomVoiceUnavailable
 }

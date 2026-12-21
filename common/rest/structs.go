@@ -3,10 +3,18 @@ package rest
 import "time"
 
 const (
-	JoinGameErrorInvalidSession  = "invalid_session"
-	JoinGameErrorSessionNotFound = "session_not_found"
-	JoinGameErrorSessionExpired  = "session_expired"
+	JoinGameErrorInvalidSession   = "invalid_session"
+	JoinGameErrorSessionNotFound  = "session_not_found"
+	JoinGameErrorSessionExpired   = "session_expired"
+	ErrorCodeAPIVersionDeprecated = "api_version_deprecated"
 )
+
+type APIErrorResponse struct {
+	Error             string `json:"error"`
+	Code              string `json:"code,omitempty"`
+	DeprecatedVersion string `json:"deprecated_version,omitempty"`
+	LatestVersion     string `json:"latest_version,omitempty"`
+}
 
 type HealthStatus struct {
 	Status string `json:"status"`
@@ -22,12 +30,13 @@ type BranchInfo struct {
 }
 
 type RoomInfo struct {
-	LobbyCode      string `json:"lobby_code,omitempty"`
-	ServerIP       string `json:"server_ip,omitempty"`
-	ServerPort     uint16 `json:"server_port,omitzero"`
-	MatchMakerIp   string `json:"match_maker_ip,omitempty"`
-	MatchMakerPort uint16 `json:"match_maker_port,omitzero"`
-	GameVersion    string `json:"game_version,omitempty"`
+	LobbyCode       string `json:"lobby_code,omitempty"`
+	ServerIP        string `json:"server_ip,omitempty"`
+	ServerPort      uint16 `json:"server_port,omitzero"`
+	MatchMakerIp    string `json:"match_maker_ip,omitempty"`
+	MatchMakerPort  uint16 `json:"match_maker_port,omitzero"`
+	GameVersion     string `json:"game_version,omitempty"`
+	LauncherVersion string `json:"launcher_version,omitempty"`
 }
 
 type ShareGameRequest struct {
@@ -43,8 +52,40 @@ type ShareGameResponse struct {
 }
 
 type JoinGameDownloadResponse struct {
-	SessionID string    `json:"session_id"`
-	Aupack    []byte    `json:"aupack"`
-	Room      RoomInfo  `json:"room"`
-	ExpiresAt time.Time `json:"expires_at"`
+	SessionID    string    `json:"session_id"`
+	Aupack       []byte    `json:"aupack"`
+	Room         RoomInfo  `json:"room"`
+	VoiceEnabled bool      `json:"voice_enabled,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+type RoomVoiceSessionRequest struct {
+	RoomKey      string `json:"room_key"`
+	ClientID     int    `json:"client_id"`
+	HostClientID int    `json:"host_client_id"`
+	JoinNonce    string `json:"join_nonce,omitempty"`
+}
+
+type RoomVoiceSessionResponse struct {
+	RoomKey          string    `json:"room_key"`
+	SessionToken     string    `json:"session_token,omitempty"`
+	Enabled          bool      `json:"enabled"`
+	EffectiveHostID  int       `json:"effective_host_id"`
+	IsAuthorizedHost bool      `json:"is_authorized_host"`
+	Version          uint64    `json:"version"`
+	ExpiresAt        time.Time `json:"expires_at,omitzero"`
+}
+
+type SetRoomVoiceStateRequest struct {
+	RoomKey string `json:"room_key"`
+	Enabled bool   `json:"enabled"`
+}
+
+type RoomVoiceEvent struct {
+	RoomKey          string    `json:"room_key"`
+	Enabled          bool      `json:"enabled"`
+	EffectiveHostID  int       `json:"effective_host_id"`
+	IsAuthorizedHost bool      `json:"is_authorized_host"`
+	Version          uint64    `json:"version"`
+	ExpiresAt        time.Time `json:"expires_at,omitzero"`
 }

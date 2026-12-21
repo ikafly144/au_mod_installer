@@ -3,10 +3,9 @@ package core
 import (
 	"compress/zlib"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,17 +25,23 @@ import (
 	sdk "github.com/ikafly144/discord_social_sdk"
 
 	"github.com/ikafly144/au_mod_installer/client/discord"
+	"github.com/ikafly144/au_mod_installer/client/proximity"
 	"github.com/ikafly144/au_mod_installer/client/rest"
 	commonrest "github.com/ikafly144/au_mod_installer/common/rest"
+	"github.com/ikafly144/au_mod_installer/common/versioning"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
+	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 	"github.com/ikafly144/au_mod_installer/pkg/profile"
 	"github.com/ikafly144/au_mod_installer/pkg/progress"
 )
 
 const (
-	ProfileVersion                 = "v1"
+	ProfileVersionV1               = "v1"
+	ProfileVersionV2               = "v2"
+	ProfileVersion                 = ProfileVersionV2
 	ProfileArchiveDownloadTimeout  = 30 * time.Second
 	ProfileArchiveDownloadMaxBytes = int64(64 << 20)
+	maxSharedProfileURIJSONBytes   = int64(1 << 20)
 )
 
 type App struct {
@@ -49,16 +53,22 @@ type App struct {
 	EpicApi            *aumgr.EpicApi
 
 	DiscordService *discord.DiscordService
+	Proximity      *proximity.Controller
 
 	// Running profile state
+	ipcDispatchMu      sync.Mutex
 	runningProfileMu   sync.Mutex
 	runningProfileID   uuid.UUID
 	launchingProfileID uuid.UUID
 	launchingProfile   bool
 	runningDirectJoin  bool
+	runningProximity   bool
 	runningGamePID     int
 	runningStartedAt   time.Time
 	lobbyPollStop      func()
+	lobbyPollGen       uint64
+	proximityIPCStop   context.CancelFunc
+	proximityIPCGen    uint64
 	lobbyInfo          *IPCLobbyInfo
 
 	// Callbacks for state changes
@@ -79,6 +89,67 @@ type SharedRoomLink struct {
 	HostKey   string
 	ExpiresAt time.Time
 	InFlight  bool
+}
+
+const (
+	discordMinJoinSecretLen = 2
+	discordMaxJoinSecretLen = 128
+)
+
+// MatchesLobby reports whether this cached share link matches the running host lobby
+// and profile without touching disk.
+func (s SharedRoomLink) MatchesLobby(lobby *IPCLobbyInfo, profileID uuid.UUID) bool {
+	if lobby == nil || !lobby.IsConnected || profileID == uuid.Nil() {
+		return false
+	}
+	if lobby.IsHost != nil && !*lobby.IsHost {
+		return false
+	}
+	code := strings.ToUpper(strings.TrimSpace(lobby.LobbyCode))
+	ip := strings.TrimSpace(lobby.ServerIP)
+	if code == "" || ip == "" || lobby.ServerPort <= 0 {
+		return false
+	}
+	prefix := code + "|" + ip + "|" + fmt.Sprint(lobby.ServerPort) + "|"
+	suffix := "|" + profileID.String()
+	return strings.HasPrefix(s.RoomKey, prefix) && strings.HasSuffix(s.RoomKey, suffix)
+}
+
+func (a *App) activeJoinableShareForLobby(profileID uuid.UUID, lobby *IPCLobbyInfo, now time.Time) (SharedRoomLink, bool) {
+	if lobby == nil || !lobby.IsConnected || lobby.GameState != "Joined" {
+		return SharedRoomLink{}, false
+	}
+	if lobby.MaxPlayers <= 0 || lobby.JoinedPlayers <= 0 {
+		return SharedRoomLink{}, false
+	}
+	share := a.GetSharedRoom()
+	urlStr := strings.TrimSpace(share.URL)
+	if urlStr == "" || !share.ExpiresAt.After(now) {
+		return SharedRoomLink{}, false
+	}
+	if !share.MatchesLobby(lobby, profileID) {
+		return SharedRoomLink{}, false
+	}
+	if len(urlStr) < discordMinJoinSecretLen || len(urlStr) > discordMaxJoinSecretLen {
+		slog.Warn("Shared room URL length outside Discord join secret bounds", "length", len(urlStr))
+		return SharedRoomLink{}, false
+	}
+	share.URL = urlStr
+	return share, true
+}
+
+// HasActiveJoinableShare reports whether the local user is currently hosting an
+// actively shared lobby that can accept Discord invites and join requests.
+func (a *App) HasActiveJoinableShare() bool {
+	a.runningProfileMu.Lock()
+	profileID := a.runningProfileID
+	lobby := a.lobbyInfo
+	a.runningProfileMu.Unlock()
+	if profileID == uuid.Nil() {
+		return false
+	}
+	_, ok := a.activeJoinableShareForLobby(profileID, lobby, time.Now())
+	return ok
 }
 
 func (a *App) GetSharedRoom() SharedRoomLink {
@@ -180,7 +251,7 @@ func (a *App) HeartbeatRoomShareAsync() {
 }
 
 func RoomKeyForCache(room commonrest.RoomInfo, profileID uuid.UUID) string {
-	return strings.ToUpper(strings.TrimSpace(room.LobbyCode)) + "|" + strings.TrimSpace(room.ServerIP) + "|" + fmt.Sprint(room.ServerPort) + "|" + strings.TrimSpace(room.GameVersion) + "|" + profileID.String()
+	return strings.ToUpper(strings.TrimSpace(room.LobbyCode)) + "|" + strings.TrimSpace(room.ServerIP) + "|" + fmt.Sprint(room.ServerPort) + "|" + strings.TrimSpace(room.GameVersion) + "|" + strings.TrimSpace(room.LauncherVersion) + "|" + profileID.String()
 }
 
 func (a *App) GetLobbyInfo() *IPCLobbyInfo {
@@ -202,6 +273,10 @@ func (a *App) StartActivityPolling(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+func (a *App) RefreshRichPresence() {
+	go a.updateRichPresence()
 }
 
 func (a *App) updateRichPresence() {
@@ -255,20 +330,23 @@ func (a *App) updateRichPresence() {
 		} else {
 			act.SetState(lang.LocalizeKey("discord.status.in_lobby", "In Lobby")) // TODO: More detailed state based on GameState?
 		}
+		share, canAcceptJoin := a.activeJoinableShareForLobby(profileID, lobby, time.Now())
 		if lobby.MaxPlayers > 0 && lobby.JoinedPlayers > 0 {
-			p := sdk.NewActivityParty()
-			p.SetId(strings.ToLower(lobby.GameState) + "/" + hex.EncodeToString(new(sha256.Sum256([]byte(lobby.MatchMakerIp + ":" + strconv.Itoa(lobby.MatchMakerPort) + "@" + lobby.LobbyCode)))[:]))
-			p.SetMaxSize(int32(lobby.MaxPlayers))
-			p.SetCurrentSize(int32(lobby.JoinedPlayers))
-			if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
-				p.SetPrivacy(sdk.ActivityPartyPrivacyPublic)
-			} else {
-				p.SetPrivacy(sdk.ActivityPartyPrivacyPrivate)
+			lobbyHash := discord.ComputeLobbyHashHex(lobby.MatchMakerIp, lobby.MatchMakerPort, lobby.ServerIP, lobby.ServerPort, lobby.LobbyCode)
+			if partyID := discord.FormatPartyID(lobby.GameState, lobbyHash, canAcceptJoin); partyID != "" {
+				p := sdk.NewActivityParty()
+				p.SetId(partyID)
+				p.SetMaxSize(int32(lobby.MaxPlayers))
+				p.SetCurrentSize(int32(lobby.JoinedPlayers))
+				if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
+					p.SetPrivacy(sdk.ActivityPartyPrivacyPublic)
+				} else {
+					p.SetPrivacy(sdk.ActivityPartyPrivacyPrivate)
+				}
+				act.SetParty(p)
 			}
-			act.SetParty(p)
 		}
-		share := a.GetSharedRoom()
-		if lobby.GameState == "Joined" && share.URL != "" && share.ExpiresAt.After(time.Now()) {
+		if canAcceptJoin {
 			secrets := sdk.NewActivitySecrets()
 			secrets.SetJoin(share.URL)
 			act.SetSecrets(secrets)
@@ -318,7 +396,145 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 		DiscordService:     activityService,
 	}
 
+	if activityService != nil {
+		a.Proximity = proximity.NewController(activityService, activityService.Voice())
+		a.Proximity.SetRoomVoiceBackend(restRoomVoiceBackend{client: restClient})
+		a.Proximity.SetLauncherVersion(version)
+		activityService.AddNoAudioInputCallback(func(inputDetected bool) {
+			if a.Proximity != nil {
+				a.Proximity.SetNoAudioInputWarning(!inputDetected)
+			}
+		})
+		activityService.AddLogoutCallback(func() {
+			if a.Proximity != nil {
+				a.Proximity.OnDiscordLoggedOut()
+			}
+		})
+	}
+
 	return a, nil
+}
+
+type restRoomVoiceBackend struct {
+	client rest.Client
+}
+
+func mapProximityRoomVoiceError(err error) error {
+	switch {
+	case errors.Is(err, rest.ErrRoomVoiceInsecureTransport):
+		slog.Warn("Room voice signaling disabled because server URL uses non-HTTPS external HTTP", "error", err)
+		return proximity.ErrRoomVoiceUnavailable
+	case errors.Is(err, rest.ErrRoomVoiceUnavailable):
+		return proximity.ErrRoomVoiceUnavailable
+	case errors.Is(err, rest.ErrRoomVoiceUnauthorized):
+		return proximity.ErrRoomVoiceUnauthorized
+	case errors.Is(err, rest.ErrRoomVoiceForbidden):
+		return proximity.ErrRoomVoiceForbidden
+	case errors.Is(err, rest.ErrRoomVoiceConflict):
+		return proximity.ErrRoomVoiceConflict
+	case errors.Is(err, rest.ErrRoomVoiceRateLimited):
+		return proximity.ErrRoomVoiceRateLimited
+	default:
+		return err
+	}
+}
+
+func roomVoiceStateFromResponse(roomKey string, rs *commonrest.RoomVoiceSessionResponse) proximity.RoomVoiceState {
+	if rs == nil {
+		return proximity.RoomVoiceState{RoomKey: roomKey}
+	}
+	return proximity.RoomVoiceState{
+		RoomKey:          rs.RoomKey,
+		SessionToken:     rs.SessionToken,
+		Enabled:          rs.Enabled,
+		EffectiveHostID:  rs.EffectiveHostID,
+		IsAuthorizedHost: rs.IsAuthorizedHost,
+		Version:          rs.Version,
+		ExpiresAt:        rs.ExpiresAt,
+	}
+}
+
+func (b restRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int, joinNonce string) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.JoinRoomVoiceSession(commonrest.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     clientID,
+		HostClientID: hostClientID,
+		JoinNonce:    joinNonce,
+	})
+	if err != nil {
+		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
+	}
+	return roomVoiceStateFromResponse(roomKey, rs), nil
+}
+
+func (b restRoomVoiceBackend) UpdateRoomVoiceSession(roomKey, token string, clientID, hostClientID int) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.UpdateRoomVoiceSession(token, commonrest.RoomVoiceSessionRequest{
+		RoomKey:      roomKey,
+		ClientID:     clientID,
+		HostClientID: hostClientID,
+	})
+	if err != nil {
+		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
+	}
+	return roomVoiceStateFromResponse(roomKey, rs), nil
+}
+
+func (b restRoomVoiceBackend) LeaveRoomVoiceSession(roomKey, token string) error {
+	if b.client == nil {
+		return proximity.ErrRoomVoiceUnavailable
+	}
+	return mapProximityRoomVoiceError(b.client.LeaveRoomVoiceSession(roomKey, token))
+}
+
+func (b restRoomVoiceBackend) SetRoomVoiceState(roomKey, token string, enabled bool) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.SetRoomVoiceState(token, commonrest.SetRoomVoiceStateRequest{
+		RoomKey: roomKey,
+		Enabled: enabled,
+	})
+	if err != nil {
+		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
+	}
+	if rs == nil {
+		return proximity.RoomVoiceState{RoomKey: roomKey, Enabled: enabled}, nil
+	}
+	return roomVoiceStateFromResponse(roomKey, rs), nil
+}
+
+func (b restRoomVoiceBackend) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(proximity.RoomVoiceState)) error {
+	if b.client == nil {
+		return proximity.ErrRoomVoiceUnavailable
+	}
+	err := b.client.SubscribeRoomVoiceEvents(ctx, roomKey, token, func(ev commonrest.RoomVoiceEvent) {
+		if onEvent == nil {
+			return
+		}
+		onEvent(proximity.RoomVoiceState{
+			RoomKey:          ev.RoomKey,
+			Enabled:          ev.Enabled,
+			EffectiveHostID:  ev.EffectiveHostID,
+			IsAuthorizedHost: ev.IsAuthorizedHost,
+			Version:          ev.Version,
+			ExpiresAt:        ev.ExpiresAt,
+		})
+	})
+	return mapProximityRoomVoiceError(err)
+}
+
+func (a *App) Close() {
+	a.StopLobbyPolling()
+	a.StopProximityIPC()
+	if a.Proximity != nil {
+		a.Proximity.Close()
+	}
 }
 
 func (a *App) DetectGamePath() (string, error) {
@@ -342,24 +558,42 @@ func (a *App) HandleSharedProfile(uri string) (*profile.SharedProfile, error) {
 	if uri, ok = strings.CutPrefix(uri, "mod-of-us://profile/"); !ok {
 		return nil, fmt.Errorf("invalid profile URI")
 	}
-	if uri, ok = strings.CutPrefix(uri, ProfileVersion+"/"); !ok {
+	version, encoded, ok := strings.Cut(uri, "/")
+	if !ok || encoded == "" {
 		return nil, fmt.Errorf("invalid profile version")
 	}
+	if version != ProfileVersionV1 && version != ProfileVersionV2 {
+		return nil, fmt.Errorf("unsupported profile version: %s", version)
+	}
 
-	reader, err := zlib.NewReader(base64.NewDecoder(base64.RawURLEncoding, strings.NewReader(uri)))
+	reader, err := zlib.NewReader(base64.NewDecoder(base64.RawURLEncoding, strings.NewReader(encoded)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode profile data: %w", err)
 	}
 	defer reader.Close()
 
-	var prof profile.SharedProfile
-	if err := json.UnmarshalRead(reader, &prof); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(reader, maxSharedProfileURIJSONBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read profile JSON: %w", err)
+	}
+	if int64(len(raw)) > maxSharedProfileURIJSONBytes {
+		return nil, fmt.Errorf("profile data is too large")
+	}
+
+	var prof *profile.SharedProfile
+	switch version {
+	case ProfileVersionV2:
+		prof, err = profile.DecodeSharedProfileV2(raw)
+	case ProfileVersionV1:
+		prof, err = profile.DecodeSharedProfileV1(raw)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("failed to decode profile JSON: %w", err)
 	}
 
 	// Reset ID to avoid collision if it's a known one, but maybe better to let user decide?
 	// For now, let's keep it but user should confirm import.
-	return &prof, nil
+	return prof, nil
 }
 
 func (a *App) HandleSharedProfileArchive(reader io.ReaderAt, size int64) (*profile.SharedProfile, []byte, error) {
@@ -387,21 +621,31 @@ func (a *App) HandleSharedProfileArchiveFile(path string) (*profile.SharedProfil
 
 func (a *App) ExportProfile(prof profile.Profile) (string, error) {
 	builder := &strings.Builder{}
-	writer := zlib.NewWriter(base64.NewEncoder(base64.RawURLEncoding, builder))
-	defer writer.Close()
+	b64 := base64.NewEncoder(base64.RawURLEncoding, builder)
+	writer := zlib.NewWriter(b64)
 
-	if err := json.MarshalWrite(writer, prof.MakeShared()); err != nil {
+	shared := prof.MakeShared()
+	shared.LauncherVersion = versioning.NormalizeLauncherVersion(a.Version)
+	if err := json.MarshalWrite(writer, shared); err != nil {
+		_ = writer.Close()
+		_ = b64.Close()
 		return "", err
 	}
-	if err := writer.Flush(); err != nil {
+	if err := writer.Close(); err != nil {
+		_ = b64.Close()
+		return "", err
+	}
+	if err := b64.Close(); err != nil {
 		return "", err
 	}
 
-	return "mod-of-us://profile/" + ProfileVersion + "/" + builder.String(), nil
+	return "mod-of-us://profile/" + ProfileVersionV2 + "/" + builder.String(), nil
 }
 
 func (a *App) ExportProfileArchive(prof profile.Profile, iconPNG []byte) ([]byte, error) {
-	return profile.EncodeSharedArchive(prof.MakeShared(), iconPNG)
+	shared := prof.MakeShared()
+	shared.LauncherVersion = versioning.NormalizeLauncherVersion(a.Version)
+	return profile.EncodeSharedArchive(shared, iconPNG)
 }
 
 func (a *App) DownloadArchiveURLToTempFile(archiveURL string, progressListener progress.Progress) (string, error) {
@@ -488,13 +732,19 @@ func (a *App) HandleJoinGameDownload(sessionID string, serverBase string) (*prof
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	launcherVer := versioning.NormalizeLauncherVersion(rs.Room.LauncherVersion)
+	if launcherVer == "" {
+		launcherVer = versioning.NormalizeLauncherVersion(shared.LauncherVersion)
+	}
 	joinInfo := &LaunchJoinInfo{
-		LobbyCode:      rs.Room.LobbyCode,
-		ServerIP:       rs.Room.ServerIP,
-		ServerPort:     rs.Room.ServerPort,
-		MatchMakerIp:   rs.Room.MatchMakerIp,
-		MatchMakerPort: rs.Room.MatchMakerPort,
-		GameVersion:    rs.Room.GameVersion,
+		LobbyCode:       rs.Room.LobbyCode,
+		ServerIP:        rs.Room.ServerIP,
+		ServerPort:      rs.Room.ServerPort,
+		MatchMakerIp:    rs.Room.MatchMakerIp,
+		MatchMakerPort:  rs.Room.MatchMakerPort,
+		GameVersion:     rs.Room.GameVersion,
+		LauncherVersion: launcherVer,
+		VoiceEnabled:    rs.VoiceEnabled,
 	}
 	return shared, iconPNG, joinInfo, nil
 }
@@ -539,9 +789,13 @@ func (a *App) ImportSharedProfile(shared *profile.SharedProfile, iconPNG []byte)
 		prof.PlayDurationNS = p.PlayDurationNS
 		prof.LastLaunchedAt = p.LastLaunchedAt
 	}
+	prof.SetFeatures(shared.Features)
 
 	// Fetch mod version infos
 	for modID, versionID := range shared.ModVersions {
+		if modID == modmgr.ModIDLobbyUtils {
+			continue
+		}
 		info, err := a.Rest.GetModVersion(modID, versionID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch mod version info for %s:%s: %w", modID, versionID, err)
@@ -560,7 +814,13 @@ func (a *App) ImportSharedProfile(shared *profile.SharedProfile, iconPNG []byte)
 	return &prof, nil
 }
 
+const (
+	JoinGameVersionV1 = "v1"
+	JoinGameVersionV2 = "v2"
+)
+
 type JoinGameLink struct {
+	Version    string
 	SessionID  string
 	ServerBase string
 	ErrorType  string
@@ -576,10 +836,10 @@ func (a *App) ParseJoinGameURI(uri string) (*JoinGameLink, error) {
 		return nil, fmt.Errorf("invalid join game URI")
 	}
 	path := strings.TrimPrefix(parsed.Path, "/")
-	if !strings.HasPrefix(path, "v1/") {
+	version, sessionID, ok := strings.Cut(path, "/")
+	if !ok || sessionID == "" || (version != JoinGameVersionV1 && version != JoinGameVersionV2) {
 		return nil, fmt.Errorf("unsupported join game URI version")
 	}
-	sessionID := strings.TrimPrefix(path, "v1/")
 	values := parsed.Query()
 	serverBase := strings.TrimSpace(values.Get("server"))
 	if serverBase == "" {
@@ -589,6 +849,7 @@ func (a *App) ParseJoinGameURI(uri string) (*JoinGameLink, error) {
 		return nil, fmt.Errorf("invalid join game URI server")
 	}
 	return &JoinGameLink{
+		Version:    version,
 		SessionID:  sessionID,
 		ServerBase: serverBase,
 		ErrorType:  strings.TrimSpace(values.Get("error_type")),

@@ -2,18 +2,86 @@ package rest
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/ikafly144/au_mod_installer/common/rest"
 )
 
+const (
+	defaultHTTPTimeout      = 30 * time.Second
+	roomVoiceRequestTimeout = 10 * time.Second
+	roomVoiceSSEIdleTimeout = 45 * time.Second
+)
+
+type HTTPStatusError struct {
+	StatusCode    int
+	Code          string
+	Message       string
+	LatestVersion string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("request failed with status code %d", e.StatusCode)
+}
+
+func (e *HTTPStatusError) Unwrap() error {
+	if e != nil && e.StatusCode == http.StatusGone && e.Code == rest.ErrorCodeAPIVersionDeprecated {
+		return ErrAPIVersionDeprecated
+	}
+	return nil
+}
+
+func parseHTTPStatusError(statusCode int, body io.Reader) *HTTPStatusError {
+	statusErr := &HTTPStatusError{StatusCode: statusCode}
+	if body == nil {
+		return statusErr
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil || len(raw) == 0 {
+		return statusErr
+	}
+	var payload rest.APIErrorResponse
+	if err := json.Unmarshal(raw, &payload); err == nil {
+		statusErr.Code = payload.Code
+		statusErr.Message = payload.Error
+		statusErr.LatestVersion = payload.LatestVersion
+	}
+	return statusErr
+}
+
 type clientImpl struct {
-	BaseURL    string
-	UserAgent  string
-	HTTPClient *http.Client
+	BaseURL          string
+	UserAgent        string
+	HTTPClient       *http.Client
+	defaultTimeout   time.Duration
+	roomVoiceTimeout time.Duration
+	sseIdleTimeout   time.Duration
+}
+
+func (c *clientImpl) effectiveDefaultTimeout() time.Duration {
+	if c.defaultTimeout > 0 {
+		return c.defaultTimeout
+	}
+	return defaultHTTPTimeout
+}
+
+func (c *clientImpl) effectiveRoomVoiceTimeout() time.Duration {
+	if c.roomVoiceTimeout > 0 {
+		return c.roomVoiceTimeout
+	}
+	return roomVoiceRequestTimeout
+}
+
+func (c *clientImpl) effectiveSSEIdleTimeout() time.Duration {
+	if c.sseIdleTimeout > 0 {
+		return c.sseIdleTimeout
+	}
+	return roomVoiceSSEIdleTimeout
 }
 
 type encodedRequestBody struct {
@@ -34,7 +102,7 @@ func WithHTTPClient(httpClient *http.Client) config {
 func NewClient(baseURL string, configs ...config) *clientImpl {
 	client := &clientImpl{
 		BaseURL:    baseURL,
-		HTTPClient: &http.Client{},
+		HTTPClient: &http.Client{Timeout: defaultHTTPTimeout},
 	}
 	for _, config := range configs {
 		config(client)
@@ -47,6 +115,48 @@ func (c *clientImpl) ServerBaseURL() string {
 }
 
 func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
+	return c.doWithContext(context.Background(), endpoint, rqBody, rsBody, tries)
+}
+
+func (c *clientImpl) roomVoiceHTTPClient(streaming bool) *http.Client {
+	var cp http.Client
+	if c.HTTPClient != nil {
+		cp = *c.HTTPClient
+	}
+	if streaming && cp.Timeout > 0 {
+		cp.Timeout = 0
+	}
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return ErrRoomVoiceInsecureTransport
+	}
+	return &cp
+}
+
+func (c *clientImpl) doRoomVoiceWithHeaders(timeout time.Duration, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, headers, rqBody, rsBody)
+}
+
+func (c *clientImpl) doWithContext(ctx context.Context, endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
+	return c.doWithContextAndHeaders(ctx, endpoint, nil, rqBody, rsBody)
+}
+
+func (c *clientImpl) doWithContextAndHeaders(ctx context.Context, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
+	return c.doWithClientContextAndHeaders(ctx, c.HTTPClient, endpoint, headers, rqBody, rsBody)
+}
+
+func (c *clientImpl) doWithClientContextAndHeaders(ctx context.Context, httpClient *http.Client, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: c.effectiveDefaultTimeout()}
+	}
+	if httpClient.Timeout == 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, c.effectiveDefaultTimeout())
+			defer cancel()
+		}
+	}
 	var (
 		rawRequestBody []byte
 		err            error
@@ -73,7 +183,7 @@ func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any,
 		}
 	}
 
-	rq, err := http.NewRequest(endpoint.Endpoint.Method, c.BaseURL+endpoint.URL, bytes.NewReader(rawRequestBody))
+	rq, err := http.NewRequestWithContext(ctx, endpoint.Endpoint.Method, c.BaseURL+endpoint.URL, bytes.NewReader(rawRequestBody))
 	if err != nil {
 		return err
 	}
@@ -82,15 +192,20 @@ func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any,
 	if contentType != "" {
 		rq.Header.Set("Content-Type", contentType)
 	}
+	for k, v := range headers {
+		if v != "" {
+			rq.Header.Set(k, v)
+		}
+	}
 
-	resp, err := c.HTTPClient.Do(rq)
+	resp, err := httpClient.Do(rq)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("request failed with status code %d", resp.StatusCode)
+		return parseHTTPStatusError(resp.StatusCode, resp.Body)
 	}
 	if rsBody != nil {
 		switch v := rsBody.(type) {

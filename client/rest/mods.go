@@ -1,10 +1,21 @@
 package rest
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
+	"net/http"
+	"net/netip"
 	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ikafly144/au_mod_installer/common/rest"
 	"github.com/ikafly144/au_mod_installer/common/rest/model"
@@ -109,6 +120,11 @@ func (c *clientImpl) ShareGame(aupack []byte, room rest.RoomInfo) (*rest.ShareGa
 			return nil, err
 		}
 	}
+	if room.LauncherVersion != "" {
+		if err := writer.WriteField("launcher_version", room.LauncherVersion); err != nil {
+			return nil, err
+		}
+	}
 	if err := writer.Close(); err != nil {
 		return nil, err
 	}
@@ -151,4 +167,212 @@ func (c *clientImpl) GetJoinGameDownload(sessionID string) (*rest.JoinGameDownlo
 		return nil, err
 	}
 	return &rs, nil
+}
+
+func mapRoomVoiceError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusUnauthorized:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceUnauthorized, err)
+		case http.StatusForbidden:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceForbidden, err)
+		case http.StatusConflict:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceConflict, err)
+		case http.StatusTooManyRequests:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceRateLimited, err)
+		case http.StatusNotFound, http.StatusGone:
+			return fmt.Errorf("%w: %w", ErrRoomVoiceUnavailable, err)
+		}
+	}
+	return err
+}
+
+func validateRoomVoiceURL(rawBaseURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawBaseURL))
+	if err != nil || u.Host == "" {
+		return ErrRoomVoiceInsecureTransport
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" {
+			return nil
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+			return nil
+		}
+		return ErrRoomVoiceInsecureTransport
+	default:
+		return ErrRoomVoiceInsecureTransport
+	}
+}
+
+func (c *clientImpl) JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return nil, err
+	}
+	var rs rest.RoomVoiceSessionResponse
+	if err := c.doRoomVoiceWithHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointJoinRoomVoiceSession.Compile(nil), nil, req, &rs); err != nil {
+		return nil, mapRoomVoiceError(err)
+	}
+	return &rs, nil
+}
+
+func (c *clientImpl) UpdateRoomVoiceSession(token string, req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return nil, err
+	}
+	var rs rest.RoomVoiceSessionResponse
+	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
+	if err := c.doRoomVoiceWithHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointUpdateRoomVoiceSession.Compile(nil), headers, req, &rs); err != nil {
+		return nil, mapRoomVoiceError(err)
+	}
+	return &rs, nil
+}
+
+func (c *clientImpl) LeaveRoomVoiceSession(roomKey, token string) error {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return err
+	}
+	values := make(url.Values)
+	values.Set("room_key", roomKey)
+	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
+	if err := c.doRoomVoiceWithHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointLeaveRoomVoiceSession.Compile(values), headers, nil, nil); err != nil {
+		return mapRoomVoiceError(err)
+	}
+	return nil
+}
+
+func (c *clientImpl) SetRoomVoiceState(token string, req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceSessionResponse, error) {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return nil, err
+	}
+	var rs rest.RoomVoiceSessionResponse
+	headers := map[string]string{rest.HeaderRoomVoiceToken: token}
+	if err := c.doRoomVoiceWithHeaders(c.effectiveRoomVoiceTimeout(), rest.EndpointSetRoomVoiceState.Compile(nil), headers, req, &rs); err != nil {
+		return nil, mapRoomVoiceError(err)
+	}
+	return &rs, nil
+}
+
+func (c *clientImpl) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(rest.RoomVoiceEvent)) error {
+	if err := validateRoomVoiceURL(c.BaseURL); err != nil {
+		return err
+	}
+	values := make(url.Values)
+	values.Set("room_key", roomKey)
+	endpoint := rest.EndpointRoomVoiceEvents.Compile(values)
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
+	rq, err := http.NewRequestWithContext(streamCtx, endpoint.Endpoint.Method, c.BaseURL+endpoint.URL, nil)
+	if err != nil {
+		return err
+	}
+	rq.Header.Set("User-Agent", c.UserAgent)
+	rq.Header.Set("Accept", "text/event-stream")
+	rq.Header.Set("Cache-Control", "no-cache")
+	if token != "" {
+		rq.Header.Set(rest.HeaderRoomVoiceToken, token)
+	}
+
+	httpClient := c.roomVoiceHTTPClient(true)
+
+	idleTimeout := c.effectiveSSEIdleTimeout()
+	var idleTimedOut atomic.Bool
+	var timerMu sync.Mutex
+	stopped := false
+	idleTimer := time.AfterFunc(idleTimeout, func() {
+		timerMu.Lock()
+		if stopped {
+			timerMu.Unlock()
+			return
+		}
+		timerMu.Unlock()
+		idleTimedOut.Store(true)
+		cancelStream()
+	})
+	resetIdle := func() {
+		timerMu.Lock()
+		if !stopped {
+			idleTimer.Reset(idleTimeout)
+		}
+		timerMu.Unlock()
+	}
+	defer func() {
+		timerMu.Lock()
+		stopped = true
+		idleTimer.Stop()
+		timerMu.Unlock()
+	}()
+
+	resp, err := httpClient.Do(rq)
+	if err != nil {
+		if idleTimedOut.Load() {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errReadTimeout := min(idleTimeout, 5*time.Second)
+		timerMu.Lock()
+		if !stopped {
+			idleTimer.Reset(errReadTimeout)
+		}
+		timerMu.Unlock()
+		return mapRoomVoiceError(parseHTTPStatusError(resp.StatusCode, resp.Body))
+	}
+	resetIdle()
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 4096), 64*1024)
+
+	var eventName string
+	var dataLines []string
+	for scanner.Scan() {
+		resetIdle()
+		line := scanner.Text()
+		if line == "" {
+			if len(dataLines) > 0 && (eventName == "" || eventName == "state") {
+				payload := strings.Join(dataLines, "\n")
+				var ev rest.RoomVoiceEvent
+				if err := json.Unmarshal([]byte(payload), &ev); err == nil && onEvent != nil {
+					onEvent(ev)
+				}
+			}
+			eventName = ""
+			dataLines = nil
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "event:"); ok {
+			eventName = strings.TrimSpace(after)
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLines = append(dataLines, strings.TrimPrefix(after, " "))
+		}
+	}
+
+	if idleTimedOut.Load() {
+		return context.DeadlineExceeded
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return io.EOF
 }

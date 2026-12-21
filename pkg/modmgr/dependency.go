@@ -24,6 +24,13 @@ type VersionProvider interface {
 // but backtracking to older versions if conflicts arise.
 // When multiple MODs require the same dependency, it merges constraints to find a version that satisfies all.
 func ResolveDependencies(initialMods []ModVersion, provider VersionProvider) (map[string]ModVersion, error) {
+	return ResolveDependenciesWithExtraRequired(initialMods, nil, provider)
+}
+
+// ResolveDependenciesWithExtraRequired behaves like ResolveDependencies while also
+// requiring every dependency in extraRequired (merging constraints with initialMods
+// and any transitive dependencies).
+func ResolveDependenciesWithExtraRequired(initialMods []ModVersion, extraRequired []model.ModVersionDependency, provider VersionProvider) (map[string]ModVersion, error) {
 	resolved := make(map[string]ModVersion)
 	lockedModIDs := make(map[string]bool)
 	for _, m := range initialMods {
@@ -33,6 +40,28 @@ func ResolveDependencies(initialMods []ModVersion, provider VersionProvider) (ma
 
 	// Collect all required dependencies and their constraints first
 	allDeps := collectAllRequiredDependencies(initialMods, resolved)
+	normalizedExtras := make([]model.ModVersionDependency, 0, len(extraRequired))
+	for _, dep := range extraRequired {
+		dep.ModID = strings.TrimSpace(dep.ModID)
+		if dep.ModID == "" {
+			continue
+		}
+		dep.DependencyType = ModDependencyTypeRequired
+		normalizedExtras = append(normalizedExtras, dep)
+		if existing, alreadyResolved := resolved[dep.ModID]; alreadyResolved {
+			if err := checkDependencyConstraint(existing, dep, provider); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if allDeps[dep.ModID] == nil {
+			allDeps[dep.ModID] = &dependencyConstraints{
+				modID:       dep.ModID,
+				constraints: []model.ModVersionDependency{},
+			}
+		}
+		allDeps[dep.ModID].constraints = append(allDeps[dep.ModID].constraints, dep)
+	}
 
 	// Resolve dependencies with merged constraints
 	if err := resolveDependenciesWithConstraints(resolved, allDeps, lockedModIDs, map[string][]model.ModVersionDependency{}, provider); err != nil {
@@ -42,6 +71,24 @@ func ResolveDependencies(initialMods []ModVersion, provider VersionProvider) (ma
 	// Final validation
 	if err := validateResolvedDependencies(resolved, provider, nil); err != nil {
 		return nil, err
+	}
+
+	if len(normalizedExtras) > 0 {
+		embeddedProviders, err := collectEmbeddedProviders(resolved)
+		if err != nil {
+			return nil, err
+		}
+		for _, dep := range normalizedExtras {
+			resolvedDep, found := resolved[dep.ModID]
+			if !found && len(embeddedProviders[dep.ModID]) == 0 {
+				return nil, fmt.Errorf("required dependency not resolved: %s", dep.ModID)
+			}
+			if found {
+				if err := checkDependencyConstraint(resolvedDep, dep, provider); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 
 	return resolved, nil

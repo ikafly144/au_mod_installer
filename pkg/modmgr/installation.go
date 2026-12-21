@@ -23,6 +23,9 @@ func DownloadMods(cacheDir string, modVersions []ModVersion, binaryType aumgr.Bi
 	if err := os.MkdirAll(cacheDir, 0755); err != nil {
 		return fmt.Errorf("failed to create cache directory: %w", err)
 	}
+	if len(modVersions) == 0 {
+		return nil
+	}
 
 	totalDownloadCount := func() int {
 		count := 0

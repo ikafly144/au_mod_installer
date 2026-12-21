@@ -6,18 +6,33 @@ import (
 	"strings"
 )
 
+const (
+	HeaderRoomVoiceToken   = "X-Room-Voice-Token"
+	HeaderDeprecation      = "Deprecation"
+	HeaderAPILatestVersion = "X-API-Latest-Version"
+
+	APIVersionV1     = "v1"
+	APIVersionV2     = "v2"
+	APIVersionLatest = APIVersionV2
+)
+
 var (
-	EndpointHealth              = NewEndpoint("GET", "/health")
-	EndpointGetModList          = NewEndpoint("GET", "/mods")
-	EndpointGetModDetail        = NewEndpoint("GET", "/mod/:mod_id")
-	EndpointGetModThumbnail     = NewEndpoint("GET", "/mod/:mod_id/thumbnail")
-	EndpointGetModVersionList   = NewEndpoint("GET", "/mod/:mod_id/versions")
-	EndpointGetModVersionDetail = NewEndpoint("GET", "/mod/:mod_id/version/:version_id")
-	EndpointShareGame           = NewEndpoint("POST", "/share_game")
-	EndpointUpdateShareGame     = NewEndpoint("PUT", "/share_game")
-	EndpointDeleteShareGame     = NewEndpoint("DELETE", "/share_game")
-	EndpointJoinGame            = NewEndpoint("GET", "/join_game")
-	EndpointGetVersionInfo      = NewEndpoint("GET", "/version_info")
+	EndpointHealth                 = NewEndpoint("GET", "/health")
+	EndpointGetModList             = NewEndpoint("GET", "/mods")
+	EndpointGetModDetail           = NewEndpoint("GET", "/mod/:mod_id")
+	EndpointGetModThumbnail        = NewEndpoint("GET", "/mod/:mod_id/thumbnail")
+	EndpointGetModVersionList      = NewEndpoint("GET", "/mod/:mod_id/versions")
+	EndpointGetModVersionDetail    = NewEndpoint("GET", "/mod/:mod_id/version/:version_id")
+	EndpointShareGame              = NewEndpoint("POST", "/share_game")
+	EndpointUpdateShareGame        = NewEndpoint("PUT", "/share_game")
+	EndpointDeleteShareGame        = NewEndpoint("DELETE", "/share_game")
+	EndpointJoinGame               = NewEndpoint("GET", "/join_game")
+	EndpointJoinRoomVoiceSession   = NewEndpoint("POST", "/room_voice/sessions")
+	EndpointUpdateRoomVoiceSession = NewEndpoint("PUT", "/room_voice/sessions")
+	EndpointLeaveRoomVoiceSession  = NewEndpoint("DELETE", "/room_voice/sessions")
+	EndpointSetRoomVoiceState      = NewEndpoint("PUT", "/room_voice/state")
+	EndpointRoomVoiceEvents        = NewEndpoint("GET", "/room_voice/events")
+	EndpointGetVersionInfo         = NewEndpoint("GET", "/version_info")
 )
 
 func NewEndpoint(method, path string) *Endpoint {

@@ -3,8 +3,8 @@ package service
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -29,6 +29,7 @@ var (
 type sharedGameSession struct {
 	SessionID string
 	HostKey   string
+	Pool      RoomPool
 	IP        string
 	Aupack    []byte
 	Room      restcommon.RoomInfo
@@ -41,12 +42,23 @@ type ipRateState struct {
 	Count       int
 }
 
+type shareGameDedupeKey struct {
+	Pool            RoomPool
+	IP              string
+	AupackSHA256    [sha256.Size]byte
+	LobbyCode       string
+	MatchMakerIP    string
+	MatchMakerPort  uint16
+	GameVersion     string
+	LauncherVersion string
+}
+
 type shareGameManager struct {
 	mu             sync.Mutex
 	sessions       map[string]*sharedGameSession
 	sessionByIP    map[string]string
 	rateByIP       map[string]*ipRateState
-	dedupeByIPRoom map[string]*sharedGameSession
+	dedupeByIPRoom map[shareGameDedupeKey]*sharedGameSession
 }
 
 func newShareGameManager() *shareGameManager {
@@ -54,11 +66,11 @@ func newShareGameManager() *shareGameManager {
 		sessions:       make(map[string]*sharedGameSession),
 		sessionByIP:    make(map[string]string),
 		rateByIP:       make(map[string]*ipRateState),
-		dedupeByIPRoom: make(map[string]*sharedGameSession),
+		dedupeByIPRoom: make(map[shareGameDedupeKey]*sharedGameSession),
 	}
 }
 
-func (m *shareGameManager) create(ip string, req restcommon.ShareGameRequest) (*restcommon.ShareGameResponse, error) {
+func (m *shareGameManager) create(pool RoomPool, ip string, req restcommon.ShareGameRequest) (*restcommon.ShareGameResponse, error) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -68,7 +80,7 @@ func (m *shareGameManager) create(ip string, req restcommon.ShareGameRequest) (*
 		return nil, err
 	}
 
-	roomKey := dedupeRoomKey(ip, req.Aupack, req.Room)
+	roomKey := dedupeRoomKey(pool, ip, req.Aupack, req.Room)
 	if cached, ok := m.dedupeByIPRoom[roomKey]; ok && cached.ExpiresAt.After(now) {
 		return &restcommon.ShareGameResponse{
 			URL:       "/join_game?session_id=" + cached.SessionID,
@@ -94,6 +106,7 @@ func (m *shareGameManager) create(ip string, req restcommon.ShareGameRequest) (*
 	s := &sharedGameSession{
 		SessionID: sessionID,
 		HostKey:   hostKey,
+		Pool:      pool,
 		IP:        ip,
 		Aupack:    append([]byte(nil), req.Aupack...),
 		Room:      req.Room,
@@ -112,14 +125,14 @@ func (m *shareGameManager) create(ip string, req restcommon.ShareGameRequest) (*
 	}, nil
 }
 
-func (m *shareGameManager) getDownload(sessionID string) (*restcommon.JoinGameDownloadResponse, error) {
+func (m *shareGameManager) getDownload(pool RoomPool, sessionID string) (*restcommon.JoinGameDownloadResponse, error) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 
 	s, ok := m.sessions[sessionID]
-	if !ok {
+	if !ok || s.Pool != pool {
 		return nil, ErrShareGameNotFound
 	}
 	if now.After(s.ExpiresAt) {
@@ -134,13 +147,13 @@ func (m *shareGameManager) getDownload(sessionID string) (*restcommon.JoinGameDo
 	}, nil
 }
 
-func (m *shareGameManager) getSessionMeta(sessionID string) (*sharedGameSession, error) {
+func (m *shareGameManager) getSessionMeta(pool RoomPool, sessionID string) (*sharedGameSession, error) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 	s, ok := m.sessions[sessionID]
-	if !ok {
+	if !ok || s.Pool != pool {
 		return nil, ErrShareGameNotFound
 	}
 	if now.After(s.ExpiresAt) {
@@ -152,34 +165,34 @@ func (m *shareGameManager) getSessionMeta(sessionID string) (*sharedGameSession,
 	return &cp, nil
 }
 
-func (m *shareGameManager) delete(sessionID, hostKey string) error {
+func (m *shareGameManager) delete(pool RoomPool, sessionID, hostKey string) error {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 
 	s, ok := m.sessions[sessionID]
-	if !ok {
+	if !ok || s.Pool != pool {
 		return ErrShareGameNotFound
 	}
-	if s.HostKey != hostKey {
+	if subtle.ConstantTimeCompare([]byte(s.HostKey), []byte(hostKey)) != 1 {
 		return ErrShareGameUnauthorized
 	}
 	m.deleteSessionLocked(sessionID)
 	return nil
 }
 
-func (m *shareGameManager) updateExpiration(sessionID, hostKey string) (*restcommon.ShareGameResponse, error) {
+func (m *shareGameManager) updateExpiration(pool RoomPool, sessionID, hostKey string) (*restcommon.ShareGameResponse, error) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 
 	s, ok := m.sessions[sessionID]
-	if !ok {
+	if !ok || s.Pool != pool {
 		return nil, ErrShareGameNotFound
 	}
-	if s.HostKey != hostKey {
+	if subtle.ConstantTimeCompare([]byte(s.HostKey), []byte(hostKey)) != 1 {
 		return nil, ErrShareGameUnauthorized
 	}
 
@@ -215,6 +228,11 @@ func (m *shareGameManager) cleanupLocked(now time.Time) {
 			m.deleteSessionLocked(id)
 		}
 	}
+	for ip, state := range m.rateByIP {
+		if now.Sub(state.WindowStart) >= shareGameRateWindow {
+			delete(m.rateByIP, ip)
+		}
+	}
 }
 
 func (m *shareGameManager) deleteSessionLocked(sessionID string) {
@@ -226,15 +244,23 @@ func (m *shareGameManager) deleteSessionLocked(sessionID string) {
 	if current, ok := m.sessionByIP[s.IP]; ok && current == sessionID {
 		delete(m.sessionByIP, s.IP)
 	}
-	roomKey := dedupeRoomKey(s.IP, s.Aupack, s.Room)
+	roomKey := dedupeRoomKey(s.Pool, s.IP, s.Aupack, s.Room)
 	if current, ok := m.dedupeByIPRoom[roomKey]; ok && current.SessionID == sessionID {
 		delete(m.dedupeByIPRoom, roomKey)
 	}
 }
 
-func dedupeRoomKey(ip string, aupack []byte, room restcommon.RoomInfo) string {
-	sum := sha256.Sum256(aupack)
-	return fmt.Sprintf("%s|%s|%s|%s|%d|%s", ip, hex.EncodeToString(sum[:]), room.LobbyCode, room.MatchMakerIp, room.MatchMakerPort, room.GameVersion)
+func dedupeRoomKey(pool RoomPool, ip string, aupack []byte, room restcommon.RoomInfo) shareGameDedupeKey {
+	return shareGameDedupeKey{
+		Pool:            pool,
+		IP:              ip,
+		AupackSHA256:    sha256.Sum256(aupack),
+		LobbyCode:       room.LobbyCode,
+		MatchMakerIP:    room.MatchMakerIp,
+		MatchMakerPort:  room.MatchMakerPort,
+		GameVersion:     room.GameVersion,
+		LauncherVersion: room.LauncherVersion,
+	}
 }
 
 func randomURLToken(size int) (string, error) {

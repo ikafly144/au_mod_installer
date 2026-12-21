@@ -16,6 +16,8 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/client/core"
 	"github.com/ikafly144/au_mod_installer/client/discord"
+	"github.com/ikafly144/au_mod_installer/client/hotkey"
+	"github.com/ikafly144/au_mod_installer/client/proximity"
 	"github.com/ikafly144/au_mod_installer/client/rest"
 	"github.com/ikafly144/au_mod_installer/pkg/profile"
 )
@@ -26,6 +28,7 @@ type Config struct {
 	rest            rest.Client
 	activityService *discord.DiscordService
 	initial         bool
+	proximitySim    bool
 }
 
 func WithRestClient(c rest.Client) func(*Config) {
@@ -43,6 +46,12 @@ func WithActivityService(a *discord.DiscordService) func(*Config) {
 func WithInitial(initial bool) func(*Config) {
 	return func(cfg *Config) {
 		cfg.initial = initial
+	}
+}
+
+func WithProximitySim(sim bool) func(*Config) {
+	return func(cfg *Config) {
+		cfg.proximitySim = sim
 	}
 }
 
@@ -66,16 +75,17 @@ func NewState(w fyne.Window, version string, options ...Option) (*State, error) 
 
 	var s State
 	s = State{
-		Version:          version,
-		IsInitial:        cfg.initial,
-		Window:           w,
-		Core:             app,
-		SelectedGamePath: binding.NewString(),
-		DetectedGamePath: detectedPath,
-		CanLaunch:        binding.NewBool(),
-		CanInstall:       binding.NewBool(),
-		InstallSelect:    widget.NewSelect([]string{}, s.selectLauncher),
-		ErrorText:        widget.NewRichTextFromMarkdown(""),
+		Version:             version,
+		IsInitial:           cfg.initial,
+		ProximitySimEnabled: cfg.proximitySim,
+		Window:              w,
+		Core:                app,
+		SelectedGamePath:    binding.NewString(),
+		DetectedGamePath:    detectedPath,
+		CanLaunch:           binding.NewBool(),
+		CanInstall:          binding.NewBool(),
+		InstallSelect:       widget.NewSelect([]string{}, s.selectLauncher),
+		ErrorText:           widget.NewRichTextFromMarkdown(""),
 
 		ModInstalledInfo: widget.NewLabel(lang.LocalizeKey("installer.select_install_path", "Please select the installation path.")),
 		Rest:             app.Rest,
@@ -149,6 +159,16 @@ type State struct {
 	Rest           rest.Client
 	ProfileManager *profile.Manager
 
+	HotkeyManager       *hotkey.Manager
+	VoiceSim            *proximity.Simulator
+	ProximitySimEnabled bool
+	voiceCleanupMu      sync.Mutex
+	voiceCleanups       []func()
+	voiceTestStopMu     sync.Mutex
+	voiceTestStoppers   []func()
+	voicePrefsChangedMu sync.Mutex
+	voicePrefsChanged   []func(VoicePreferences)
+
 	ModInstalledInfo *widget.Label
 	InstallSelect    *widget.Select
 	ErrorText        *widget.RichText
@@ -190,6 +210,56 @@ func (s *State) AddOnGameExitedListener(listener func(uuid.UUID)) {
 	s.gameExitedMu.Lock()
 	s.onGameExitedListeners = append(s.onGameExitedListeners, listener)
 	s.gameExitedMu.Unlock()
+}
+
+// RegisterVoiceCleanup registers a callback invoked during ShutdownVoiceSubsystem.
+func (s *State) RegisterVoiceCleanup(fn func()) {
+	if fn == nil {
+		return
+	}
+	s.voiceCleanupMu.Lock()
+	s.voiceCleanups = append(s.voiceCleanups, fn)
+	s.voiceCleanupMu.Unlock()
+}
+
+// RegisterVoicePrefsChanged registers a listener invoked when persisted voice preferences change outside settings.
+func (s *State) RegisterVoicePrefsChanged(fn func(VoicePreferences)) {
+	if fn == nil {
+		return
+	}
+	s.voicePrefsChangedMu.Lock()
+	s.voicePrefsChanged = append(s.voicePrefsChanged, fn)
+	s.voicePrefsChangedMu.Unlock()
+}
+
+// NotifyVoicePrefsChanged notifies registered listeners about updated voice preferences.
+func (s *State) NotifyVoicePrefsChanged(vp VoicePreferences) {
+	s.voicePrefsChangedMu.Lock()
+	cbs := append([]func(VoicePreferences){}, s.voicePrefsChanged...)
+	s.voicePrefsChangedMu.Unlock()
+	for _, fn := range cbs {
+		fn(vp)
+	}
+}
+
+// RegisterVoiceTestStopper registers a callback invoked when voice settings leave view or hide to tray.
+func (s *State) RegisterVoiceTestStopper(fn func()) {
+	if fn == nil {
+		return
+	}
+	s.voiceTestStopMu.Lock()
+	s.voiceTestStoppers = append(s.voiceTestStoppers, fn)
+	s.voiceTestStopMu.Unlock()
+}
+
+// StopVoiceTests stops any active device tests without affecting active Discord voice calls.
+func (s *State) StopVoiceTests() {
+	s.voiceTestStopMu.Lock()
+	stoppers := append([]func(){}, s.voiceTestStoppers...)
+	s.voiceTestStopMu.Unlock()
+	for _, fn := range stoppers {
+		fn()
+	}
 }
 
 func (s *State) ModInstallDir() string {

@@ -129,6 +129,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			settingsItem,
 		)
 		tabs.OnSelected = func(item *container.TabItem) {
+			if item != settingsItem {
+				state.StopVoiceTests()
+			}
 			switch item {
 			case repoItem:
 				loadRepoOnce.Do(func() {
@@ -218,8 +221,10 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	state.InitVoiceSubsystem(ctx)
 	onClosed := func() {
 		state.SetWindowVisible(false)
+		state.ShutdownVoiceSubsystem()
 		if state.CloseIPC != nil {
 			state.CloseIPC()
 		}
@@ -239,6 +244,7 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		resident := fyne.CurrentApp().Preferences().BoolWithFallback("tray_resident", true)
 		gameRunning := state.Core != nil && state.Core.IsAnyProfileBusy()
 		if resident || gameRunning {
+			state.StopVoiceTests()
 			uicommon.SaveMainWindowSize(w)
 			w.Hide()
 			state.SetWindowVisible(false)

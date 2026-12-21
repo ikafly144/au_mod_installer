@@ -6,15 +6,39 @@ import (
 	"github.com/ikafly144/au_mod_installer/server/repository"
 )
 
+type RoomPool string
+
+const (
+	RoomPoolV1 RoomPool = "v1"
+	RoomPoolV2 RoomPool = "v2"
+)
+
 type ModService struct {
 	repo      repository.ModRepository
 	shareGame *shareGameManager
+	roomVoice *roomVoiceManager
 }
 
 func NewModService(repo repository.ModRepository) *ModService {
+	rv := newRoomVoiceManager()
+	rv.startReaper()
 	return &ModService{
 		repo:      repo,
 		shareGame: newShareGameManager(),
+		roomVoice: rv,
+	}
+}
+
+func normalizeRoomPool(pool RoomPool) RoomPool {
+	if pool == RoomPoolV1 {
+		return RoomPoolV1
+	}
+	return RoomPoolV2
+}
+
+func (s *ModService) Close() {
+	if s.roomVoice != nil {
+		s.roomVoice.close()
 	}
 }
 
@@ -40,27 +64,62 @@ func (s *ModService) GetModVersionDetails(modID, versionID string) (*model.ModVe
 	return s.repo.GetModVersionDetails(modID, versionID)
 }
 
-func (s *ModService) CreateSharedGame(ip string, req restcommon.ShareGameRequest) (*restcommon.ShareGameResponse, error) {
-	return s.shareGame.create(ip, req)
+func (s *ModService) CreateSharedGame(pool RoomPool, ip string, req restcommon.ShareGameRequest) (*restcommon.ShareGameResponse, error) {
+	return s.shareGame.create(normalizeRoomPool(pool), ip, req)
 }
 
-func (s *ModService) DeleteSharedGame(sessionID, hostKey string) error {
-	return s.shareGame.delete(sessionID, hostKey)
+func (s *ModService) DeleteSharedGame(pool RoomPool, sessionID, hostKey string) error {
+	return s.shareGame.delete(normalizeRoomPool(pool), sessionID, hostKey)
 }
 
-func (s *ModService) UpdateSharedGameExpiration(sessionID, hostKey string) (*restcommon.ShareGameResponse, error) {
-	return s.shareGame.updateExpiration(sessionID, hostKey)
+func (s *ModService) UpdateSharedGameExpiration(pool RoomPool, sessionID, hostKey string) (*restcommon.ShareGameResponse, error) {
+	return s.shareGame.updateExpiration(normalizeRoomPool(pool), sessionID, hostKey)
 }
 
-func (s *ModService) GetJoinGameDownload(sessionID string) (*restcommon.JoinGameDownloadResponse, error) {
-	return s.shareGame.getDownload(sessionID)
+func (s *ModService) GetJoinGameDownload(pool RoomPool, sessionID string) (*restcommon.JoinGameDownloadResponse, error) {
+	p := normalizeRoomPool(pool)
+	rs, err := s.shareGame.getDownload(p, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if rs != nil && p == RoomPoolV2 && s.roomVoice != nil {
+		roomKey := restcommon.ComputeRoomVoiceKey(
+			rs.Room.MatchMakerIp,
+			int(rs.Room.MatchMakerPort),
+			rs.Room.ServerIP,
+			int(rs.Room.ServerPort),
+			rs.Room.LobbyCode,
+		)
+		rs.VoiceEnabled = s.roomVoice.isRoomEnabled(roomKey)
+	}
+	return rs, nil
 }
 
-func (s *ModService) GetJoinGameMeta(sessionID string) (*restcommon.RoomInfo, error) {
-	session, err := s.shareGame.getSessionMeta(sessionID)
+func (s *ModService) GetJoinGameMeta(pool RoomPool, sessionID string) (*restcommon.RoomInfo, error) {
+	session, err := s.shareGame.getSessionMeta(normalizeRoomPool(pool), sessionID)
 	if err != nil {
 		return nil, err
 	}
 	room := session.Room
 	return &room, nil
+}
+
+func (s *ModService) JoinRoomVoiceSession(ip string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return s.roomVoice.joinSession(ip, req)
+}
+
+func (s *ModService) UpdateRoomVoiceSession(ip, token string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return s.roomVoice.updateSession(ip, token, req)
+}
+
+func (s *ModService) LeaveRoomVoiceSession(roomKey, token string) error {
+	return s.roomVoice.leaveSession(roomKey, token)
+}
+
+func (s *ModService) SetRoomVoiceState(ip, token string, req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return s.roomVoice.setState(ip, token, req)
+}
+
+func (s *ModService) SubscribeRoomVoiceEvents(roomKey, token string) (*RoomVoiceSubscription, error) {
+	return s.roomVoice.subscribeEvents(roomKey, token)
 }

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -8,7 +9,9 @@ import (
 
 	"uuid"
 
+	"github.com/ikafly144/au_mod_installer/client/proximity"
 	commonrest "github.com/ikafly144/au_mod_installer/common/rest"
+	"github.com/ikafly144/au_mod_installer/common/versioning"
 	"github.com/ikafly144/au_mod_installer/pkg/aumgr"
 	"github.com/ikafly144/au_mod_installer/pkg/modmgr"
 	"github.com/ikafly144/au_mod_installer/pkg/profile"
@@ -30,6 +33,12 @@ func (a *App) SetRunningDirectJoin(enabled bool) {
 	a.runningProfileMu.Unlock()
 }
 
+func (a *App) SetRunningProximityVoice(enabled bool) {
+	a.runningProfileMu.Lock()
+	a.runningProximity = enabled
+	a.runningProfileMu.Unlock()
+}
+
 func (a *App) SetRunningPlayStartedAt(t time.Time) {
 	a.runningProfileMu.Lock()
 	a.runningStartedAt = t
@@ -42,6 +51,7 @@ func (a *App) OnGameStartedInternal(profileID uuid.UUID, pid int) {
 	a.runningProfileID = profileID
 	a.runningGamePID = pid
 	directJoin := a.runningDirectJoin
+	proxVoice := a.runningProximity
 	isRunning := a.runningProfileID == profileID && a.runningGamePID > 0
 	a.runningProfileMu.Unlock()
 
@@ -49,19 +59,31 @@ func (a *App) OnGameStartedInternal(profileID uuid.UUID, pid int) {
 		a.OnGameStarted(profileID, pid)
 	}
 
-	if !directJoin || pid <= 0 || !a.IsLobbyInfoAvailable() {
+	if pid <= 0 || !a.IsLobbyInfoAvailable() {
 		return
 	}
-	a.StartLobbyPolling(pid)
+	if directJoin || proxVoice {
+		a.StartLobbyPolling(pid)
+	}
+	if a.Proximity != nil && (proxVoice || directJoin) {
+		a.StartProximityIPCStream(pid)
+	}
 }
 
 func (a *App) OnGameExitedInternal(profileID uuid.UUID) {
 	a.StopLobbyPolling()
+	a.StopProximityIPC()
+	a.ipcDispatchMu.Lock()
+	if a.Proximity != nil {
+		a.Proximity.OnGameExited()
+	}
+	a.ipcDispatchMu.Unlock()
 	a.runningProfileMu.Lock()
 	wasRunning := a.runningProfileID == profileID && a.runningGamePID > 0
 	a.runningProfileID = uuid.Nil()
 	a.runningGamePID = 0
 	a.runningDirectJoin = false
+	a.runningProximity = false
 	a.runningStartedAt = time.Time{}
 	isRunning := a.runningProfileID == profileID && a.runningGamePID > 0
 	a.runningProfileMu.Unlock()
@@ -111,11 +133,35 @@ func (a *App) WatchRestoredRunningProfile(profileID uuid.UUID, pid int, startedA
 
 func (a *App) StartLobbyPolling(pid int) {
 	a.StopLobbyPolling()
+	a.runningProfileMu.Lock()
+	a.lobbyPollGen++
+	gen := a.lobbyPollGen
+	a.runningProfileMu.Unlock()
+
 	stop := a.StartLobbyInfoPolling(pid, 2*time.Second, func(info *IPCLobbyInfo) {
+		a.ipcDispatchMu.Lock()
 		a.runningProfileMu.Lock()
+		if a.lobbyPollGen != gen {
+			a.runningProfileMu.Unlock()
+			a.ipcDispatchMu.Unlock()
+			return
+		}
 		a.lobbyInfo = info
 		onLobbyInfoUpdated := a.OnLobbyInfoUpdated
 		a.runningProfileMu.Unlock()
+		if a.Proximity != nil && info != nil {
+			a.Proximity.OnLegacyLobbyInfo(
+				info.IsConnected,
+				info.LobbyCode,
+				info.ServerIP,
+				info.ServerPort,
+				info.MatchMakerIp,
+				info.MatchMakerPort,
+				info.GameState,
+				info.IsHost != nil && *info.IsHost,
+			)
+		}
+		a.ipcDispatchMu.Unlock()
 		if onLobbyInfoUpdated != nil {
 			onLobbyInfoUpdated(info)
 		}
@@ -123,22 +169,89 @@ func (a *App) StartLobbyPolling(pid int) {
 		slog.Debug("Lobby polling failed", "error", err)
 	})
 	a.runningProfileMu.Lock()
+	if a.lobbyPollGen != gen {
+		a.runningProfileMu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		return
+	}
 	a.lobbyPollStop = stop
 	a.runningProfileMu.Unlock()
 }
 
 func (a *App) StopLobbyPolling() {
+	a.ipcDispatchMu.Lock()
 	a.runningProfileMu.Lock()
+	a.lobbyPollGen++
 	stop := a.lobbyPollStop
 	a.lobbyPollStop = nil
 	a.lobbyInfo = nil
 	onLobbyInfoUpdated := a.OnLobbyInfoUpdated
 	a.runningProfileMu.Unlock()
+	if a.Proximity != nil {
+		a.Proximity.OnLegacyLobbyInfo(false, "", "", 0, "", 0, "", false)
+	}
+	a.ipcDispatchMu.Unlock()
 	if stop != nil {
 		stop()
 	}
 	if onLobbyInfoUpdated != nil {
 		onLobbyInfoUpdated(nil)
+	}
+}
+
+func (a *App) isCurrentProximityIPCGen(gen uint64) bool {
+	a.runningProfileMu.Lock()
+	defer a.runningProfileMu.Unlock()
+	return a.proximityIPCGen == gen
+}
+
+func (a *App) StartProximityIPCStream(pid int) {
+	a.StopProximityIPC()
+	if a.Proximity == nil || pid <= 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.runningProfileMu.Lock()
+	a.proximityIPCGen++
+	gen := a.proximityIPCGen
+	a.proximityIPCStop = cancel
+	a.runningProfileMu.Unlock()
+
+	a.StartProximityIPC(ctx, pid, func(snap *proximity.GameSnapshot) {
+		a.ipcDispatchMu.Lock()
+		if !a.isCurrentProximityIPCGen(gen) {
+			a.ipcDispatchMu.Unlock()
+			return
+		}
+		if a.Proximity != nil {
+			a.Proximity.OnGameSnapshot(snap)
+		}
+		a.ipcDispatchMu.Unlock()
+	}, func(connected bool) {
+		a.ipcDispatchMu.Lock()
+		if !a.isCurrentProximityIPCGen(gen) {
+			a.ipcDispatchMu.Unlock()
+			return
+		}
+		if a.Proximity != nil {
+			a.Proximity.OnIPCConnectionChanged(connected)
+		}
+		a.ipcDispatchMu.Unlock()
+	})
+}
+
+func (a *App) StopProximityIPC() {
+	a.ipcDispatchMu.Lock()
+	a.runningProfileMu.Lock()
+	a.proximityIPCGen++
+	cancel := a.proximityIPCStop
+	a.proximityIPCStop = nil
+	a.runningProfileMu.Unlock()
+	a.ipcDispatchMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -175,12 +288,13 @@ func (a *App) CurrentRoomInfo(info *IPCLobbyInfo) (commonrest.RoomInfo, bool) {
 	}
 
 	room := commonrest.RoomInfo{
-		LobbyCode:      strings.TrimSpace(info.LobbyCode),
-		ServerIP:       strings.TrimSpace(info.ServerIP),
-		ServerPort:     uint16(info.ServerPort),
-		MatchMakerIp:   strings.TrimSpace(info.MatchMakerIp),
-		MatchMakerPort: uint16(info.MatchMakerPort),
-		GameVersion:    strings.TrimSpace(gameVersion),
+		LobbyCode:       strings.TrimSpace(info.LobbyCode),
+		ServerIP:        strings.TrimSpace(info.ServerIP),
+		ServerPort:      uint16(info.ServerPort),
+		MatchMakerIp:    strings.TrimSpace(info.MatchMakerIp),
+		MatchMakerPort:  uint16(info.MatchMakerPort),
+		GameVersion:     strings.TrimSpace(gameVersion),
+		LauncherVersion: versioning.NormalizeLauncherVersion(a.Version),
 	}
 	return room, true
 }
@@ -273,4 +387,21 @@ func (a *App) HasDirectJoinFeature(versions []modmgr.ModVersion) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) HasProximityVoiceFeature(versions []modmgr.ModVersion) bool {
+	for _, v := range versions {
+		if v.HasFeature(modmgr.FeatureProximityVoice) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) ProfileHasDirectJoin(prof profile.Profile, versions []modmgr.ModVersion) bool {
+	return prof.IsLobbyUtilsEnabled() || a.HasDirectJoinFeature(versions)
+}
+
+func (a *App) ProfileHasProximityVoice(prof profile.Profile, versions []modmgr.ModVersion) bool {
+	return prof.IsLobbyUtilsEnabled() || a.HasProximityVoiceFeature(versions)
 }
