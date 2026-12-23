@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -13,11 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
-	"github.com/ikafly144/au_mod_installer/v2/server/service"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 )
 
 type staticVersionInfoProvider struct{}
@@ -28,11 +31,15 @@ func (staticVersionInfoProvider) GetVersionInfo(ctx context.Context) (*restcommo
 	}, nil
 }
 
-func mustNewRouter(t *testing.T, srv *service.ModService, vp service.VersionInfoProvider, pathPrefix string, spec string, trustedProxies ...string) http.Handler {
+func mustNewRouter(t *testing.T, rooms *roomlegacy.Service, vp catalog.VersionInfoProvider, pathPrefix string, spec string, trustedProxies ...string) http.Handler {
 	t.Helper()
 	mounts, err := ParseAPISchemas(spec)
 	require.NoError(t, err)
-	h, err := newRouter(srv, vp, RouterConfig{
+	h, err := newRouter(RouterDeps{
+		Catalog:     catalog.NewService(nil),
+		Rooms:       rooms,
+		VersionInfo: vp,
+	}, RouterConfig{
 		PathPrefix:     pathPrefix,
 		Mounts:         mounts,
 		TrustedProxies: trustedProxies,
@@ -118,7 +125,7 @@ func TestParseAPISchemas(t *testing.T) {
 }
 
 func TestRouter_ShareGame_AcceptsMultipartFormData(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1,v2")
 
@@ -153,7 +160,7 @@ func TestRouter_ShareGame_AcceptsMultipartFormData(t *testing.T) {
 }
 
 func TestRouter_MultiVersion_IsolatedRoomPoolsAndAliases(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1,v2,staging:latest")
 
@@ -308,7 +315,7 @@ func TestRouter_MultiVersion_IsolatedRoomPoolsAndAliases(t *testing.T) {
 }
 
 func TestRouter_DeprecatedSchema(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1:deprecated,v2")
 
@@ -366,7 +373,7 @@ func TestRouter_DeprecatedSchema(t *testing.T) {
 }
 
 func TestRouter_ShareGame_RejectsInvalidServerPort(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2")
 
@@ -428,7 +435,7 @@ func TestBuildJoinGameDeepLink(t *testing.T) {
 }
 
 func TestRouter_JoinGame_HTML(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v1,v2")
 
@@ -494,7 +501,7 @@ func readNextSSEStateEvent(t *testing.T, scanner *bufio.Scanner) restcommon.Room
 }
 
 func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2", "127.0.0.1", "::1")
 	ts := httptest.NewServer(handler)
@@ -635,7 +642,7 @@ func TestRouter_RoomVoice_SessionAndSSEFlow(t *testing.T) {
 }
 
 func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2", "192.0.2.10")
 
@@ -683,7 +690,7 @@ func TestRouter_RoomVoice_TrustedProxyRateLimit(t *testing.T) {
 }
 
 func TestRouter_RoomVoice_CloseTerminatesSSE(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2")
 	ts := httptest.NewServer(handler)
 	defer ts.Close()
@@ -724,7 +731,7 @@ func TestRouter_RoomVoice_CloseTerminatesSSE(t *testing.T) {
 }
 
 func TestRouter_ShareGame_RejectsOversizedAupack(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "", "v2")
 
@@ -733,7 +740,7 @@ func TestRouter_ShareGame_RejectsOversizedAupack(t *testing.T) {
 }
 
 func TestRouter_AbsoluteURL_RespectsTrustedProxiesAndScheme(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 
 	// Without trusted proxies, X-Forwarded-Proto is ignored.
@@ -789,7 +796,7 @@ func TestRouter_AbsoluteURL_RespectsTrustedProxiesAndScheme(t *testing.T) {
 }
 
 func TestRouter_SharedGamePerIPCapAndRateLimitAcrossPools(t *testing.T) {
-	srv := service.NewModService(nil)
+	srv := roomlegacy.NewService()
 	defer srv.Close()
 	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1,v2")
 
@@ -856,4 +863,22 @@ func TestRouter_SharedGamePerIPCapAndRateLimitAcrossPools(t *testing.T) {
 	}
 	limited := postFromIP("/api/v2/share_game", "198.51.100.1:1000", "RATE99", []byte("pack-r"))
 	assert.Equal(t, http.StatusTooManyRequests, limited.Code)
+}
+
+func TestInternalRouter_HealthAndReady(t *testing.T) {
+	okHandler := newInternalRouter(func(*gin.Context) error { return nil })
+
+	rec := httptest.NewRecorder()
+	okHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal/health", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	rec = httptest.NewRecorder()
+	okHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal/ready", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	failHandler := newInternalRouter(func(*gin.Context) error { return errors.New("valkey down") })
+	rec = httptest.NewRecorder()
+	failHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal/ready", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Contains(t, rec.Body.String(), "valkey down")
 }
