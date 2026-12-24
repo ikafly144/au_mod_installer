@@ -4103,3 +4103,103 @@ func TestControllerUnresolvedHostIDDoesNotLatchWasNonHostInRoom(t *testing.T) {
 	assert.True(t, ctrl.userOptedIn)
 	ctrl.mu.Unlock()
 }
+
+func TestControllerHostVCFlagEnforcementAndErrorRevert(t *testing.T) {
+	t.Run("flag false suppresses prompt, auto-enable, and manual enable", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		stopControllerLoop(ctrl)
+		defer ctrl.Close()
+
+		ctrl.SetHostVCFlagAllowed(false)
+		ctrl.SetHostDefaultConfig(true, false)
+		ctrl.OnGameSnapshot(&GameSnapshot{
+			Version: 2, Connected: true, LobbyCode: "FLAG01", ServerIP: "10.0.0.1", ServerPort: 22023,
+			Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+		})
+		ctrl.mu.Lock()
+		ctrl.roomDetectedAt = time.Now().Add(-roomPromptSettleDelay - time.Second)
+		ctrl.mu.Unlock()
+		ctrl.reconcileMembership(time.Now(), false)
+
+		vs := ctrl.SnapshotViewState()
+		assert.False(t, vs.NeedsHostEnablePrompt)
+		assert.False(t, vs.RoomVCEnabled)
+
+		// Manual enable is a no-op while flag is false.
+		ctrl.SetHostRoomVoiceEnabled(true)
+		assert.False(t, ctrl.SnapshotViewState().RoomVCEnabled)
+
+		// With hostDefaultPrompted=true and hostDefaultEnabled=true, still no auto-enable while flag is false.
+		ctrl.SetHostDefaultConfig(true, true)
+		ctrl.reconcileMembership(time.Now(), false)
+		assert.False(t, ctrl.SnapshotViewState().RoomVCEnabled)
+
+		// Once flag turns true while still in lobby, auto-enable fires because hostPromptState stayed Undecided.
+		ctrl.SetHostVCFlagAllowed(true)
+		ctrl.reconcileMembership(time.Now(), false)
+		assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled)
+	})
+
+	t.Run("feature_not_enabled and vc_capacity_reached revert without retry", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			err         error
+			wantAllowed bool
+			wantErr     string
+		}{
+			{
+				name:        "feature_not_enabled",
+				err:         ErrRoomVoiceFeatureNotEnabled,
+				wantAllowed: false,
+				wantErr:     "",
+			},
+			{
+				name:        "vc_capacity_reached",
+				err:         ErrRoomVoiceVCCapacityReached,
+				wantAllowed: true,
+				wantErr:     ErrRoomVoiceVCCapacityReached.Error(),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rv := newMockRoomVoiceBackend()
+				rv.setErr = tc.err
+				lobby := &mockLobbyBackend{loggedIn: true, uid: 100}
+				voice := &mockVoiceBackend{status: CallStatusDisconnected}
+				ctrl := NewController(lobby, voice)
+				stopControllerLoop(ctrl)
+				ctrl.SetRoomVoiceBackend(rv)
+				defer ctrl.Close()
+
+				roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "FLGREV")
+				ctrl.mu.Lock()
+				ctrl.roomKey = roomKey
+				ctrl.roomVCEnabled = true
+				ctrl.userOptedIn = true
+				ctrl.roomSessionToken = "tok-1"
+				ctrl.roomSessionServerEnabled = false
+				ctrl.roomSessionAuthorizedHost = true
+				intent := true
+				ctrl.pendingHostVCIntent = &intent
+				ctrl.pendingHostVCGen = 1
+				gen := ctrl.roomStateGen
+				ctrl.mu.Unlock()
+
+				ctrl.syncRoomVoiceStateAsync(roomKey, "tok-1", true, 1, gen)
+				require.Eventually(t, func() bool {
+					ctrl.mu.Lock()
+					defer ctrl.mu.Unlock()
+					return !ctrl.roomVCSyncInFlight && ctrl.pendingHostVCIntent == nil
+				}, 2*time.Second, 10*time.Millisecond)
+
+				ctrl.mu.Lock()
+				assert.False(t, ctrl.roomVCEnabled)
+				assert.False(t, ctrl.userOptedIn)
+				assert.Equal(t, tc.wantAllowed, ctrl.hostVCFlagAllowed)
+				assert.Equal(t, tc.wantErr, ctrl.lastError)
+				ctrl.mu.Unlock()
+			})
+		}
+	})
+}

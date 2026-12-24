@@ -74,6 +74,10 @@ func (f *FileClient) GetAuthMe(context.Context) (*rest.AuthMeResponse, error) {
 	return nil, fmt.Errorf("local mode: auth not available")
 }
 
+func (f *FileClient) GetFlags(context.Context, string) (*rest.FlagsResponse, string, bool, error) {
+	return nil, "", false, fmt.Errorf("local mode: flags not available")
+}
+
 func (f *FileClient) GetHealthStatus() (*rest.HealthStatus, error) {
 	return &rest.HealthStatus{
 		Status: "OK",

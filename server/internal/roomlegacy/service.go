@@ -1,6 +1,8 @@
 package roomlegacy
 
 import (
+	"context"
+
 	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
@@ -32,6 +34,13 @@ func normalizeRoomPool(pool RoomPool) RoomPool {
 		return RoomPoolV1
 	}
 	return RoomPoolV2
+}
+
+// SetVoicePolicy configures optional feature-flag and global VC room capacity enforcement.
+func (s *Service) SetVoicePolicy(policy RoomVoicePolicy) {
+	if s != nil && s.roomVoice != nil {
+		s.roomVoice.setPolicy(policy)
+	}
 }
 
 // Close terminates background goroutines and closes active SSE subscriptions.
@@ -82,11 +91,19 @@ func (s *Service) GetJoinGameMeta(pool RoomPool, sessionID string) (*restcommon.
 }
 
 func (s *Service) JoinRoomVoiceSession(ip string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
-	return s.roomVoice.joinSession(ip, req)
+	return s.JoinRoomVoiceSessionWithContext(context.Background(), ip, "", "", req)
+}
+
+func (s *Service) JoinRoomVoiceSessionWithContext(ctx context.Context, ip, accountID, clientVersion string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return s.roomVoice.joinSession(ctx, ip, accountID, clientVersion, req)
 }
 
 func (s *Service) UpdateRoomVoiceSession(ip, token string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
-	return s.roomVoice.updateSession(ip, token, req)
+	return s.UpdateRoomVoiceSessionWithContext(context.Background(), ip, token, "", req)
+}
+
+func (s *Service) UpdateRoomVoiceSessionWithContext(ctx context.Context, ip, token, accountID string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return s.roomVoice.updateSession(ctx, ip, token, accountID, req)
 }
 
 func (s *Service) LeaveRoomVoiceSession(roomKey, token string) error {
@@ -94,7 +111,11 @@ func (s *Service) LeaveRoomVoiceSession(roomKey, token string) error {
 }
 
 func (s *Service) SetRoomVoiceState(ip, token string, req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceSessionResponse, error) {
-	return s.roomVoice.setState(ip, token, req)
+	return s.SetRoomVoiceStateWithContext(context.Background(), ip, token, "", "", req)
+}
+
+func (s *Service) SetRoomVoiceStateWithContext(ctx context.Context, ip, token, accountID, clientVersion string, req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+	return s.roomVoice.setState(ctx, ip, token, accountID, clientVersion, req)
 }
 
 func (s *Service) SubscribeRoomVoiceEvents(roomKey, token string) (*RoomVoiceSubscription, error) {

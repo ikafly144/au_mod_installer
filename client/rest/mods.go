@@ -179,7 +179,14 @@ func mapRoomVoiceError(err error) error {
 		case http.StatusUnauthorized:
 			return fmt.Errorf("%w: %w", ErrRoomVoiceUnauthorized, err)
 		case http.StatusForbidden:
+			if statusErr.Code == rest.ErrorCodeFeatureNotEnabled {
+				return fmt.Errorf("%w: %w", ErrRoomVoiceFeatureNotEnabled, err)
+			}
 			return fmt.Errorf("%w: %w", ErrRoomVoiceForbidden, err)
+		case http.StatusServiceUnavailable:
+			if statusErr.Code == rest.ErrorCodeVCCapacityReached {
+				return fmt.Errorf("%w: %w", ErrRoomVoiceVCCapacityReached, err)
+			}
 		case http.StatusConflict:
 			return fmt.Errorf("%w: %w", ErrRoomVoiceConflict, err)
 		case http.StatusTooManyRequests:

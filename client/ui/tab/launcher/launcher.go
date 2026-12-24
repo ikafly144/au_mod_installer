@@ -203,6 +203,13 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 	}())
 
 	l.init()
+	if s != nil && s.Core != nil {
+		s.Core.AddFlagsListener(func(core.FlagSnapshot) {
+			fyne.Do(func() {
+				l.updateRoomLinkTrayVisibility()
+			})
+		})
+	}
 
 	return &l
 }
@@ -864,13 +871,15 @@ func (l *Launcher) updateRoomLinkTrayVisibility() {
 		}
 	}
 	if l.roomVoiceToggleCheck != nil {
-		if l.hostInRoomForVC {
+		hostVCAllowed := l.state != nil && l.state.Core != nil && l.state.Core.IsHostVCAllowed()
+		if l.hostInRoomForVC && hostVCAllowed {
 			l.roomVoiceToggleCheck.Show()
 		} else {
 			l.roomVoiceToggleCheck.Hide()
 		}
 	}
-	shouldShow := l.hostHasRoomLinkInfo || l.hostInRoomForVC
+	hostVCAllowed := l.state != nil && l.state.Core != nil && l.state.Core.IsHostVCAllowed()
+	shouldShow := l.hostHasRoomLinkInfo || (l.hostInRoomForVC && hostVCAllowed)
 	wasVisible := l.roomLinkTray.Visible()
 	if shouldShow {
 		l.roomLinkTray.Show()

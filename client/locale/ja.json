@@ -584,5 +584,6 @@
     "settings.modofus_account.id_label": "アカウントID: {{.ID}}",
     "settings.modofus_account.copy_id": "IDをコピー",
     "settings.modofus_account.copied": "コピーしました",
-    "settings.modofus_account.unavailable": "未取得"
+    "settings.modofus_account.unavailable": "未取得",
+    "voice.error.capacity_reached": "現在ボイスチャットの利用が集中しています。しばらくしてからお試しください。"
 }

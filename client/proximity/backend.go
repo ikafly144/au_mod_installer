@@ -21,6 +21,10 @@ var (
 	ErrRoomVoiceConflict = errors.New("room voice client_id already registered")
 	// ErrRoomVoiceRateLimited indicates the room voice API rate limit was exceeded.
 	ErrRoomVoiceRateLimited = errors.New("room voice rate limited")
+	// ErrRoomVoiceFeatureNotEnabled indicates the caller or server kill switch disabled the requested VC feature.
+	ErrRoomVoiceFeatureNotEnabled = errors.New("feature not enabled")
+	// ErrRoomVoiceVCCapacityReached indicates the server has reached its global concurrent active VC room limit.
+	ErrRoomVoiceVCCapacityReached = errors.New("active vc room capacity reached")
 )
 
 // RoomVoiceState represents server-backed per-room VC session and enablement state.

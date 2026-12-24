@@ -214,6 +214,18 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken, rawRotationID, c
 	}, nil
 }
 
+// GetAccount loads an active account record by ID.
+func (s *Service) GetAccount(ctx context.Context, accountID string) (*Account, error) {
+	acc, err := s.store.GetAccountByID(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if acc.Status != StatusActive {
+		return nil, ErrAccountSuspended
+	}
+	return acc, nil
+}
+
 // GetMe returns public profile metadata for accountID.
 func (s *Service) GetMe(ctx context.Context, accountID string) (*rest.AuthMeResponse, error) {
 	acc, err := s.store.GetAccountByID(ctx, accountID)

@@ -77,6 +77,7 @@ type Controller struct {
 	userOptedIn                bool
 	hostDefaultEnabled         bool
 	hostDefaultPrompted        bool
+	hostVCFlagAllowed          bool
 	wasNonHostInRoom           bool
 	presetGuestDecisions       map[string]presetGuestDecision
 	hostPromptState            RoomDecision
@@ -208,12 +209,13 @@ type legacyRoomInfo struct {
 // NewController constructs a proximity voice Controller and starts its 20Hz evaluation loop.
 func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 	c := &Controller{
-		lobby:         lobby,
-		voice:         voice,
-		mapper:        NewPlayerMapper(),
-		stereoEnabled: true,
-		defaultCfg:    DefaultRoomConfig(),
-		activeConfig:  DefaultRoomConfig(),
+		lobby:             lobby,
+		voice:             voice,
+		mapper:            NewPlayerMapper(),
+		stereoEnabled:     true,
+		hostVCFlagAllowed: true,
+		defaultCfg:        DefaultRoomConfig(),
+		activeConfig:      DefaultRoomConfig(),
 		userPrefs: UserAudioPrefs{
 			ParticipantVolumes: make(map[uint64]float32),
 			LocalMuted:         make(map[uint64]bool),
@@ -471,6 +473,19 @@ func (c *Controller) resetPerRoomStateLocked(newRoomKey string, isHost bool) (ol
 	return oldRoomKey, oldToken, cancelSSE
 }
 
+// SetHostVCFlagAllowed controls whether this account is allowed by server feature flags
+// to enable proximity VC as host. Disabling suppresses host VC prompts and auto-enable.
+func (c *Controller) SetHostVCFlagAllowed(allowed bool) {
+	c.mu.Lock()
+	if c.hostVCFlagAllowed == allowed {
+		c.mu.Unlock()
+		return
+	}
+	c.hostVCFlagAllowed = allowed
+	c.mu.Unlock()
+	c.notifyUI(true)
+}
+
 // SetHostDefaultConfig sets the persisted host default proximity VC preference and whether
 // the first-time host confirmation dialog has already been answered.
 func (c *Controller) SetHostDefaultConfig(defaultEnabled, prompted bool) {
@@ -556,6 +571,10 @@ func (c *Controller) SetPresetGuestVoiceDecision(roomKey string, decision RoomDe
 func (c *Controller) SetHostRoomVoiceEnabled(enabled bool) {
 	now := time.Now()
 	c.mu.Lock()
+	if enabled && !c.hostVCFlagAllowed {
+		c.mu.Unlock()
+		return
+	}
 	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
 	if roomKey == "" {
 		c.pendingHostEnable = enabled
@@ -582,6 +601,10 @@ func (c *Controller) SetHostRoomVoiceEnabledForRoom(expectedRoomKey string, enab
 	}
 	now := time.Now()
 	c.mu.Lock()
+	if enabled && !c.hostVCFlagAllowed {
+		c.mu.Unlock()
+		return false
+	}
 	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
 	if roomKey != expectedRoomKey || !isHost {
 		c.mu.Unlock()
@@ -1605,6 +1628,29 @@ func (c *Controller) syncRoomVoiceStateAsync(roomKey, token string, enabled bool
 				c.roomSessionAuthorizedHost = false
 				c.roomSessionNextAttemptAt = time.Time{}
 				wake = true
+			case errors.Is(err, ErrRoomVoiceFeatureNotEnabled):
+				prevEnabled := c.roomVCEnabled
+				c.pendingHostVCIntent = nil
+				c.pendingHostVCRequestedAt = time.Time{}
+				c.hostVCFlagAllowed = false
+				c.roomVCEnabled = false
+				c.userOptedIn = false
+				c.lastError = ""
+				c.lastRoomVCSyncErr = false
+				c.lastLeaveErrLobbyID = 0
+				shouldLeave = prevEnabled && (c.activeLobbyID != 0 || c.joiningSecret != "")
+				notify = true
+			case errors.Is(err, ErrRoomVoiceVCCapacityReached):
+				prevEnabled := c.roomVCEnabled
+				c.pendingHostVCIntent = nil
+				c.pendingHostVCRequestedAt = time.Time{}
+				c.roomVCEnabled = c.roomSessionServerEnabled
+				c.userOptedIn = false
+				c.lastError = ErrRoomVoiceVCCapacityReached.Error()
+				c.lastRoomVCSyncErr = true
+				c.lastLeaveErrLobbyID = 0
+				shouldLeave = prevEnabled && !c.roomVCEnabled && (c.activeLobbyID != 0 || c.joiningSecret != "")
+				notify = true
 			case errors.Is(err, ErrRoomVoiceForbidden):
 				c.roomSessionAuthorizedHost = false
 				if c.pendingHostVCIntent != nil && c.pendingHostVCGen == intentGen && !c.pendingHostVCRequestedAt.IsZero() && time.Since(c.pendingHostVCRequestedAt) >= roomVCHandoverTimeout {
@@ -1842,7 +1888,7 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 	if roomKey != "" && hasReadyIDs {
 		if !isHost {
 			c.wasNonHostInRoom = true
-		} else if !c.wasNonHostInRoom && !c.roomVCEnabled && c.hostPromptState == RoomDecisionUndecided && c.hostDefaultPrompted {
+		} else if c.hostVCFlagAllowed && !c.wasNonHostInRoom && !c.roomVCEnabled && c.hostPromptState == RoomDecisionUndecided && c.hostDefaultPrompted {
 			if c.hostDefaultEnabled && c.lobby != nil && c.lobby.IsLoggedIn() {
 				_, _, _, _ = c.applyHostRoomVoiceLocked(roomKey, secret, true, true, now)
 				autoEnabledNotify = true
@@ -2858,6 +2904,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	userOptedIn := sameRoom && c.userOptedIn
 	wasNonHostInRoom := sameRoom && c.wasNonHostInRoom
 	hostDefaultPrompted := c.hostDefaultPrompted
+	hostVCFlagAllowed := c.hostVCFlagAllowed
 	hostPromptState := RoomDecisionUndecided
 	if sameRoom {
 		hostPromptState = c.hostPromptState
@@ -2977,7 +3024,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	}
 	vs.Joining = (joiningSecret != "") || (lobbyID != 0 && callStartedLobbyID == 0 && !manualDisconnected && roomVCEnabled && userOptedIn && vs.CallStatus == CallStatusDisconnected && !vs.RateLimited)
 	vs.ConnectedToVCRoom = vs.InGameRoom && roomVCEnabled && userOptedIn && vs.DiscordLoggedIn && !manualDisconnected
-	vs.NeedsHostEnablePrompt = vs.InGameRoom && inGameHost && !wasNonHostInRoom && !roomVCEnabled && !hostDefaultPrompted && hostPromptState == RoomDecisionUndecided && hasReadyIDs && !roomDetectedAt.IsZero() && now.Sub(roomDetectedAt) >= roomPromptSettleDelay
+	vs.NeedsHostEnablePrompt = vs.InGameRoom && inGameHost && hostVCFlagAllowed && !wasNonHostInRoom && !roomVCEnabled && !hostDefaultPrompted && hostPromptState == RoomDecisionUndecided && hasReadyIDs && !roomDetectedAt.IsZero() && now.Sub(roomDetectedAt) >= roomPromptSettleDelay
 	vs.NeedsGuestJoinPrompt = false
 	vs.CanReconnectVC = vs.InGameRoom && roomVCEnabled && !vs.ConnectedToVCRoom
 

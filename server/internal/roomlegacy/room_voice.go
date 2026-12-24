@@ -1,14 +1,25 @@
 package roomlegacy
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
+
+// RoomVoicePolicy enforces feature flags and global active VC room capacity.
+type RoomVoicePolicy interface {
+	CheckHostEnable(ctx context.Context, accountID, clientVersion string) (allowed bool, maxActiveRooms int64, err error)
+	CheckGuestJoin(ctx context.Context, accountID, clientVersion string) (allowed bool, err error)
+	AcquireActiveVCRoom(ctx context.Context, roomKey string, maxRooms int64) (acquired bool, err error)
+	TouchActiveVCRoom(ctx context.Context, roomKey string) error
+	ReleaseActiveVCRoom(ctx context.Context, roomKey string) error
+}
 
 const (
 	roomVoiceSessionTTL               = 90 * time.Second
@@ -27,14 +38,17 @@ const (
 )
 
 var (
-	ErrRoomVoiceInvalidKey      = errors.New("invalid room key")
-	ErrRoomVoiceInvalidInput    = errors.New("invalid room voice input")
-	ErrRoomVoiceInvalidSession  = errors.New("invalid room voice session")
-	ErrRoomVoiceNotHost         = errors.New("caller is not authorized room host")
-	ErrRoomVoiceDuplicateClient = errors.New("client_id is already registered in room")
-	ErrRoomVoiceRoomFull        = errors.New("room voice session limit reached")
-	ErrRoomVoiceRateLimited     = errors.New("room voice rate limited")
-	ErrRoomVoiceCapacity        = errors.New("room voice server capacity reached")
+	ErrRoomVoiceInvalidKey        = errors.New("invalid room key")
+	ErrRoomVoiceInvalidInput      = errors.New("invalid room voice input")
+	ErrRoomVoiceInvalidSession    = errors.New("invalid room voice session")
+	ErrRoomVoiceNotHost           = errors.New("caller is not authorized room host")
+	ErrRoomVoiceDuplicateClient   = errors.New("client_id is already registered in room")
+	ErrRoomVoiceRoomFull          = errors.New("room voice session limit reached")
+	ErrRoomVoiceRateLimited       = errors.New("room voice rate limited")
+	ErrRoomVoiceCapacity          = errors.New("room voice server capacity reached")
+	ErrRoomVoiceAuthRequired      = errors.New("account authentication required")
+	ErrRoomVoiceFeatureNotEnabled = errors.New("feature not enabled")
+	ErrRoomVoiceVCCapacityReached = errors.New("active vc room capacity reached")
 )
 
 type roomVoiceSub struct {
@@ -56,6 +70,7 @@ func (s *roomVoiceSub) close() {
 type roomVoiceSession struct {
 	Token             string
 	JoinNonce         string
+	AccountID         string
 	ClientID          int
 	HostClientID      int
 	IP                string
@@ -71,6 +86,7 @@ type roomVoiceSession struct {
 type roomVoiceRoom struct {
 	RoomKey            string
 	Enabled            bool
+	VCEntitled         bool
 	EffectiveHostID    int
 	Version            uint64
 	SessionsByToken    map[string]*roomVoiceSession
@@ -97,6 +113,7 @@ type RoomVoiceSubscription struct {
 type roomVoiceManager struct {
 	mu                   sync.Mutex
 	now                  func() time.Time
+	policy               RoomVoicePolicy
 	rooms                map[string]*roomVoiceRoom
 	joinRateByIP         map[string]*ipRateState
 	rejectedAuthRateByIP map[string]*ipRateState
@@ -106,6 +123,36 @@ type roomVoiceManager struct {
 	closeOnce sync.Once
 	stopCh    chan struct{}
 	wg        sync.WaitGroup
+}
+
+func (m *roomVoiceManager) setPolicy(policy RoomVoicePolicy) {
+	m.mu.Lock()
+	m.policy = policy
+	m.mu.Unlock()
+}
+
+func (m *roomVoiceManager) getPolicy() RoomVoicePolicy {
+	m.mu.Lock()
+	p := m.policy
+	m.mu.Unlock()
+	return p
+}
+
+func (m *roomVoiceManager) releaseRoomsBestEffort(roomKeys []string) {
+	if len(roomKeys) == 0 {
+		return
+	}
+	policy := m.getPolicy()
+	if policy == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, key := range roomKeys {
+		if err := policy.ReleaseActiveVCRoom(ctx, key); err != nil {
+			slog.Warn("Failed to release active VC room slot", "room_key", key, "error", err)
+		}
+	}
 }
 
 func newRoomVoiceManager() *roomVoiceManager {
@@ -140,16 +187,21 @@ func (m *roomVoiceManager) startReaper() {
 func (m *roomVoiceManager) reapNow() {
 	now := m.now()
 	m.mu.Lock()
-	m.cleanupLocked(now)
+	released := m.cleanupLocked(now)
 	m.mu.Unlock()
+	m.releaseRoomsBestEffort(released)
 }
 
 func (m *roomVoiceManager) close() {
 	m.closeOnce.Do(func() {
 		close(m.stopCh)
 	})
+	var released []string
 	m.mu.Lock()
-	for _, room := range m.rooms {
+	for key, room := range m.rooms {
+		if room.Enabled {
+			released = append(released, key)
+		}
 		for _, sess := range room.SessionsByToken {
 			if sess.Sub != nil {
 				sess.Sub.close()
@@ -159,6 +211,7 @@ func (m *roomVoiceManager) close() {
 		}
 	}
 	m.mu.Unlock()
+	m.releaseRoomsBestEffort(released)
 	m.wg.Wait()
 }
 
@@ -221,7 +274,7 @@ func buildRoomEvent(room *roomVoiceRoom, sess *roomVoiceSession) restcommon.Room
 	}
 }
 
-func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+func (m *roomVoiceManager) joinSession(ctx context.Context, ip, accountID, clientVersion string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
 	key := strings.TrimSpace(req.RoomKey)
 	if !isValidRoomKey(key) {
 		return nil, ErrRoomVoiceInvalidKey
@@ -234,12 +287,23 @@ func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessio
 		return nil, ErrRoomVoiceInvalidInput
 	}
 
+	if policy := m.getPolicy(); policy != nil {
+		allowed, err := policy.CheckGuestJoin(ctx, accountID, clientVersion)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, ErrRoomVoiceFeatureNotEnabled
+		}
+	}
+
 	now := m.now()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.cleanupLocked(now)
+	released := m.cleanupLocked(now)
 
 	if err := allowRateMapLocked(m.joinRateByIP, ip, roomVoiceMaxJoinsPerWindow, now); err != nil {
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
 		return nil, err
 	}
 
@@ -249,18 +313,28 @@ func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessio
 			if nonce != "" && existing.JoinNonce != "" && existing.IP == ip &&
 				subtle.ConstantTimeCompare([]byte(existing.JoinNonce), []byte(nonce)) == 1 {
 				existing.HostClientID = req.HostClientID
+				if accountID != "" {
+					existing.AccountID = accountID
+				}
 				existing.ExpiresAt = now.Add(roomVoiceSessionTTL)
 				existing.SSEDisconnectedAt = time.Time{}
 				if recomputeEffectiveHostLocked(room) {
 					room.Version++
 					broadcastRoomLocked(room)
 				}
-				return buildSessionResponse(room, existing, true), nil
+				resp := buildSessionResponse(room, existing, true)
+				m.mu.Unlock()
+				m.releaseRoomsBestEffort(released)
+				return resp, nil
 			}
+			m.mu.Unlock()
+			m.releaseRoomsBestEffort(released)
 			return nil, ErrRoomVoiceDuplicateClient
 		}
 	} else {
 		if len(m.rooms) >= roomVoiceMaxRooms {
+			m.mu.Unlock()
+			m.releaseRoomsBestEffort(released)
 			return nil, ErrRoomVoiceCapacity
 		}
 		room = &roomVoiceRoom{
@@ -271,6 +345,8 @@ func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessio
 	}
 
 	if len(room.SessionsByToken) >= roomVoiceMaxSessionsPerRoom {
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
 		return nil, ErrRoomVoiceRoomFull
 	}
 	ipCount := 0
@@ -280,11 +356,15 @@ func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessio
 		}
 	}
 	if ipCount >= roomVoiceMaxSessionsPerIPRoom {
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
 		return nil, ErrRoomVoiceRoomFull
 	}
 
 	token, err := randomURLToken(32)
 	if err != nil {
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
 		return nil, err
 	}
 	if !exists {
@@ -294,6 +374,7 @@ func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessio
 	sess := &roomVoiceSession{
 		Token:        token,
 		JoinNonce:    nonce,
+		AccountID:    accountID,
 		ClientID:     req.ClientID,
 		HostClientID: req.HostClientID,
 		IP:           ip,
@@ -308,10 +389,13 @@ func (m *roomVoiceManager) joinSession(ip string, req restcommon.RoomVoiceSessio
 		broadcastRoomLocked(room)
 	}
 
-	return buildSessionResponse(room, sess, true), nil
+	resp := buildSessionResponse(room, sess, true)
+	m.mu.Unlock()
+	m.releaseRoomsBestEffort(released)
+	return resp, nil
 }
 
-func (m *roomVoiceManager) updateSession(ip, token string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+func (m *roomVoiceManager) updateSession(ctx context.Context, ip, token, accountID string, req restcommon.RoomVoiceSessionRequest) (*restcommon.RoomVoiceSessionResponse, error) {
 	key := strings.TrimSpace(req.RoomKey)
 	if !isValidRoomKey(key) {
 		return nil, ErrRoomVoiceInvalidKey
@@ -326,33 +410,46 @@ func (m *roomVoiceManager) updateSession(ip, token string, req restcommon.RoomVo
 
 	now := m.now()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.cleanupLocked(now)
+	released := m.cleanupLocked(now)
 
 	room, ok := m.rooms[key]
 	if !ok {
-		if err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now); err != nil {
+		err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
+		if err != nil {
 			return nil, err
 		}
 		return nil, ErrRoomVoiceInvalidSession
 	}
 	sess, ok := room.SessionsByToken[token]
 	if !ok {
-		if err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now); err != nil {
+		err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
+		if err != nil {
 			return nil, err
 		}
 		return nil, ErrRoomVoiceInvalidSession
 	}
 	if sess.ClientID != req.ClientID {
-		if err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now); err != nil {
+		err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
+		if err != nil {
 			return nil, err
 		}
 		return nil, ErrRoomVoiceInvalidInput
 	}
 	if err := allowRateStateLocked(&sess.HeartbeatRate, roomVoiceMaxHeartbeatsPerWindow, now); err != nil {
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
 		return nil, err
 	}
 
+	if accountID != "" {
+		sess.AccountID = accountID
+	}
 	sess.HostClientID = req.HostClientID
 	sess.ExpiresAt = now.Add(roomVoiceSessionTTL)
 	sess.SSEDisconnectedAt = time.Time{}
@@ -362,7 +459,19 @@ func (m *roomVoiceManager) updateSession(ip, token string, req restcommon.RoomVo
 		broadcastRoomLocked(room)
 	}
 
-	return buildSessionResponse(room, sess, false), nil
+	touchActive := room.Enabled
+	resp := buildSessionResponse(room, sess, false)
+	m.mu.Unlock()
+
+	m.releaseRoomsBestEffort(released)
+	if touchActive {
+		if policy := m.getPolicy(); policy != nil {
+			if err := policy.TouchActiveVCRoom(ctx, key); err != nil {
+				slog.WarnContext(ctx, "Failed to touch active VC room slot", "room_key", key, "error", err)
+			}
+		}
+	}
+	return resp, nil
 }
 
 func (m *roomVoiceManager) leaveSession(roomKey, token string) error {
@@ -377,17 +486,22 @@ func (m *roomVoiceManager) leaveSession(roomKey, token string) error {
 
 	now := m.now()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	room, ok := m.rooms[key]
 	if !ok {
+		m.mu.Unlock()
 		return nil
 	}
-	if m.cleanupRoomLocked(key, room, now) {
+	deleted, releaseSelf := m.cleanupRoomLocked(key, room, now)
+	if deleted {
+		m.mu.Unlock()
+		if releaseSelf {
+			m.releaseRoomsBestEffort([]string{key})
+		}
 		return nil
 	}
 	sess, ok := room.SessionsByToken[token]
 	if !ok {
+		m.mu.Unlock()
 		return nil
 	}
 
@@ -400,17 +514,23 @@ func (m *roomVoiceManager) leaveSession(roomKey, token string) error {
 	delete(room.SessionsByClientID, sess.ClientID)
 
 	if len(room.SessionsByToken) == 0 {
+		shouldRelease := room.Enabled
 		delete(m.rooms, key)
+		m.mu.Unlock()
+		if shouldRelease {
+			m.releaseRoomsBestEffort([]string{key})
+		}
 		return nil
 	}
 	if recomputeEffectiveHostLocked(room) {
 		room.Version++
 		broadcastRoomLocked(room)
 	}
+	m.mu.Unlock()
 	return nil
 }
 
-func (m *roomVoiceManager) setState(ip, token string, req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceSessionResponse, error) {
+func (m *roomVoiceManager) setState(ctx context.Context, ip, token, accountID, clientVersion string, req restcommon.SetRoomVoiceStateRequest) (*restcommon.RoomVoiceSessionResponse, error) {
 	key := strings.TrimSpace(req.RoomKey)
 	if !isValidRoomKey(key) {
 		return nil, ErrRoomVoiceInvalidKey
@@ -420,44 +540,182 @@ func (m *roomVoiceManager) setState(ip, token string, req restcommon.SetRoomVoic
 		return nil, ErrRoomVoiceInvalidSession
 	}
 
+	policy := m.getPolicy()
+	if req.Enabled && policy != nil {
+		if accountID == "" {
+			return nil, ErrRoomVoiceAuthRequired
+		}
+
+		// Verify host authority before hitting external DB/Valkey policy checks.
+		now := m.now()
+		m.mu.Lock()
+		released := m.cleanupLocked(now)
+		room, ok := m.rooms[key]
+		if !ok {
+			err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+			m.mu.Unlock()
+			m.releaseRoomsBestEffort(released)
+			if err != nil {
+				return nil, err
+			}
+			return nil, ErrRoomVoiceInvalidSession
+		}
+		sess, ok := room.SessionsByToken[token]
+		if !ok {
+			err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+			m.mu.Unlock()
+			m.releaseRoomsBestEffort(released)
+			if err != nil {
+				return nil, err
+			}
+			return nil, ErrRoomVoiceInvalidSession
+		}
+		if !isAuthorizedHost(room, sess) {
+			err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+			m.mu.Unlock()
+			m.releaseRoomsBestEffort(released)
+			if err != nil {
+				return nil, err
+			}
+			return nil, ErrRoomVoiceNotHost
+		}
+		wasEnabled := room.Enabled
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
+
+		allowed, maxRooms, err := policy.CheckHostEnable(ctx, accountID, clientVersion)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, ErrRoomVoiceFeatureNotEnabled
+		}
+		acquired, err := policy.AcquireActiveVCRoom(ctx, key, maxRooms)
+		if err != nil {
+			return nil, err
+		}
+		if !acquired {
+			return nil, ErrRoomVoiceVCCapacityReached
+		}
+
+		now = m.now()
+		m.mu.Lock()
+		released2 := m.cleanupLocked(now)
+		releaseOnFail := func() {
+			if !wasEnabled {
+				released2 = append(released2, key)
+			}
+		}
+		room, ok = m.rooms[key]
+		if !ok {
+			err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+			releaseOnFail()
+			m.mu.Unlock()
+			m.releaseRoomsBestEffort(released2)
+			if err != nil {
+				return nil, err
+			}
+			return nil, ErrRoomVoiceInvalidSession
+		}
+		sess, ok = room.SessionsByToken[token]
+		if !ok {
+			err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+			releaseOnFail()
+			m.mu.Unlock()
+			m.releaseRoomsBestEffort(released2)
+			if err != nil {
+				return nil, err
+			}
+			return nil, ErrRoomVoiceInvalidSession
+		}
+		if !isAuthorizedHost(room, sess) {
+			err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+			releaseOnFail()
+			m.mu.Unlock()
+			m.releaseRoomsBestEffort(released2)
+			if err != nil {
+				return nil, err
+			}
+			return nil, ErrRoomVoiceNotHost
+		}
+		if err := allowRateStateLocked(&sess.StateRate, roomVoiceMaxStateWritesPerWindow, now); err != nil {
+			releaseOnFail()
+			m.mu.Unlock()
+			m.releaseRoomsBestEffort(released2)
+			return nil, err
+		}
+		sess.AccountID = accountID
+		sess.ExpiresAt = now.Add(roomVoiceSessionTTL)
+		sess.SSEDisconnectedAt = time.Time{}
+		room.VCEntitled = true
+		if !room.Enabled {
+			room.Enabled = true
+			room.Version++
+			broadcastRoomLocked(room)
+		}
+		resp := buildSessionResponse(room, sess, false)
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released2)
+		return resp, nil
+	}
+
 	now := m.now()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.cleanupLocked(now)
+	released := m.cleanupLocked(now)
 
 	room, ok := m.rooms[key]
 	if !ok {
-		if err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now); err != nil {
+		err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
+		if err != nil {
 			return nil, err
 		}
 		return nil, ErrRoomVoiceInvalidSession
 	}
 	sess, ok := room.SessionsByToken[token]
 	if !ok {
-		if err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now); err != nil {
+		err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
+		if err != nil {
 			return nil, err
 		}
 		return nil, ErrRoomVoiceInvalidSession
 	}
 	if !isAuthorizedHost(room, sess) {
-		if err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now); err != nil {
+		err := allowRateMapLocked(m.rejectedAuthRateByIP, ip, roomVoiceMaxRejectedAuthPerWindow, now)
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
+		if err != nil {
 			return nil, err
 		}
 		return nil, ErrRoomVoiceNotHost
 	}
 	if err := allowRateStateLocked(&sess.StateRate, roomVoiceMaxStateWritesPerWindow, now); err != nil {
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(released)
 		return nil, err
 	}
 
+	if accountID != "" {
+		sess.AccountID = accountID
+	}
 	sess.ExpiresAt = now.Add(roomVoiceSessionTTL)
 	sess.SSEDisconnectedAt = time.Time{}
 
 	if room.Enabled != req.Enabled {
+		if !req.Enabled {
+			released = append(released, key)
+		}
 		room.Enabled = req.Enabled
 		room.Version++
 		broadcastRoomLocked(room)
 	}
-	return buildSessionResponse(room, sess, false), nil
+	resp := buildSessionResponse(room, sess, false)
+	m.mu.Unlock()
+	m.releaseRoomsBestEffort(released)
+	return resp, nil
 }
 
 func (m *roomVoiceManager) subscribeEvents(roomKey, token string) (*RoomVoiceSubscription, error) {
@@ -478,7 +736,11 @@ func (m *roomVoiceManager) subscribeEvents(roomKey, token string) (*RoomVoiceSub
 	if !ok {
 		return nil, ErrRoomVoiceInvalidSession
 	}
-	if m.cleanupRoomLocked(key, room, now) {
+	deleted, releaseSelf := m.cleanupRoomLocked(key, room, now)
+	if deleted {
+		if releaseSelf {
+			go m.releaseRoomsBestEffort([]string{key})
+		}
 		return nil, ErrRoomVoiceInvalidSession
 	}
 	sess, ok := room.SessionsByToken[token]
@@ -508,17 +770,29 @@ func (m *roomVoiceManager) subscribeEvents(roomKey, token string) (*RoomVoiceSub
 		Touch: func() bool {
 			now := m.now()
 			m.mu.Lock()
-			defer m.mu.Unlock()
 			r, ok := m.rooms[key]
 			if !ok {
+				m.mu.Unlock()
 				return false
 			}
 			s, ok := r.SessionsByToken[token]
 			if !ok || s.ActiveSubID != sub.id {
+				m.mu.Unlock()
 				return false
 			}
 			s.ExpiresAt = now.Add(roomVoiceSessionTTL)
 			s.SSEDisconnectedAt = time.Time{}
+			touchActive := r.Enabled
+			policy := m.policy
+			m.mu.Unlock()
+			if touchActive && policy != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				err := policy.TouchActiveVCRoom(ctx, key)
+				cancel()
+				if err != nil {
+					slog.Warn("Failed to touch active VC room slot on SSE keepalive", "room_key", key, "error", err)
+				}
+			}
 			return true
 		},
 		Unsubscribe: func() {
@@ -692,19 +966,26 @@ func (m *roomVoiceManager) isRoomEnabled(roomKey string) bool {
 	}
 	now := m.now()
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	room, ok := m.rooms[roomKey]
 	if !ok {
+		m.mu.Unlock()
 		return false
 	}
-	if m.cleanupRoomLocked(roomKey, room, now) {
+	deleted, releaseSelf := m.cleanupRoomLocked(roomKey, room, now)
+	if deleted {
+		m.mu.Unlock()
+		if releaseSelf {
+			go m.releaseRoomsBestEffort([]string{roomKey})
+		}
 		return false
 	}
 	room, ok = m.rooms[roomKey]
-	return ok && room.Enabled
+	enabled := ok && room.Enabled
+	m.mu.Unlock()
+	return enabled
 }
 
-func (m *roomVoiceManager) cleanupRoomLocked(key string, room *roomVoiceRoom, now time.Time) bool {
+func (m *roomVoiceManager) cleanupRoomLocked(key string, room *roomVoiceRoom, now time.Time) (deleted bool, releaseActive bool) {
 	pruned := false
 	for token, sess := range room.SessionsByToken {
 		expired := !sess.ExpiresAt.After(now)
@@ -722,17 +1003,18 @@ func (m *roomVoiceManager) cleanupRoomLocked(key string, room *roomVoiceRoom, no
 		pruned = true
 	}
 	if len(room.SessionsByToken) == 0 {
+		releaseActive = room.Enabled
 		delete(m.rooms, key)
-		return true
+		return true, releaseActive
 	}
 	if pruned && recomputeEffectiveHostLocked(room) {
 		room.Version++
 		broadcastRoomLocked(room)
 	}
-	return false
+	return false, false
 }
 
-func (m *roomVoiceManager) cleanupLocked(now time.Time) {
+func (m *roomVoiceManager) cleanupLocked(now time.Time) []string {
 	for ip, state := range m.joinRateByIP {
 		if now.Sub(state.WindowStart) >= roomVoiceRateWindow {
 			delete(m.joinRateByIP, ip)
@@ -743,7 +1025,12 @@ func (m *roomVoiceManager) cleanupLocked(now time.Time) {
 			delete(m.rejectedAuthRateByIP, ip)
 		}
 	}
+	var released []string
 	for key, room := range m.rooms {
-		m.cleanupRoomLocked(key, room, now)
+		deleted, releaseActive := m.cleanupRoomLocked(key, room, now)
+		if deleted && releaseActive {
+			released = append(released, key)
+		}
 	}
+	return released
 }

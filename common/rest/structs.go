@@ -11,6 +11,11 @@ const (
 	ErrorCodeForbidden            = "forbidden"
 	ErrorCodeRateLimited          = "rate_limited"
 	ErrorCodeTokenReuseDetected   = "token_reuse_detected"
+	ErrorCodeFeatureNotEnabled    = "feature_not_enabled"
+	ErrorCodeVCCapacityReached    = "vc_capacity_reached"
+
+	FlagProximityVoiceHostEnabled      = "proximity_voice.host_enabled"
+	FlagProximityVoiceGuestJoinEnabled = "proximity_voice.guest_join_enabled"
 )
 
 type APIErrorResponse struct {
@@ -119,4 +124,16 @@ type AuthMeResponse struct {
 	Status    string    `json:"status"`
 	Providers []string  `json:"providers"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+type EvaluatedFlag struct {
+	Enabled bool           `json:"enabled"`
+	Variant string         `json:"variant"`
+	Payload map[string]any `json:"payload,omitempty"`
+}
+
+type FlagsResponse struct {
+	AccountID   string                   `json:"account_id"`
+	EvaluatedAt time.Time                `json:"evaluated_at"`
+	Flags       map[string]EvaluatedFlag `json:"flags"`
 }

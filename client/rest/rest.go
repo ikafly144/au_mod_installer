@@ -17,6 +17,8 @@ var (
 	ErrRoomVoiceForbidden         = errors.New("caller is not authorized room host")
 	ErrRoomVoiceConflict          = errors.New("room voice client_id already registered")
 	ErrRoomVoiceRateLimited       = errors.New("room voice rate limited")
+	ErrRoomVoiceFeatureNotEnabled = errors.New("feature not enabled")
+	ErrRoomVoiceVCCapacityReached = errors.New("active vc room capacity reached")
 )
 
 type Client interface {
@@ -24,6 +26,7 @@ type Client interface {
 	EnsureAccount(ctx context.Context) (string, error)
 	AccountID() string
 	GetAuthMe(ctx context.Context) (*rest.AuthMeResponse, error)
+	GetFlags(ctx context.Context, etag string) (*rest.FlagsResponse, string, bool, error)
 	GetHealthStatus() (*rest.HealthStatus, error)
 	GetVersionInfo() (*rest.VersionInfo, error)
 	GetModIDs(limit int, after string, before string) ([]string, error)

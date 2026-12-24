@@ -22,6 +22,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
@@ -944,4 +945,183 @@ func TestRouter_AuthRoutesMountedOnlyOnV2(t *testing.T) {
 	refRec := httptest.NewRecorder()
 	handler.ServeHTTP(refRec, httptest.NewRequest(http.MethodPost, "/api/v2/auth/refresh", bytes.NewReader(refBody)))
 	require.Equal(t, http.StatusOK, refRec.Code)
+}
+
+func TestRouter_FlagsAndRoomVoiceRolloutEnforcement(t *testing.T) {
+	vk := valkey.NewMemoryStore()
+	rooms := roomlegacy.NewService()
+	defer rooms.Close()
+
+	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte{0x66}, 32), 20*time.Minute)
+	require.NoError(t, err)
+	authSvc, err := auth.NewService(auth.ServiceOptions{
+		Store:      auth.NewMemoryStoreWithAudit(audit.NewMemoryStore()),
+		Tokens:     tokens,
+		Limiter:    ratelimit.New(vk),
+		IPHashSalt: "test-salt",
+	})
+	require.NoError(t, err)
+
+	flagsStore := flags.NewMemoryStore()
+	flagsStore.SeedDefaults()
+	// Enable the flag with max_active_vc_rooms=1 and default off (only explicitly overridden accounts can host VC).
+	hostFlag, err := flagsStore.GetFlag(context.Background(), restcommon.FlagProximityVoiceHostEnabled)
+	require.NoError(t, err)
+	hostFlag.Enabled = true
+	hostFlag.Variants["on"] = flags.VariantDefinition{
+		Enabled: true,
+		Payload: map[string]any{"max_active_vc_rooms": float64(1)},
+	}
+	require.NoError(t, flagsStore.UpsertFlag(context.Background(), *hostFlag))
+
+	flagsSvc := flags.NewService(flagsStore, vk)
+	rooms.SetVoicePolicy(flags.NewRoomVoicePolicy(authSvc, flagsSvc))
+
+	mounts, err := ParseAPISchemas("v1,v2")
+	require.NoError(t, err)
+	handler, err := newRouter(RouterDeps{
+		Catalog:     catalog.NewService(nil),
+		Rooms:       rooms,
+		VersionInfo: staticVersionInfoProvider{},
+		Auth:        authSvc,
+		Flags:       flagsSvc,
+	}, RouterConfig{
+		PathPrefix: "/api",
+		Mounts:     mounts,
+	})
+	require.NoError(t, err)
+
+	// /flags is not mounted on v1 (404) and requires auth on v2 (401).
+	v1Flags := httptest.NewRecorder()
+	handler.ServeHTTP(v1Flags, httptest.NewRequest(http.MethodGet, "/api/v1/flags", nil))
+	assert.Equal(t, http.StatusNotFound, v1Flags.Code)
+	v2UnauthFlags := httptest.NewRecorder()
+	handler.ServeHTTP(v2UnauthFlags, httptest.NewRequest(http.MethodGet, "/api/v2/flags", nil))
+	assert.Equal(t, http.StatusUnauthorized, v2UnauthFlags.Code)
+
+	allowedHost, err := authSvc.CreateAnonymous(context.Background(), "v2.0.0", "198.51.100.1")
+	require.NoError(t, err)
+	disallowedHost, err := authSvc.CreateAnonymous(context.Background(), "v2.0.0", "198.51.100.2")
+	require.NoError(t, err)
+	guest, err := authSvc.CreateAnonymous(context.Background(), "v2.0.0", "198.51.100.3")
+	require.NoError(t, err)
+	secondAllowedHost, err := authSvc.CreateAnonymous(context.Background(), "v2.0.0", "198.51.100.4")
+	require.NoError(t, err)
+
+	for _, id := range []string{allowedHost.AccountID, secondAllowedHost.AccountID} {
+		require.NoError(t, flagsStore.UpsertOverride(context.Background(), flags.Override{
+			FlagKey:    restcommon.FlagProximityVoiceHostEnabled,
+			TargetType: flags.TargetTypeAccountID,
+			TargetID:   id,
+			Variant:    "on",
+		}))
+	}
+
+	// GET /v2/flags returns evaluated flags + ETag and 304 Not Modified on matching If-None-Match.
+	fReq := httptest.NewRequest(http.MethodGet, "/api/v2/flags", nil)
+	fReq.Header.Set("Authorization", "Bearer "+allowedHost.AccessToken)
+	fRec := httptest.NewRecorder()
+	handler.ServeHTTP(fRec, fReq)
+	require.Equal(t, http.StatusOK, fRec.Code)
+	etag := fRec.Header().Get("ETag")
+	require.NotEmpty(t, etag)
+	var fBody restcommon.FlagsResponse
+	require.NoError(t, json.Unmarshal(fRec.Body.Bytes(), &fBody))
+	assert.True(t, fBody.Flags[restcommon.FlagProximityVoiceHostEnabled].Enabled)
+
+	fReq304 := httptest.NewRequest(http.MethodGet, "/api/v2/flags", nil)
+	fReq304.Header.Set("Authorization", "Bearer "+allowedHost.AccessToken)
+	fReq304.Header.Set("If-None-Match", etag)
+	fRec304 := httptest.NewRecorder()
+	handler.ServeHTTP(fRec304, fReq304)
+	assert.Equal(t, http.StatusNotModified, fRec304.Code)
+
+	joinRoom := func(rk string, cid, hcid int, accessTok string) (int, restcommon.RoomVoiceSessionResponse, restcommon.APIErrorResponse) {
+		body, marshalErr := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: cid, HostClientID: hcid})
+		require.NoError(t, marshalErr)
+		req := httptest.NewRequest(http.MethodPost, "/api/v2/room_voice/sessions", bytes.NewReader(body))
+		if accessTok != "" {
+			req.Header.Set("Authorization", "Bearer "+accessTok)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var rs restcommon.RoomVoiceSessionResponse
+		var apiErr restcommon.APIErrorResponse
+		if rec.Code == http.StatusOK {
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rs))
+		} else {
+			_ = json.Unmarshal(rec.Body.Bytes(), &apiErr)
+		}
+		return rec.Code, rs, apiErr
+	}
+
+	setState := func(rk, roomTok string, enabled bool, accessTok string) (int, restcommon.APIErrorResponse) {
+		body, marshalErr := json.Marshal(restcommon.SetRoomVoiceStateRequest{RoomKey: rk, Enabled: enabled})
+		require.NoError(t, marshalErr)
+		req := httptest.NewRequest(http.MethodPut, "/api/v2/room_voice/state", bytes.NewReader(body))
+		req.Header.Set(restcommon.HeaderRoomVoiceToken, roomTok)
+		if accessTok != "" {
+			req.Header.Set("Authorization", "Bearer "+accessTok)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var apiErr restcommon.APIErrorResponse
+		if rec.Code != http.StatusOK {
+			_ = json.Unmarshal(rec.Body.Bytes(), &apiErr)
+		}
+		return rec.Code, apiErr
+	}
+
+	room1 := strings.Repeat("1", 64)
+	room2 := strings.Repeat("2", 64)
+
+	// Unauthenticated enable -> 401 unauthorized.
+	code, h1, _ := joinRoom(room1, 1, 1, disallowedHost.AccessToken)
+	require.Equal(t, http.StatusOK, code)
+	stCode, apiErr := setState(room1, h1.SessionToken, true, "")
+	assert.Equal(t, http.StatusUnauthorized, stCode)
+	assert.Equal(t, restcommon.ErrorCodeUnauthorized, apiErr.Code)
+
+	// Disallowed host enable -> 403 feature_not_enabled.
+	stCode, apiErr = setState(room1, h1.SessionToken, true, disallowedHost.AccessToken)
+	assert.Equal(t, http.StatusForbidden, stCode)
+	assert.Equal(t, restcommon.ErrorCodeFeatureNotEnabled, apiErr.Code)
+
+	// Allowed host enables VC on room2 -> 200; disallowed guest joins room2 -> 200 (host-in-room propagation).
+	code, h2, _ := joinRoom(room2, 1, 1, allowedHost.AccessToken)
+	require.Equal(t, http.StatusOK, code)
+	stCode, _ = setState(room2, h2.SessionToken, true, allowedHost.AccessToken)
+	require.Equal(t, http.StatusOK, stCode)
+
+	code, _, _ = joinRoom(room2, 2, 1, guest.AccessToken)
+	assert.Equal(t, http.StatusOK, code)
+
+	// Global capacity (max_active_vc_rooms=1) rejects room1 for another allowed host -> 503 vc_capacity_reached.
+	room3 := strings.Repeat("3", 64)
+	code, h3, _ := joinRoom(room3, 1, 1, secondAllowedHost.AccessToken)
+	require.Equal(t, http.StatusOK, code)
+	stCode, apiErr = setState(room3, h3.SessionToken, true, secondAllowedHost.AccessToken)
+	assert.Equal(t, http.StatusServiceUnavailable, stCode)
+	assert.Equal(t, restcommon.ErrorCodeVCCapacityReached, apiErr.Code)
+
+	// Existing active room2 re-enable succeeds while at capacity.
+	stCode, _ = setState(room2, h2.SessionToken, true, allowedHost.AccessToken)
+	assert.Equal(t, http.StatusOK, stCode)
+
+	// Disabling room2 releases capacity so room3 can now enable VC.
+	stCode, _ = setState(room2, h2.SessionToken, false, allowedHost.AccessToken)
+	require.Equal(t, http.StatusOK, stCode)
+	stCode, _ = setState(room3, h3.SessionToken, true, secondAllowedHost.AccessToken)
+	assert.Equal(t, http.StatusOK, stCode)
+
+	// Global guest_join_enabled kill switch blocks new joins with 403 feature_not_enabled.
+	guestFlag, err := flagsStore.GetFlag(context.Background(), restcommon.FlagProximityVoiceGuestJoinEnabled)
+	require.NoError(t, err)
+	guestFlag.Enabled = false
+	require.NoError(t, flagsStore.UpsertFlag(context.Background(), *guestFlag))
+	require.NoError(t, flagsSvc.InvalidateDefinitionsCache(context.Background()))
+
+	code, _, apiErr = joinRoom(room3, 3, 1, guest.AccessToken)
+	assert.Equal(t, http.StatusForbidden, code)
+	assert.Equal(t, restcommon.ErrorCodeFeatureNotEnabled, apiErr.Code)
 }

@@ -1,6 +1,7 @@
 package roomlegacy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -34,20 +35,20 @@ func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 
 	// Invalid room keys rejected.
 	for _, bad := range []string{"", "short", strings.Repeat("A", 64), strings.Repeat("g", 64)} {
-		_, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: bad, ClientID: 1, HostClientID: 1})
+		_, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: bad, ClientID: 1, HostClientID: 1})
 		assert.ErrorIs(t, err, ErrRoomVoiceInvalidKey)
 		err = mgr.leaveSession(bad, "tok")
 		assert.ErrorIs(t, err, ErrRoomVoiceInvalidKey)
 	}
 
 	// Invalid client_id / host_client_id rejected.
-	_, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 0, HostClientID: 1})
+	_, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 0, HostClientID: 1})
 	assert.ErrorIs(t, err, ErrRoomVoiceInvalidInput)
-	_, err = mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 0})
+	_, err = mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 0})
 	assert.ErrorIs(t, err, ErrRoomVoiceInvalidInput)
 
 	// Host joins.
-	host, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{
+	host, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     1,
 		HostClientID: 1,
@@ -61,7 +62,7 @@ func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 	assert.Equal(t, now.Add(roomVoiceSessionTTL), host.ExpiresAt)
 
 	// Duplicate live client_id rejected.
-	_, err = mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{
+	_, err = mgr.joinSession(context.Background(), "10.0.0.2", "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     1,
 		HostClientID: 1,
@@ -69,7 +70,7 @@ func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 	assert.ErrorIs(t, err, ErrRoomVoiceDuplicateClient)
 
 	// Guest joins.
-	guest, err := mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{
+	guest, err := mgr.joinSession(context.Background(), "10.0.0.2", "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     2,
 		HostClientID: 1,
@@ -81,13 +82,13 @@ func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 	assert.False(t, guest.IsAuthorizedHost)
 
 	// Missing/invalid token rejected.
-	_, err = mgr.setState("10.0.0.1", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = mgr.setState(context.Background(), "10.0.0.1", "", "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	assert.ErrorIs(t, err, ErrRoomVoiceInvalidSession)
-	_, err = mgr.setState("10.0.0.1", "unknown-token", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = mgr.setState(context.Background(), "10.0.0.1", "unknown-token", "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	assert.ErrorIs(t, err, ErrRoomVoiceInvalidSession)
 
 	// Guest cannot change room state.
-	_, err = mgr.setState("10.0.0.2", guest.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = mgr.setState(context.Background(), "10.0.0.2", guest.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	assert.ErrorIs(t, err, ErrRoomVoiceNotHost)
 
 	// Subscribe both to SSE.
@@ -102,7 +103,7 @@ func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 	assert.False(t, guestSub.Initial.IsAuthorizedHost)
 
 	// Host enables VC -> both receive SSE event.
-	updated, err := mgr.setState("10.0.0.1", host.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	updated, err := mgr.setState(context.Background(), "10.0.0.1", host.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	require.NoError(t, err)
 	assert.True(t, updated.Enabled)
 	assert.Empty(t, updated.SessionToken)
@@ -124,7 +125,7 @@ func TestRoomVoiceManager_LifecycleAndValidation(t *testing.T) {
 	assert.NoError(t, mgr.leaveSession(roomKey, host.SessionToken))
 
 	// Re-creating room starts with Enabled=false.
-	fresh, err := mgr.joinSession("10.0.0.3", restcommon.RoomVoiceSessionRequest{
+	fresh, err := mgr.joinSession(context.Background(), "10.0.0.3", "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     3,
 		HostClientID: 3,
@@ -141,7 +142,7 @@ func TestRoomVoiceManager_SybilProtectionSameIP(t *testing.T) {
 	mgr.now = func() time.Time { return now }
 
 	roomKey := strings.Repeat("b", 64)
-	host, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{
+	host, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     1,
 		HostClientID: 1,
@@ -153,7 +154,7 @@ func TestRoomVoiceManager_SybilProtectionSameIP(t *testing.T) {
 	// tying with the established EffectiveHostID=1 so host 1 keeps control.
 	for i := 0; i < 4; i++ {
 		now = now.Add(time.Second)
-		att, err := mgr.joinSession("10.0.0.99", restcommon.RoomVoiceSessionRequest{
+		att, err := mgr.joinSession(context.Background(), "10.0.0.99", "", "", restcommon.RoomVoiceSessionRequest{
 			RoomKey:      roomKey,
 			ClientID:     99 + i,
 			HostClientID: 99,
@@ -163,7 +164,7 @@ func TestRoomVoiceManager_SybilProtectionSameIP(t *testing.T) {
 		assert.False(t, att.IsAuthorizedHost)
 	}
 
-	_, err = mgr.setState("10.0.0.1", host.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = mgr.setState(context.Background(), "10.0.0.1", host.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	require.NoError(t, err)
 }
 
@@ -174,14 +175,14 @@ func TestRoomVoiceManager_ThreePlayerHostMigration(t *testing.T) {
 	mgr.now = func() time.Time { return now }
 
 	roomKey := strings.Repeat("c", 64)
-	p1, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	p1, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	p2, err := mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
+	p2, err := mgr.joinSession(context.Background(), "10.0.0.2", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
 	require.NoError(t, err)
-	p3, err := mgr.joinSession("10.0.0.3", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 3, HostClientID: 1})
+	p3, err := mgr.joinSession(context.Background(), "10.0.0.3", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 3, HostClientID: 1})
 	require.NoError(t, err)
 
-	_, err = mgr.setState("10.0.0.1", p1.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = mgr.setState(context.Background(), "10.0.0.1", p1.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	require.NoError(t, err)
 
 	p2Sub, err := mgr.subscribeEvents(roomKey, p2.SessionToken)
@@ -189,9 +190,9 @@ func TestRoomVoiceManager_ThreePlayerHostMigration(t *testing.T) {
 	defer p2Sub.Unsubscribe()
 
 	// Majority (p2 and p3 from distinct IPs) reports client 2 as new host -> instant handover.
-	_, err = mgr.updateSession("10.0.0.2", p2.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
+	_, err = mgr.updateSession(context.Background(), "10.0.0.2", p2.SessionToken, "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
 	require.NoError(t, err)
-	_, err = mgr.updateSession("10.0.0.3", p3.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 3, HostClientID: 2})
+	_, err = mgr.updateSession(context.Background(), "10.0.0.3", p3.SessionToken, "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 3, HostClientID: 2})
 	require.NoError(t, err)
 
 	ev := recvEvent(t, p2Sub.Events)
@@ -200,9 +201,9 @@ func TestRoomVoiceManager_ThreePlayerHostMigration(t *testing.T) {
 	assert.True(t, ev.IsAuthorizedHost)
 
 	// Old host loses authority; new host can disable VC.
-	_, err = mgr.setState("10.0.0.1", p1.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	_, err = mgr.setState(context.Background(), "10.0.0.1", p1.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
 	assert.ErrorIs(t, err, ErrRoomVoiceNotHost)
-	off, err := mgr.setState("10.0.0.2", p2.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	off, err := mgr.setState(context.Background(), "10.0.0.2", p2.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
 	require.NoError(t, err)
 	assert.False(t, off.Enabled)
 }
@@ -214,11 +215,11 @@ func TestRoomVoiceManager_TwoPlayerCrashGraceAndHandover(t *testing.T) {
 	mgr.now = func() time.Time { return now }
 
 	roomKey := strings.Repeat("d", 64)
-	p1, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	p1, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	p2, err := mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
+	p2, err := mgr.joinSession(context.Background(), "10.0.0.2", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
 	require.NoError(t, err)
-	_, err = mgr.setState("10.0.0.1", p1.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = mgr.setState(context.Background(), "10.0.0.1", p1.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	require.NoError(t, err)
 
 	p1Sub, err := mgr.subscribeEvents(roomKey, p1.SessionToken)
@@ -229,13 +230,13 @@ func TestRoomVoiceManager_TwoPlayerCrashGraceAndHandover(t *testing.T) {
 
 	// Host crashes -> SSE disconnects.
 	p1Sub.Unsubscribe()
-	_, err = mgr.updateSession("10.0.0.2", p2.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
+	_, err = mgr.updateSession(context.Background(), "10.0.0.2", p2.SessionToken, "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
 	require.NoError(t, err)
 
 	// Within 5s grace period, p1 is retained and p2 is not yet authorized.
 	now = now.Add(roomVoiceSSEDisconnectGrace - time.Second)
 	mgr.reapNow()
-	_, err = mgr.setState("10.0.0.2", p2.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	_, err = mgr.setState(context.Background(), "10.0.0.2", p2.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
 	assert.ErrorIs(t, err, ErrRoomVoiceNotHost)
 
 	// Once 5s grace expires, reaper evicts p1 and pushes IsAuthorizedHost=true to p2.
@@ -255,20 +256,20 @@ func TestRoomVoiceManager_VanillaHostMigrationAndRecovery(t *testing.T) {
 	mgr.now = func() time.Time { return now }
 
 	roomKey := strings.Repeat("e", 64)
-	p1, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	p1, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
-	p2, err := mgr.joinSession("10.0.0.2", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
+	p2, err := mgr.joinSession(context.Background(), "10.0.0.2", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 1})
 	require.NoError(t, err)
-	_, err = mgr.setState("10.0.0.1", p1.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = mgr.setState(context.Background(), "10.0.0.1", p1.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	require.NoError(t, err)
 	p2Sub, err := mgr.subscribeEvents(roomKey, p2.SessionToken)
 	require.NoError(t, err)
 	defer p2Sub.Unsubscribe()
 
 	// Host migrates to vanilla player 99 (no session registered).
-	_, err = mgr.updateSession("10.0.0.1", p1.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 99})
+	_, err = mgr.updateSession(context.Background(), "10.0.0.1", p1.SessionToken, "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 99})
 	require.NoError(t, err)
-	_, err = mgr.updateSession("10.0.0.2", p2.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 99})
+	_, err = mgr.updateSession(context.Background(), "10.0.0.2", p2.SessionToken, "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 99})
 	require.NoError(t, err)
 
 	ev := recvEvent(t, p2Sub.Events)
@@ -276,13 +277,13 @@ func TestRoomVoiceManager_VanillaHostMigrationAndRecovery(t *testing.T) {
 	assert.Equal(t, 99, ev.EffectiveHostID)
 	assert.False(t, ev.IsAuthorizedHost)
 
-	_, err = mgr.setState("10.0.0.2", p2.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	_, err = mgr.setState(context.Background(), "10.0.0.2", p2.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
 	assert.ErrorIs(t, err, ErrRoomVoiceNotHost)
 
 	// Host migrates back to Mod of Us player 2 -> control resumes automatically.
-	_, err = mgr.updateSession("10.0.0.1", p1.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 2})
+	_, err = mgr.updateSession(context.Background(), "10.0.0.1", p1.SessionToken, "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 2})
 	require.NoError(t, err)
-	_, err = mgr.updateSession("10.0.0.2", p2.SessionToken, restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
+	_, err = mgr.updateSession(context.Background(), "10.0.0.2", p2.SessionToken, "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 2, HostClientID: 2})
 	require.NoError(t, err)
 
 	ev = recvEvent(t, p2Sub.Events)
@@ -298,7 +299,7 @@ func TestRoomVoiceManager_SSEReconnectSubIDGuard(t *testing.T) {
 	mgr.now = func() time.Time { return now }
 
 	roomKey := strings.Repeat("f", 64)
-	sess, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
+	sess, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
 	require.NoError(t, err)
 
 	sub1, err := mgr.subscribeEvents(roomKey, sess.SessionToken)
@@ -332,24 +333,24 @@ func TestRoomVoiceManager_CapacityAndRateLimits(t *testing.T) {
 
 	roomKey := strings.Repeat("1", 64)
 	for i := 0; i < roomVoiceMaxSessionsPerIPRoom; i++ {
-		_, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: i + 1, HostClientID: 1})
+		_, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: i + 1, HostClientID: 1})
 		require.NoError(t, err)
 	}
-	_, err := mgr.joinSession("10.0.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 100, HostClientID: 1})
+	_, err := mgr.joinSession(context.Background(), "10.0.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 100, HostClientID: 1})
 	assert.ErrorIs(t, err, ErrRoomVoiceRoomFull)
 
 	// Join rate limit per IP across rooms.
 	ip := "10.0.0.2"
 	for i := 0; i < roomVoiceMaxJoinsPerWindow; i++ {
 		rk := fmt.Sprintf("%064x", i+1)
-		_, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 10, HostClientID: 10})
+		_, err := mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 10, HostClientID: 10})
 		require.NoError(t, err)
 	}
-	_, err = mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 999), ClientID: 10, HostClientID: 10})
+	_, err = mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 999), ClientID: 10, HostClientID: 10})
 	assert.ErrorIs(t, err, ErrRoomVoiceRateLimited)
 
 	now = now.Add(roomVoiceRateWindow)
-	_, err = mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 999), ClientID: 10, HostClientID: 10})
+	_, err = mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 999), ClientID: 10, HostClientID: 10})
 	require.NoError(t, err)
 
 	// Room capacity limit.
@@ -358,10 +359,10 @@ func TestRoomVoiceManager_CapacityAndRateLimits(t *testing.T) {
 	mgr2.now = func() time.Time { return now }
 	for i := 0; i < roomVoiceMaxRooms; i++ {
 		rk := fmt.Sprintf("%064x", i+1000)
-		_, err := mgr2.joinSession(fmt.Sprintf("10.1.%d.%d", i/250, i%250), restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 1, HostClientID: 1})
+		_, err := mgr2.joinSession(context.Background(), fmt.Sprintf("10.1.%d.%d", i/250, i%250), "", "", restcommon.RoomVoiceSessionRequest{RoomKey: rk, ClientID: 1, HostClientID: 1})
 		require.NoError(t, err)
 	}
-	_, err = mgr2.joinSession("10.2.0.1", restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 99999), ClientID: 1, HostClientID: 1})
+	_, err = mgr2.joinSession(context.Background(), "10.2.0.1", "", "", restcommon.RoomVoiceSessionRequest{RoomKey: fmt.Sprintf("%064x", 99999), ClientID: 1, HostClientID: 1})
 	assert.ErrorIs(t, err, ErrRoomVoiceCapacity)
 }
 
@@ -375,7 +376,7 @@ func TestRoomVoiceManager_SeparatedRateLimitsForHeartbeatsAndState(t *testing.T)
 	ip := "10.0.0.50"
 	tokens := make([]string, 0, roomVoiceMaxSessionsPerIPRoom)
 	for i := 0; i < roomVoiceMaxSessionsPerIPRoom; i++ {
-		rs, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		rs, err := mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 			RoomKey:      roomKey,
 			ClientID:     i + 1,
 			HostClientID: 1,
@@ -388,7 +389,7 @@ func TestRoomVoiceManager_SeparatedRateLimitsForHeartbeatsAndState(t *testing.T)
 	for round := 0; round < 20; round++ {
 		now = now.Add(20 * time.Second)
 		for i, tok := range tokens {
-			_, err := mgr.updateSession(ip, tok, restcommon.RoomVoiceSessionRequest{
+			_, err := mgr.updateSession(context.Background(), ip, tok, "", restcommon.RoomVoiceSessionRequest{
 				RoomKey:      roomKey,
 				ClientID:     i + 1,
 				HostClientID: 1,
@@ -396,35 +397,35 @@ func TestRoomVoiceManager_SeparatedRateLimitsForHeartbeatsAndState(t *testing.T)
 			require.NoError(t, err)
 		}
 	}
-	st, err := mgr.setState(ip, tokens[0], restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	st, err := mgr.setState(context.Background(), ip, tokens[0], "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	require.NoError(t, err)
 	assert.True(t, st.Enabled)
 
 	// State write rate limit is still enforced independently.
 	for i := 1; i < roomVoiceMaxStateWritesPerWindow; i++ {
-		_, err = mgr.setState(ip, tokens[0], restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+		_, err = mgr.setState(context.Background(), ip, tokens[0], "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 		require.NoError(t, err)
 	}
-	_, err = mgr.setState(ip, tokens[0], restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	_, err = mgr.setState(context.Background(), ip, tokens[0], "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
 	assert.ErrorIs(t, err, ErrRoomVoiceRateLimited)
 
 	// Heartbeat rate limit is enforced per session at roomVoiceMaxHeartbeatsPerWindow.
 	now = now.Add(roomVoiceRateWindow)
-	fresh, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+	fresh, err := mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     1,
 		HostClientID: 1,
 	})
 	require.NoError(t, err)
 	for i := 0; i < roomVoiceMaxHeartbeatsPerWindow; i++ {
-		_, err = mgr.updateSession(ip, fresh.SessionToken, restcommon.RoomVoiceSessionRequest{
+		_, err = mgr.updateSession(context.Background(), ip, fresh.SessionToken, "", restcommon.RoomVoiceSessionRequest{
 			RoomKey:      roomKey,
 			ClientID:     1,
 			HostClientID: 1,
 		})
 		require.NoError(t, err)
 	}
-	_, err = mgr.updateSession(ip, fresh.SessionToken, restcommon.RoomVoiceSessionRequest{
+	_, err = mgr.updateSession(context.Background(), ip, fresh.SessionToken, "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     1,
 		HostClientID: 1,
@@ -440,20 +441,20 @@ func TestRoomVoiceManager_SameIPUnauthorizedSpamDoesNotStarveAuthorizedHost(t *t
 
 	roomKey := strings.Repeat("4", 64)
 	ip := "10.0.0.77"
-	host, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+	host, err := mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     1,
 		HostClientID: 1,
 	})
 	require.NoError(t, err)
-	guest, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+	guest, err := mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     2,
 		HostClientID: 1,
 	})
 	require.NoError(t, err)
 
-	st, err := mgr.setState(ip, host.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	st, err := mgr.setState(context.Background(), ip, host.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
 	require.NoError(t, err)
 	assert.True(t, st.Enabled)
 
@@ -461,9 +462,9 @@ func TestRoomVoiceManager_SameIPUnauthorizedSpamDoesNotStarveAuthorizedHost(t *t
 	var sawRateLimited bool
 	for i := 0; i < roomVoiceMaxRejectedAuthPerWindow+10; i++ {
 		if i%2 == 0 {
-			_, err = mgr.setState(ip, "invalid-token", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+			_, err = mgr.setState(context.Background(), ip, "invalid-token", "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
 		} else {
-			_, err = mgr.setState(ip, guest.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+			_, err = mgr.setState(context.Background(), ip, guest.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
 		}
 		if errors.Is(err, ErrRoomVoiceRateLimited) {
 			sawRateLimited = true
@@ -474,11 +475,11 @@ func TestRoomVoiceManager_SameIPUnauthorizedSpamDoesNotStarveAuthorizedHost(t *t
 	assert.True(t, sawRateLimited, "unauthorized spam from same IP should hit rejected-auth rate limit")
 
 	// Legitimate host from the same IP must still be able to disable VC and send heartbeats.
-	st, err = mgr.setState(ip, host.SessionToken, restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
+	st, err = mgr.setState(context.Background(), ip, host.SessionToken, "", "", restcommon.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: false})
 	require.NoError(t, err)
 	assert.False(t, st.Enabled)
 
-	hb, err := mgr.updateSession(ip, host.SessionToken, restcommon.RoomVoiceSessionRequest{
+	hb, err := mgr.updateSession(context.Background(), ip, host.SessionToken, "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     1,
 		HostClientID: 1,
@@ -498,7 +499,7 @@ func TestRoomVoiceManager_JoinNonceIdempotentRetry(t *testing.T) {
 
 	// Invalid nonces are rejected.
 	for _, bad := range []string{"short", "contains spaces 123456", strings.Repeat("z", 129)} {
-		_, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		_, err := mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 			RoomKey:      roomKey,
 			ClientID:     1,
 			HostClientID: 1,
@@ -509,7 +510,7 @@ func TestRoomVoiceManager_JoinNonceIdempotentRetry(t *testing.T) {
 
 	// Fill up all 8 slots for this IP; the 8th slot uses a nonce.
 	for i := 0; i < roomVoiceMaxSessionsPerIPRoom-1; i++ {
-		_, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+		_, err := mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 			RoomKey:      roomKey,
 			ClientID:     i + 1,
 			HostClientID: 1,
@@ -517,7 +518,7 @@ func TestRoomVoiceManager_JoinNonceIdempotentRetry(t *testing.T) {
 		require.NoError(t, err)
 	}
 	nonce := "nonce_0123456789abcdef_ABCDEFGH"
-	first, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+	first, err := mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     8,
 		HostClientID: 1,
@@ -528,7 +529,7 @@ func TestRoomVoiceManager_JoinNonceIdempotentRetry(t *testing.T) {
 
 	// Idempotent retry with matching (RoomKey, ClientID, IP, JoinNonce) succeeds even when IP room cap is full.
 	now = now.Add(5 * time.Second)
-	retry, err := mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+	retry, err := mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     8,
 		HostClientID: 1,
@@ -538,14 +539,14 @@ func TestRoomVoiceManager_JoinNonceIdempotentRetry(t *testing.T) {
 	assert.Equal(t, first.SessionToken, retry.SessionToken)
 
 	// Missing nonce, mismatched nonce, or different IP MUST fail with ErrRoomVoiceDuplicateClient.
-	_, err = mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+	_, err = mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     8,
 		HostClientID: 1,
 	})
 	assert.ErrorIs(t, err, ErrRoomVoiceDuplicateClient)
 
-	_, err = mgr.joinSession(ip, restcommon.RoomVoiceSessionRequest{
+	_, err = mgr.joinSession(context.Background(), ip, "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     8,
 		HostClientID: 1,
@@ -553,7 +554,7 @@ func TestRoomVoiceManager_JoinNonceIdempotentRetry(t *testing.T) {
 	})
 	assert.ErrorIs(t, err, ErrRoomVoiceDuplicateClient)
 
-	_, err = mgr.joinSession("10.0.0.61", restcommon.RoomVoiceSessionRequest{
+	_, err = mgr.joinSession(context.Background(), "10.0.0.61", "", "", restcommon.RoomVoiceSessionRequest{
 		RoomKey:      roomKey,
 		ClientID:     8,
 		HostClientID: 1,
