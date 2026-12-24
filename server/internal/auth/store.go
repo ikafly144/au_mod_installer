@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json/v2"
 	"errors"
@@ -20,7 +21,7 @@ type Store interface {
 	CreateAnonymousAccount(ctx context.Context, acc Account, sess Session) error
 	GetAccountByID(ctx context.Context, accountID string) (*Account, error)
 	GetAccountProviders(ctx context.Context, accountID string) ([]string, error)
-	RotateSession(ctx context.Context, oldTokenHash []byte, newSess Session, now time.Time) (*Account, error)
+	RotateSession(ctx context.Context, oldTokenHash, rotationIDHash []byte, newSess Session, now time.Time) (*Account, error)
 	LookupAPIKeyByHash(ctx context.Context, keyHash []byte, now time.Time) (*APIKey, *Account, error)
 	TouchAPIKeyLastUsed(ctx context.Context, keyID string, now time.Time) error
 }
@@ -47,10 +48,13 @@ func (s *SQLStore) CreateAnonymousAccount(ctx context.Context, acc Account, sess
 		_ = tx.Rollback()
 	}()
 
+	if acc.TokenVersion <= 0 {
+		acc.TokenVersion = 1
+	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO accounts (id, role, status, bucket_seed, created_at, last_seen_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, acc.ID, acc.Role, acc.Status, acc.BucketSeed, acc.CreatedAt, acc.LastSeenAt); err != nil {
+		INSERT INTO accounts (id, role, status, bucket_seed, token_version, created_at, last_seen_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, acc.ID, acc.Role, acc.Status, acc.BucketSeed, acc.TokenVersion, acc.CreatedAt, acc.LastSeenAt); err != nil {
 		return fmt.Errorf("insert anonymous account: %w", err)
 	}
 
@@ -76,10 +80,10 @@ func (s *SQLStore) GetAccountByID(ctx context.Context, accountID string) (*Accou
 		mergedInto sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, role, status, merged_into_id, bucket_seed, created_at, last_seen_at
+		SELECT id, role, status, merged_into_id, bucket_seed, token_version, created_at, last_seen_at
 		FROM accounts
 		WHERE id = $1
-	`, accountID).Scan(&acc.ID, &acc.Role, &acc.Status, &mergedInto, &acc.BucketSeed, &acc.CreatedAt, &acc.LastSeenAt)
+	`, accountID).Scan(&acc.ID, &acc.Role, &acc.Status, &mergedInto, &acc.BucketSeed, &acc.TokenVersion, &acc.CreatedAt, &acc.LastSeenAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrAccountNotFound
@@ -119,7 +123,14 @@ func (s *SQLStore) GetAccountProviders(ctx context.Context, accountID string) ([
 	return providers, rows.Err()
 }
 
-func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSess Session, now time.Time) (*Account, error) {
+func nullableBytes(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
+}
+
+func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash, rotationIDHash []byte, newSess Session, now time.Time) (*Account, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("auth store database not initialized")
 	}
@@ -150,11 +161,11 @@ func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSe
 		mergedInto sql.NullString
 	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT id, role, status, merged_into_id, bucket_seed, created_at, last_seen_at
+		SELECT id, role, status, merged_into_id, bucket_seed, token_version, created_at, last_seen_at
 		FROM accounts
 		WHERE id = $1
 		FOR UPDATE
-	`, accountID).Scan(&acc.ID, &acc.Role, &acc.Status, &mergedInto, &acc.BucketSeed, &acc.CreatedAt, &acc.LastSeenAt); err != nil {
+	`, accountID).Scan(&acc.ID, &acc.Role, &acc.Status, &mergedInto, &acc.BucketSeed, &acc.TokenVersion, &acc.CreatedAt, &acc.LastSeenAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrAccountNotFound
 		}
@@ -167,16 +178,18 @@ func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSe
 
 	// Re-read the target session under the account lock before checking revocation or rotating.
 	var (
-		oldID     string
-		expiresAt time.Time
-		revokedAt sql.NullTime
+		oldID             string
+		expiresAt         time.Time
+		revokedAt         sql.NullTime
+		replacedBy        sql.NullString
+		oldRotationIDHash []byte
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, account_id, expires_at, revoked_at
+		SELECT id, account_id, expires_at, revoked_at, replaced_by_session_id, rotation_id_hash
 		FROM account_sessions
 		WHERE refresh_token_hash = $1
 		FOR UPDATE
-	`, oldTokenHash).Scan(&oldID, &accountID, &expiresAt, &revokedAt)
+	`, oldTokenHash).Scan(&oldID, &accountID, &expiresAt, &revokedAt, &replacedBy, &oldRotationIDHash)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrInvalidToken
@@ -185,13 +198,79 @@ func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSe
 	}
 
 	if revokedAt.Valid {
-		// Refresh token reuse detected: revoke every active session and record the audit log atomically.
+		// Allow idempotent recovery when the client retries the exact rotation whose response was lost
+		// and the successor session has never been used or replaced.
+		if len(rotationIDHash) > 0 && len(oldRotationIDHash) > 0 &&
+			subtle.ConstantTimeCompare(oldRotationIDHash, rotationIDHash) == 1 &&
+			replacedBy.Valid {
+			var (
+				succID         string
+				succExpiresAt  time.Time
+				succRevokedAt  sql.NullTime
+				succReplacedBy sql.NullString
+			)
+			succErr := tx.QueryRowContext(ctx, `
+				SELECT id, expires_at, revoked_at, replaced_by_session_id
+				FROM account_sessions
+				WHERE id = $1
+				FOR UPDATE
+			`, replacedBy.String).Scan(&succID, &succExpiresAt, &succRevokedAt, &succReplacedBy)
+			if succErr != nil && !errors.Is(succErr, sql.ErrNoRows) {
+				return nil, fmt.Errorf("load successor session: %w", succErr)
+			}
+			if succErr == nil && !succRevokedAt.Valid && !succReplacedBy.Valid {
+				if !expiresAt.After(now) || !succExpiresAt.After(now) {
+					return nil, ErrTokenExpired
+				}
+				if acc.Status != StatusActive {
+					return nil, ErrAccountSuspended
+				}
+				newSess.AccountID = accountID
+				// Insert the new session before updating replaced_by_session_id to satisfy the FK constraint.
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO account_sessions (id, account_id, refresh_token_hash, client_version, ip_hash, expires_at, created_at)
+					VALUES ($1, $2, $3, $4, $5, $6, $7)
+				`, newSess.ID, newSess.AccountID, newSess.RefreshTokenHash, newSess.ClientVersion, newSess.IPHash, newSess.ExpiresAt, newSess.CreatedAt); err != nil {
+					return nil, fmt.Errorf("insert recovered session: %w", err)
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE account_sessions SET revoked_at = $1 WHERE id = $2
+				`, now, succID); err != nil {
+					return nil, fmt.Errorf("revoke unacknowledged successor session: %w", err)
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE account_sessions SET replaced_by_session_id = $1 WHERE id = $2
+				`, newSess.ID, oldID); err != nil {
+					return nil, fmt.Errorf("update replaced_by_session_id on recovery: %w", err)
+				}
+				acc.TokenVersion++
+				acc.LastSeenAt = now
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE accounts SET token_version = $1, last_seen_at = $2 WHERE id = $3
+				`, acc.TokenVersion, now, accountID); err != nil {
+					return nil, fmt.Errorf("bump token_version on recovery: %w", err)
+				}
+				if err := tx.Commit(); err != nil {
+					return nil, fmt.Errorf("commit idempotent session recovery: %w", err)
+				}
+				return &acc, nil
+			}
+		}
+
+		// Refresh token reuse detected: revoke every active session, bump token_version to invalidate
+		// outstanding JWTs immediately, and record the audit log atomically.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE account_sessions
 			SET revoked_at = $1
 			WHERE account_id = $2 AND revoked_at IS NULL
 		`, now, accountID); err != nil {
 			return nil, fmt.Errorf("revoke sessions after token reuse: %w", err)
+		}
+		acc.TokenVersion++
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE accounts SET token_version = $1 WHERE id = $2
+		`, acc.TokenVersion, accountID); err != nil {
+			return nil, fmt.Errorf("bump token_version after token reuse: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO audit_logs (id, actor_account_id, actor_type, action, target_type, target_id, diff_json, ip_hash, created_at)
@@ -213,18 +292,21 @@ func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSe
 		return nil, ErrAccountSuspended
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE account_sessions SET revoked_at = $1 WHERE id = $2
-	`, now, oldID); err != nil {
-		return nil, fmt.Errorf("revoke rotated session: %w", err)
-	}
-
 	newSess.AccountID = accountID
+	// Insert the new session before linking old.replaced_by_session_id to satisfy the FK constraint.
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO account_sessions (id, account_id, refresh_token_hash, client_version, ip_hash, expires_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`, newSess.ID, newSess.AccountID, newSess.RefreshTokenHash, newSess.ClientVersion, newSess.IPHash, newSess.ExpiresAt, newSess.CreatedAt); err != nil {
 		return nil, fmt.Errorf("insert rotated session: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE account_sessions
+		SET revoked_at = $1, replaced_by_session_id = $2, rotation_id_hash = $3
+		WHERE id = $4
+	`, now, newSess.ID, nullableBytes(rotationIDHash), oldID); err != nil {
+		return nil, fmt.Errorf("revoke rotated session: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -258,14 +340,14 @@ func (s *SQLStore) LookupAPIKeyByHash(ctx context.Context, keyHash []byte, now t
 		SELECT
 			k.id, k.account_id, k.name, k.key_prefix, k.key_hash, k.scopes,
 			k.mod_id_scope, k.expires_at, k.last_used_at, k.created_at, k.revoked_at,
-			a.id, a.role, a.status, a.merged_into_id, a.bucket_seed, a.created_at, a.last_seen_at
+			a.id, a.role, a.status, a.merged_into_id, a.bucket_seed, a.token_version, a.created_at, a.last_seen_at
 		FROM api_keys k
 		JOIN accounts a ON a.id = k.account_id
 		WHERE k.key_hash = $1
 	`, keyHash).Scan(
 		&k.ID, &k.AccountID, &k.Name, &k.KeyPrefix, &k.KeyHash, &scopesRaw,
 		&modIDScope, &expiresAt, &lastUsedAt, &k.CreatedAt, &revokedAt,
-		&acc.ID, &acc.Role, &acc.Status, &mergedInto, &acc.BucketSeed, &acc.CreatedAt, &acc.LastSeenAt,
+		&acc.ID, &acc.Role, &acc.Status, &mergedInto, &acc.BucketSeed, &acc.TokenVersion, &acc.CreatedAt, &acc.LastSeenAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -385,6 +467,9 @@ func (m *MemoryStore) AddAPIKey(k APIKey) {
 func (m *MemoryStore) AddAccount(a Account) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if a.TokenVersion <= 0 {
+		a.TokenVersion = 1
+	}
 	m.accounts[a.ID] = cloneAccount(a)
 }
 
@@ -414,8 +499,12 @@ func (m *MemoryStore) ActiveSessionCount(accountID string) int {
 func (m *MemoryStore) CreateAnonymousAccount(_ context.Context, acc Account, sess Session) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if acc.TokenVersion <= 0 {
+		acc.TokenVersion = 1
+	}
 	m.accounts[acc.ID] = cloneAccount(acc)
 	sess.RefreshTokenHash = append([]byte(nil), sess.RefreshTokenHash...)
+	sess.RotationIDHash = append([]byte(nil), sess.RotationIDHash...)
 	m.sessions[sess.ID] = sess
 	return nil
 }
@@ -442,7 +531,7 @@ func (m *MemoryStore) GetAccountProviders(_ context.Context, accountID string) (
 	return list, nil
 }
 
-func (m *MemoryStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSess Session, now time.Time) (*Account, error) {
+func (m *MemoryStore) RotateSession(ctx context.Context, oldTokenHash, rotationIDHash []byte, newSess Session, now time.Time) (*Account, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var (
@@ -466,6 +555,38 @@ func (m *MemoryStore) RotateSession(ctx context.Context, oldTokenHash []byte, ne
 		if !ok {
 			return nil, ErrAccountNotFound
 		}
+		if len(rotationIDHash) > 0 && len(old.RotationIDHash) > 0 &&
+			subtle.ConstantTimeCompare(old.RotationIDHash, rotationIDHash) == 1 &&
+			old.ReplacedBySessionID != nil {
+			succID := *old.ReplacedBySessionID
+			if succ, succOK := m.sessions[succID]; succOK && succ.RevokedAt == nil && succ.ReplacedBySessionID == nil {
+				if !old.ExpiresAt.After(now) || !succ.ExpiresAt.After(now) {
+					return nil, ErrTokenExpired
+				}
+				if acc.Status != StatusActive {
+					return nil, ErrAccountSuspended
+				}
+				revoked := now
+				succ.RevokedAt = &revoked
+				m.sessions[succID] = succ
+
+				newSess.AccountID = acc.ID
+				newSess.RefreshTokenHash = append([]byte(nil), newSess.RefreshTokenHash...)
+				newSess.RotationIDHash = nil
+				newSess.ReplacedBySessionID = nil
+				m.sessions[newSess.ID] = newSess
+
+				newID := newSess.ID
+				old.ReplacedBySessionID = &newID
+				m.sessions[oldID] = old
+
+				acc.TokenVersion++
+				acc.LastSeenAt = now
+				m.accounts[acc.ID] = acc
+				cp := cloneAccount(acc)
+				return &cp, nil
+			}
+		}
 		if m.auditStore != nil {
 			actorID := acc.ID
 			if err := m.auditStore.Record(ctx, audit.Entry{
@@ -487,6 +608,8 @@ func (m *MemoryStore) RotateSession(ctx context.Context, oldTokenHash []byte, ne
 				m.sessions[id] = s
 			}
 		}
+		acc.TokenVersion++
+		m.accounts[acc.ID] = acc
 		cp := cloneAccount(acc)
 		return &cp, ErrTokenReuseDetected
 	}
@@ -501,11 +624,20 @@ func (m *MemoryStore) RotateSession(ctx context.Context, oldTokenHash []byte, ne
 		return nil, ErrAccountSuspended
 	}
 	revoked := now
+	newID := newSess.ID
 	old.RevokedAt = &revoked
+	old.ReplacedBySessionID = &newID
+	if len(rotationIDHash) > 0 {
+		old.RotationIDHash = append([]byte(nil), rotationIDHash...)
+	} else {
+		old.RotationIDHash = nil
+	}
 	m.sessions[oldID] = old
 
 	newSess.AccountID = acc.ID
 	newSess.RefreshTokenHash = append([]byte(nil), newSess.RefreshTokenHash...)
+	newSess.RotationIDHash = nil
+	newSess.ReplacedBySessionID = nil
 	m.sessions[newSess.ID] = newSess
 
 	acc.LastSeenAt = now

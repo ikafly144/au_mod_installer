@@ -28,6 +28,7 @@ var (
 	ErrAccountSuspended   = errors.New("account suspended")
 	ErrInsufficientScope  = errors.New("insufficient scope")
 	ErrRateLimited        = errors.New("rate limited")
+	ErrInvalidRotationID  = errors.New("invalid rotation id")
 )
 
 // Account represents a row in the accounts table.
@@ -37,20 +38,23 @@ type Account struct {
 	Status       string
 	MergedIntoID *string
 	BucketSeed   string
+	TokenVersion int
 	CreatedAt    time.Time
 	LastSeenAt   time.Time
 }
 
 // Session represents a rotating refresh token session.
 type Session struct {
-	ID               string
-	AccountID        string
-	RefreshTokenHash []byte
-	ClientVersion    string
-	IPHash           string
-	ExpiresAt        time.Time
-	CreatedAt        time.Time
-	RevokedAt        *time.Time
+	ID                  string
+	AccountID           string
+	RefreshTokenHash    []byte
+	ClientVersion       string
+	IPHash              string
+	ExpiresAt           time.Time
+	CreatedAt           time.Time
+	RevokedAt           *time.Time
+	ReplacedBySessionID *string
+	RotationIDHash      []byte
 }
 
 // APIKey represents a scoped personal access token record.

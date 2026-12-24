@@ -3,11 +3,15 @@ package rest
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/url"
 	"strings"
 	"sync"
 )
+
+// ErrCredentialsNotFound is returned when no account credentials have been persisted yet.
+var ErrCredentialsNotFound = errors.New("account credentials not found")
 
 // NormalizeServerURL canonicalizes a server base URL for credential scoping.
 func NormalizeServerURL(raw string) string {
@@ -45,13 +49,14 @@ func CredentialStoreKey(serverURL string) string {
 
 // AccountCredentials stores the persisted anonymous/linked Mod of Us account identity.
 type AccountCredentials struct {
-	AccountID    string `json:"account_id"`
-	RefreshToken string `json:"refresh_token"`
+	AccountID         string `json:"account_id"`
+	RefreshToken      string `json:"refresh_token"`
+	PendingRotationID string `json:"pending_rotation_id,omitempty"`
 }
 
 // AccountCredentialStore persists account credentials across launcher restarts.
 type AccountCredentialStore interface {
-	Load() (*AccountCredentials, bool)
+	Load() (*AccountCredentials, error)
 	Save(creds *AccountCredentials) error
 	Clear() error
 }
@@ -67,14 +72,14 @@ func NewMemoryCredentialStore() *MemoryCredentialStore {
 	return &MemoryCredentialStore{}
 }
 
-func (m *MemoryCredentialStore) Load() (*AccountCredentials, bool) {
+func (m *MemoryCredentialStore) Load() (*AccountCredentials, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.creds == nil || m.creds.RefreshToken == "" {
-		return nil, false
+		return nil, ErrCredentialsNotFound
 	}
 	cp := *m.creds
-	return &cp, true
+	return &cp, nil
 }
 
 func (m *MemoryCredentialStore) Save(creds *AccountCredentials) error {

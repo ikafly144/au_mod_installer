@@ -3,8 +3,11 @@ package rest
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -30,15 +33,17 @@ type authManager struct {
 	store          AccountCredentialStore
 	now            func() time.Time
 
-	mu              sync.Mutex
-	loaded          bool
-	accountID       string
-	accessToken     string
-	accessExpiresAt time.Time
-	accessRefreshAt time.Time
-	refreshToken    string
-	persistDirty    bool
-	inflight        *authFlight
+	mu                sync.Mutex
+	loaded            bool
+	accountID         string
+	accessToken       string
+	accessExpiresAt   time.Time
+	accessRefreshAt   time.Time
+	refreshToken      string
+	pendingRotationID string
+	persistDirty      bool
+	inflight          *authFlight
+	onJoinFlight      func()
 }
 
 func newAuthManager(baseURL, userAgent, clientVersion string, httpClient *http.Client, store AccountCredentialStore) *authManager {
@@ -77,21 +82,37 @@ func (m *authManager) effectiveTimeout() time.Duration {
 	return defaultHTTPTimeout
 }
 
-func (m *authManager) loadLocked() {
+func generateRotationID() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate rotation id: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func (m *authManager) loadLocked() error {
 	if m.loaded {
-		return
+		return nil
 	}
-	if creds, ok := m.store.Load(); ok {
-		m.accountID = creds.AccountID
-		m.refreshToken = creds.RefreshToken
+	creds, err := m.store.Load()
+	if err != nil {
+		if errors.Is(err, ErrCredentialsNotFound) {
+			m.loaded = true
+			return nil
+		}
+		return err
 	}
+	m.accountID = creds.AccountID
+	m.refreshToken = creds.RefreshToken
+	m.pendingRotationID = creds.PendingRotationID
 	m.loaded = true
+	return nil
 }
 
 func (m *authManager) AccountID() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.loadLocked()
+	_ = m.loadLocked()
 	return m.accountID
 }
 
@@ -117,16 +138,24 @@ func (m *authManager) waitFlight(ctx context.Context, f *authFlight) (string, er
 
 func (m *authManager) EnsureAccessToken(ctx context.Context) (string, error) {
 	m.mu.Lock()
-	m.loadLocked()
+	if err := m.loadLocked(); err != nil {
+		m.mu.Unlock()
+		return "", err
+	}
 	if m.inflight != nil {
 		f := m.inflight
+		hook := m.onJoinFlight
 		m.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		return m.waitFlight(ctx, f)
 	}
 	if m.persistDirty {
 		creds := &AccountCredentials{
-			AccountID:    m.accountID,
-			RefreshToken: m.refreshToken,
+			AccountID:         m.accountID,
+			RefreshToken:      m.refreshToken,
+			PendingRotationID: m.pendingRotationID,
 		}
 		f := &authFlight{done: make(chan struct{})}
 		m.inflight = f
@@ -141,19 +170,28 @@ func (m *authManager) EnsureAccessToken(ctx context.Context) (string, error) {
 	}
 	f := &authFlight{done: make(chan struct{})}
 	m.inflight = f
+	accountID := m.accountID
 	refreshTok := m.refreshToken
+	pendingRotID := m.pendingRotationID
 	m.mu.Unlock()
 
-	go m.runFetchAndStore(f, refreshTok)
+	go m.runFetchAndStore(f, accountID, refreshTok, pendingRotID)
 	return m.waitFlight(ctx, f)
 }
 
 func (m *authManager) RefreshAfterUnauthorized(ctx context.Context, rejectedToken string) (string, error) {
 	m.mu.Lock()
-	m.loadLocked()
+	if err := m.loadLocked(); err != nil {
+		m.mu.Unlock()
+		return "", err
+	}
 	if m.inflight != nil {
 		f := m.inflight
+		hook := m.onJoinFlight
 		m.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		return m.waitFlight(ctx, f)
 	}
 	if m.persistDirty {
@@ -163,8 +201,9 @@ func (m *authManager) RefreshAfterUnauthorized(ctx context.Context, rejectedToke
 			m.accessRefreshAt = time.Time{}
 		}
 		creds := &AccountCredentials{
-			AccountID:    m.accountID,
-			RefreshToken: m.refreshToken,
+			AccountID:         m.accountID,
+			RefreshToken:      m.refreshToken,
+			PendingRotationID: m.pendingRotationID,
 		}
 		f := &authFlight{done: make(chan struct{})}
 		m.inflight = f
@@ -182,10 +221,12 @@ func (m *authManager) RefreshAfterUnauthorized(ctx context.Context, rejectedToke
 	m.accessRefreshAt = time.Time{}
 	f := &authFlight{done: make(chan struct{})}
 	m.inflight = f
+	accountID := m.accountID
 	refreshTok := m.refreshToken
+	pendingRotID := m.pendingRotationID
 	m.mu.Unlock()
 
-	go m.runFetchAndStore(f, refreshTok)
+	go m.runFetchAndStore(f, accountID, refreshTok, pendingRotID)
 	return m.waitFlight(ctx, f)
 }
 
@@ -209,13 +250,15 @@ func (m *authManager) runRetryPersist(f *authFlight, creds *AccountCredentials) 
 		m.mu.Unlock()
 		return
 	}
+	accountID := m.accountID
 	refreshTok := m.refreshToken
+	pendingRotID := m.pendingRotationID
 	m.mu.Unlock()
 
-	m.runFetchAndStore(f, refreshTok)
+	m.runFetchAndStore(f, accountID, refreshTok, pendingRotID)
 }
 
-func (m *authManager) runFetchAndStore(f *authFlight, refreshTok string) {
+func (m *authManager) runFetchAndStore(f *authFlight, accountID, refreshTok, pendingRotID string) {
 	// Detach from caller ctx so cancelling the leader does not cancel waiters sharing this flight.
 	bgCtx, cancel := context.WithTimeout(context.Background(), m.effectiveTimeout())
 	defer cancel()
@@ -226,7 +269,37 @@ func (m *authManager) runFetchAndStore(f *authFlight, refreshTok string) {
 		clearedOnAuth bool
 	)
 	if refreshTok != "" {
-		resp, err = m.postRefresh(bgCtx, refreshTok)
+		if pendingRotID == "" {
+			rotID, genErr := generateRotationID()
+			if genErr != nil {
+				m.mu.Lock()
+				f.err = genErr
+				m.inflight = nil
+				close(f.done)
+				m.mu.Unlock()
+				return
+			}
+			// Persist rotation_id before rotating so a dropped response or crash can recover idempotently.
+			if saveErr := m.store.Save(&AccountCredentials{
+				AccountID:         accountID,
+				RefreshToken:      refreshTok,
+				PendingRotationID: rotID,
+			}); saveErr != nil {
+				slog.Warn("Failed to persist pending rotation id", "error", saveErr)
+				m.mu.Lock()
+				f.err = saveErr
+				m.inflight = nil
+				close(f.done)
+				m.mu.Unlock()
+				return
+			}
+			pendingRotID = rotID
+			m.mu.Lock()
+			m.pendingRotationID = rotID
+			m.mu.Unlock()
+		}
+
+		resp, err = m.postRefresh(bgCtx, refreshTok, pendingRotID)
 		if err != nil {
 			var statusErr *HTTPStatusError
 			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
@@ -237,7 +310,7 @@ func (m *authManager) runFetchAndStore(f *authFlight, refreshTok string) {
 				}
 				resp, err = m.postAnonymous(bgCtx)
 			} else {
-				// Network / 5xx / 429 / insecure transport error: keep stored refresh token intact for retry.
+				// Network / 5xx / 429 / insecure transport error: keep stored refresh token and pending rotation_id intact.
 				m.mu.Lock()
 				f.err = err
 				m.inflight = nil
@@ -255,6 +328,7 @@ func (m *authManager) runFetchAndStore(f *authFlight, refreshTok string) {
 		if clearedOnAuth {
 			m.accountID = ""
 			m.refreshToken = ""
+			m.pendingRotationID = ""
 			m.accessToken = ""
 			m.accessExpiresAt = time.Time{}
 			m.accessRefreshAt = time.Time{}
@@ -278,6 +352,7 @@ func (m *authManager) runFetchAndStore(f *authFlight, refreshTok string) {
 	m.mu.Lock()
 	m.accountID = resp.AccountID
 	m.refreshToken = resp.RefreshToken
+	m.pendingRotationID = ""
 	m.setAccessTokenLocked(resp.AccessToken, resp.AccessExpiresAt)
 	m.loaded = true
 	if saveErr != nil {
@@ -303,10 +378,11 @@ func (m *authManager) postAnonymous(ctx context.Context) (*commonrest.AuthTokenR
 	return &rs, nil
 }
 
-func (m *authManager) postRefresh(ctx context.Context, refreshToken string) (*commonrest.AuthTokenResponse, error) {
+func (m *authManager) postRefresh(ctx context.Context, refreshToken, rotationID string) (*commonrest.AuthTokenResponse, error) {
 	var rs commonrest.AuthTokenResponse
 	err := m.postJSON(ctx, commonrest.EndpointAuthRefresh.Compile(nil), commonrest.AuthRefreshRequest{
 		RefreshToken:  refreshToken,
+		RotationID:    rotationID,
 		ClientVersion: m.clientVersion,
 	}, &rs)
 	if err != nil {

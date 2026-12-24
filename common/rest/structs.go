@@ -100,6 +100,7 @@ type AuthAnonymousRequest struct {
 
 type AuthRefreshRequest struct {
 	RefreshToken  string `json:"refresh_token"`
+	RotationID    string `json:"rotation_id,omitempty"`
 	ClientVersion string `json:"client_version,omitempty"`
 }
 

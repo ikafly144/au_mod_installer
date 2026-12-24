@@ -250,7 +250,7 @@ func (c *clientImpl) doRoomVoiceWithHeaders(timeout time.Duration, endpoint *res
 			reqHeaders["Authorization"] = "Bearer " + token
 			err = c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, reqHeaders, rqBody, rsBody)
 			var statusErr *HTTPStatusError
-			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
+			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized && statusErr.Code == rest.ErrorCodeUnauthorized {
 				retryAuthCtx, retryAuthCancel := context.WithTimeout(ctx, authBudget)
 				newToken, refreshErr := c.auth.RefreshAfterUnauthorized(retryAuthCtx, token)
 				retryAuthCancel()

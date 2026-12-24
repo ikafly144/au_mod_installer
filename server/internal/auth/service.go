@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode"
 	"uuid"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
@@ -95,12 +96,13 @@ func (s *Service) CreateAnonymous(ctx context.Context, clientVersion, ip string)
 
 	refreshExp := now.Add(s.refreshTTL)
 	acc := Account{
-		ID:         accountID,
-		Role:       RoleUser,
-		Status:     StatusActive,
-		BucketSeed: bucketSeed,
-		CreatedAt:  now,
-		LastSeenAt: now,
+		ID:           accountID,
+		Role:         RoleUser,
+		Status:       StatusActive,
+		BucketSeed:   bucketSeed,
+		TokenVersion: 1,
+		CreatedAt:    now,
+		LastSeenAt:   now,
 	}
 	sess := Session{
 		ID:               uuid.NewV7().String(),
@@ -115,7 +117,7 @@ func (s *Service) CreateAnonymous(ctx context.Context, clientVersion, ip string)
 		return nil, err
 	}
 
-	accessToken, accessExp, err := s.tokens.SignAccessToken(acc.ID, acc.Role, now)
+	accessToken, accessExp, err := s.tokens.SignAccessToken(acc.ID, acc.Role, acc.TokenVersion, now)
 	if err != nil {
 		return nil, err
 	}
@@ -130,8 +132,26 @@ func (s *Service) CreateAnonymous(ctx context.Context, clientVersion, ip string)
 	}, nil
 }
 
+func validateRotationID(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) < 16 || len(trimmed) > 128 {
+		return "", ErrInvalidRotationID
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", ErrInvalidRotationID
+		}
+	}
+	return trimmed, nil
+}
+
 // Refresh rotates a valid refresh token and detects reuse of previously rotated tokens.
-func (s *Service) Refresh(ctx context.Context, rawRefreshToken, clientVersion, ip string) (*rest.AuthTokenResponse, error) {
+// When rotationID matches a previously rotated session whose successor has never been used,
+// the server idempotently re-issues a fresh session and bumps token_version.
+func (s *Service) Refresh(ctx context.Context, rawRefreshToken, rawRotationID, clientVersion, ip string) (*rest.AuthTokenResponse, error) {
 	if s.limiter != nil {
 		allowed, err := s.limiter.Allow(ctx, refreshRateNamespace, ip, refreshRateLimit, refreshRateWindow)
 		if err != nil {
@@ -145,6 +165,15 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken, clientVersion, i
 	rawRefreshToken = strings.TrimSpace(rawRefreshToken)
 	if !strings.HasPrefix(rawRefreshToken, RefreshTokenPrefix) {
 		return nil, ErrInvalidToken
+	}
+
+	rotationID, err := validateRotationID(rawRotationID)
+	if err != nil {
+		return nil, err
+	}
+	var rotationIDHash []byte
+	if rotationID != "" {
+		rotationIDHash = HashToken(rotationID)
 	}
 
 	now := s.now().UTC()
@@ -165,12 +194,12 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken, clientVersion, i
 		CreatedAt:        now,
 	}
 
-	acc, err := s.store.RotateSession(ctx, oldHash, newSess, now)
+	acc, err := s.store.RotateSession(ctx, oldHash, rotationIDHash, newSess, now)
 	if err != nil {
 		return nil, err
 	}
 
-	accessToken, accessExp, err := s.tokens.SignAccessToken(acc.ID, acc.Role, now)
+	accessToken, accessExp, err := s.tokens.SignAccessToken(acc.ID, acc.Role, acc.TokenVersion, now)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +267,7 @@ func (s *Service) AuthenticateBearer(ctx context.Context, rawToken string) (*Pri
 		}, nil
 	}
 
-	accountID, _, err := s.tokens.VerifyAccessToken(rawToken, now)
+	accountID, _, tokenVersion, err := s.tokens.VerifyAccessToken(rawToken, now)
 	if err != nil {
 		return nil, err
 	}
@@ -251,6 +280,9 @@ func (s *Service) AuthenticateBearer(ctx context.Context, rawToken string) (*Pri
 	}
 	if acc.Status != StatusActive {
 		return nil, ErrAccountSuspended
+	}
+	if acc.TokenVersion != tokenVersion {
+		return nil, ErrInvalidToken
 	}
 	var scopes []string
 	if acc.Role == RoleAdmin {

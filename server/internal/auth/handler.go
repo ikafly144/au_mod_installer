@@ -53,7 +53,7 @@ func RegisterPublicRoutes(api *gin.RouterGroup, svc *Service) {
 			return
 		}
 
-		res, err := svc.Refresh(ctx.Request.Context(), req.RefreshToken, req.ClientVersion, ctx.ClientIP())
+		res, err := svc.Refresh(ctx.Request.Context(), req.RefreshToken, req.RotationID, req.ClientVersion, ctx.ClientIP())
 		if err != nil {
 			writeAuthError(ctx, err)
 			return

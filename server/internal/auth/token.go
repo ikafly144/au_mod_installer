@@ -22,7 +22,8 @@ const (
 )
 
 type accessClaims struct {
-	Role string `json:"role"`
+	Role         string `json:"role"`
+	TokenVersion int    `json:"ver"`
 	jwt.RegisteredClaims
 }
 
@@ -53,12 +54,16 @@ func (m *TokenManager) AccessTTL() time.Duration {
 	return m.accessTTL
 }
 
-// SignAccessToken issues a signed HS256 JWT access token for accountID and role.
-func (m *TokenManager) SignAccessToken(accountID, role string, now time.Time) (string, time.Time, error) {
+// SignAccessToken issues a signed HS256 JWT access token for accountID, role, and tokenVersion.
+func (m *TokenManager) SignAccessToken(accountID, role string, tokenVersion int, now time.Time) (string, time.Time, error) {
+	if tokenVersion <= 0 {
+		return "", time.Time{}, fmt.Errorf("token version must be positive")
+	}
 	nowUTC := now.UTC()
 	exp := nowUTC.Add(m.accessTTL)
 	claims := accessClaims{
-		Role: role,
+		Role:         role,
+		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    JWTIssuer,
 			Audience:  jwt.ClaimStrings{JWTAudience},
@@ -77,9 +82,9 @@ func (m *TokenManager) SignAccessToken(accountID, role string, now time.Time) (s
 }
 
 // VerifyAccessToken validates an HS256 JWT access token against issuer, audience, and expiry at now.
-func (m *TokenManager) VerifyAccessToken(raw string, now time.Time) (string, string, error) {
+func (m *TokenManager) VerifyAccessToken(raw string, now time.Time) (string, string, int, error) {
 	if raw == "" {
-		return "", "", ErrInvalidToken
+		return "", "", 0, ErrInvalidToken
 	}
 	claims := &accessClaims{}
 	parsed, err := jwt.ParseWithClaims(
@@ -93,14 +98,14 @@ func (m *TokenManager) VerifyAccessToken(raw string, now time.Time) (string, str
 	)
 	if err != nil {
 		if errors.Is(err, jwt.ErrTokenExpired) {
-			return "", "", ErrTokenExpired
+			return "", "", 0, ErrTokenExpired
 		}
-		return "", "", ErrInvalidToken
+		return "", "", 0, ErrInvalidToken
 	}
-	if !parsed.Valid || claims.Subject == "" {
-		return "", "", ErrInvalidToken
+	if !parsed.Valid || claims.Subject == "" || claims.TokenVersion <= 0 {
+		return "", "", 0, ErrInvalidToken
 	}
-	return claims.Subject, claims.Role, nil
+	return claims.Subject, claims.Role, claims.TokenVersion, nil
 }
 
 // GenerateRefreshToken creates a CSPRNG opaque refresh token and its SHA-256 digest.

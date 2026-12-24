@@ -55,6 +55,8 @@ func writeAuthError(ctx *gin.Context, err error) {
 		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "invalid credentials")
 	case errors.Is(err, ErrInsufficientScope):
 		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "insufficient scope")
+	case errors.Is(err, ErrInvalidRotationID):
+		httputil.WriteError(ctx, http.StatusBadRequest, "", "invalid rotation_id")
 	case errors.Is(err, ErrRateLimited):
 		httputil.WriteError(ctx, http.StatusTooManyRequests, rest.ErrorCodeRateLimited, "rate limited")
 	default:
