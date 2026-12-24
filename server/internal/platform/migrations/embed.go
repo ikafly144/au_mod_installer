@@ -6,10 +6,24 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"time"
 
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 )
+
+const defaultSessionUnlockTimeout = 5 * time.Second
+
+type timeoutSessionLocker struct {
+	lock.SessionLocker
+	unlockTimeout time.Duration
+}
+
+func (l *timeoutSessionLocker) SessionUnlock(ctx context.Context, conn *sql.Conn) error {
+	unlockCtx, cancel := context.WithTimeout(ctx, l.unlockTimeout)
+	defer cancel()
+	return l.SessionLocker.SessionUnlock(unlockCtx, conn)
+}
 
 //go:embed sql/*.sql
 var embeddedSQL embed.FS
@@ -30,7 +44,11 @@ func NewProvider(db *sql.DB) (*goose.Provider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initialize postgres session locker: %w", err)
 	}
-	provider, err := goose.NewProvider(goose.DialectPostgres, db, sqlFS, goose.WithSessionLocker(locker))
+	boundedLocker := &timeoutSessionLocker{
+		SessionLocker: locker,
+		unlockTimeout: defaultSessionUnlockTimeout,
+	}
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, sqlFS, goose.WithSessionLocker(boundedLocker))
 	if err != nil {
 		return nil, fmt.Errorf("initialize goose provider: %w", err)
 	}

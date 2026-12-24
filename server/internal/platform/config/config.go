@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -28,6 +30,59 @@ type Config struct {
 	VersionInfoTTL time.Duration
 	TrustedProxies []string
 	IPHashSalt     string
+}
+
+// ResolveDatabaseURL returns the PostgreSQL connection string.
+// An explicit DATABASE_URL takes precedence; otherwise, when any POSTGRES_*
+// variable is set, a URI-encoded DSN is built via url.UserPassword so special
+// characters in POSTGRES_PASSWORD cannot break URL parsing.
+func ResolveDatabaseURL() string {
+	if explicit := strings.TrimSpace(os.Getenv("DATABASE_URL")); explicit != "" {
+		return explicit
+	}
+
+	host := strings.TrimSpace(os.Getenv("POSTGRES_HOST"))
+	port := strings.TrimSpace(os.Getenv("POSTGRES_PORT"))
+	dbName := strings.TrimSpace(os.Getenv("POSTGRES_DB"))
+	user := strings.TrimSpace(os.Getenv("POSTGRES_USER"))
+	rawPassword := os.Getenv("POSTGRES_PASSWORD")
+	sslMode := strings.TrimSpace(os.Getenv("POSTGRES_SSLMODE"))
+
+	if host == "" && port == "" && dbName == "" && user == "" && rawPassword == "" && sslMode == "" {
+		return ""
+	}
+
+	if host == "" {
+		host = "localhost"
+	}
+	if port == "" {
+		port = "5432"
+	}
+	if dbName == "" {
+		dbName = "au_mod_installer"
+	}
+	if user == "" {
+		user = "postgres"
+	}
+	if sslMode == "" {
+		sslMode = "disable"
+	}
+
+	userInfo := url.User(user)
+	if rawPassword != "" {
+		userInfo = url.UserPassword(user, rawPassword)
+	}
+	q := url.Values{}
+	q.Set("sslmode", sslMode)
+
+	u := url.URL{
+		Scheme:   "postgres",
+		User:     userInfo,
+		Host:     net.JoinHostPort(host, port),
+		Path:     "/" + dbName,
+		RawQuery: q.Encode(),
+	}
+	return u.String()
 }
 
 // Overrides allows CLI flags to override defaults before environment variables are applied.
@@ -76,7 +131,7 @@ func Load(ov Overrides) (Config, []string, error) {
 	if v := strings.TrimSpace(os.Getenv("API_SCHEMAS")); v != "" {
 		cfg.APISchemas = v
 	}
-	cfg.DatabaseURL = strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	cfg.DatabaseURL = ResolveDatabaseURL()
 	cfg.ValkeyURL = strings.TrimSpace(os.Getenv("VALKEY_URL"))
 	cfg.GitHubToken = os.Getenv("GITHUB_TOKEN")
 	cfg.IPHashSalt = os.Getenv("IP_HASH_SALT")

@@ -67,7 +67,7 @@ func runMigrateCommand(ctx context.Context, args []string) error {
 		action = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	}
 
-	pg, err := db.Open(ctx, strings.TrimSpace(os.Getenv("DATABASE_URL")))
+	pg, err := db.Open(ctx, config.ResolveDatabaseURL())
 	if err != nil {
 		return err
 	}
@@ -106,35 +106,65 @@ func runMigrateCommand(ctx context.Context, args []string) error {
 
 func runBootstrapAdminCommand(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("bootstrap-admin", flag.ContinueOnError)
-	keyName := fs.String("name", "bootstrap-admin", "Human-readable name for the initial admin API key")
+	keyName := fs.String("name", "bootstrap-admin", "Human-readable name for the admin API key")
+	outputPath := fs.String("output", "", "Optional path to write credentials exclusively (mode 0600); defaults to stdout")
+	reissue := fs.Bool("reissue", false, "Issue a new admin:* API key for an existing active admin account")
+	revokeExisting := fs.Bool("revoke-existing", false, "With --reissue, revoke existing active API keys of that admin")
+	accountID := fs.String("account-id", "", "With --reissue, target active admin account ID when multiple exist")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	pg, err := db.Open(ctx, strings.TrimSpace(os.Getenv("DATABASE_URL")))
+	opts := BootstrapAdminOptions{
+		KeyName:        *keyName,
+		Reissue:        *reissue,
+		RevokeExisting: *revokeExisting,
+		AccountID:      *accountID,
+	}
+	if err := validateBootstrapOptions(opts); err != nil {
+		return err
+	}
+
+	pg, err := db.Open(ctx, config.ResolveDatabaseURL())
 	if err != nil {
 		return err
 	}
 	defer pg.Close()
 
-	res, err := bootstrapAdmin(ctx, pg.SQL, *keyName)
+	outPath := strings.TrimSpace(*outputPath)
+	var (
+		wroteFile   bool
+		wroteStdout bool
+	)
+	_, err = bootstrapAdmin(ctx, pg.SQL, opts, func(res *BootstrapAdminResult) error {
+		content := formatBootstrapOutput(res)
+		if outPath != "" {
+			if err := writeBootstrapFile(outPath, content); err != nil {
+				return err
+			}
+			wroteFile = true
+			return nil
+		}
+		if _, err := os.Stdout.WriteString(content); err != nil {
+			return err
+		}
+		wroteStdout = true
+		return nil
+	})
 	if err != nil {
+		if wroteFile {
+			_ = os.Remove(outPath)
+		}
+		if wroteStdout {
+			_, _ = os.Stderr.WriteString("WARNING: database transaction failed after writing credentials; the printed token is NOT valid.\n")
+		}
 		return err
 	}
 
-	var sb strings.Builder
-	sb.WriteString("Admin account created (this token is shown ONLY once):\n")
-	sb.WriteString("  account_id: ")
-	sb.WriteString(res.AccountID)
-	sb.WriteString("\n  api_key_id: ")
-	sb.WriteString(res.KeyRecordID)
-	sb.WriteString("\n  key_prefix: ")
-	sb.WriteString(res.KeyPrefix)
-	sb.WriteString("\n  token:      ")
-	sb.WriteString(res.PlainToken)
-	sb.WriteByte('\n')
-	if _, err := os.Stdout.WriteString(sb.String()); err != nil {
-		return fmt.Errorf("write bootstrap output: %w", err)
+	if outPath != "" {
+		if _, err := os.Stdout.WriteString("Admin credentials written to " + outPath + "\n"); err != nil {
+			return fmt.Errorf("write confirmation: %w", err)
+		}
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/assert"
@@ -88,4 +89,34 @@ func TestMigrations_PostgresUpDownRoundTrip(t *testing.T) {
 	res, err = Up(ctx, db)
 	require.NoError(t, err)
 	assert.Len(t, res, 3)
+}
+
+type captureDeadlineLocker struct {
+	hasDeadline bool
+	remaining   time.Duration
+}
+
+func (c *captureDeadlineLocker) SessionLock(context.Context, *sql.Conn) error { return nil }
+
+func (c *captureDeadlineLocker) SessionUnlock(ctx context.Context, _ *sql.Conn) error {
+	dl, ok := ctx.Deadline()
+	c.hasDeadline = ok
+	if ok {
+		c.remaining = time.Until(dl)
+	}
+	return nil
+}
+
+func TestTimeoutSessionLocker_BoundsWithoutCancelContext(t *testing.T) {
+	inner := &captureDeadlineLocker{}
+	wrapped := &timeoutSessionLocker{
+		SessionLocker: inner,
+		unlockTimeout: 5 * time.Second,
+	}
+
+	err := wrapped.SessionUnlock(context.WithoutCancel(context.Background()), nil)
+	require.NoError(t, err)
+	assert.True(t, inner.hasDeadline, "SessionUnlock must receive a context with a deadline")
+	assert.Greater(t, inner.remaining, time.Duration(0))
+	assert.LessOrEqual(t, inner.remaining, 5*time.Second)
 }

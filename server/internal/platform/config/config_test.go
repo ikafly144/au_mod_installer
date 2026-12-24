@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,4 +50,47 @@ func TestLoad_InvalidVersionInfoTTLWarns(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, cfg.VersionInfoTTL)
 	assert.Len(t, warnings, 1)
+}
+
+func TestResolveDatabaseURL(t *testing.T) {
+	t.Run("empty when nothing set", func(t *testing.T) {
+		t.Setenv("DATABASE_URL", "")
+		t.Setenv("POSTGRES_HOST", "")
+		t.Setenv("POSTGRES_PORT", "")
+		t.Setenv("POSTGRES_DB", "")
+		t.Setenv("POSTGRES_USER", "")
+		t.Setenv("POSTGRES_PASSWORD", "")
+		t.Setenv("POSTGRES_SSLMODE", "")
+
+		assert.Empty(t, ResolveDatabaseURL())
+	})
+
+	t.Run("explicit DATABASE_URL overrides POSTGRES_*", func(t *testing.T) {
+		t.Setenv("DATABASE_URL", "postgres://override:secret@custom:5433/other?sslmode=require")
+		t.Setenv("POSTGRES_HOST", "postgres")
+		t.Setenv("POSTGRES_PASSWORD", "abc%zz")
+
+		assert.Equal(t, "postgres://override:secret@custom:5433/other?sslmode=require", ResolveDatabaseURL())
+	})
+
+	t.Run("encodes special characters in POSTGRES_PASSWORD", func(t *testing.T) {
+		for _, pw := range []string{"abc%zz", "p@ss:w/rd#1?x", " lead & trail "} {
+			t.Setenv("DATABASE_URL", "")
+			t.Setenv("POSTGRES_HOST", "postgres")
+			t.Setenv("POSTGRES_PORT", "5432")
+			t.Setenv("POSTGRES_DB", "au_mod_installer")
+			t.Setenv("POSTGRES_USER", "my:user")
+			t.Setenv("POSTGRES_PASSWORD", pw)
+			t.Setenv("POSTGRES_SSLMODE", "disable")
+
+			dsn := ResolveDatabaseURL()
+			parsed, err := pgconn.ParseConfig(dsn)
+			require.NoError(t, err, "password=%q dsn=%q", pw, dsn)
+			assert.Equal(t, "postgres", parsed.Host)
+			assert.Equal(t, uint16(5432), parsed.Port)
+			assert.Equal(t, "au_mod_installer", parsed.Database)
+			assert.Equal(t, "my:user", parsed.User)
+			assert.Equal(t, pw, parsed.Password)
+		}
+	})
 }

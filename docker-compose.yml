@@ -8,11 +8,11 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql
     environment:
-      - POSTGRES_DB=au_mod_installer
-      - POSTGRES_USER=postgres
+      - POSTGRES_DB=${POSTGRES_DB:-au_mod_installer}
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-password}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d au_mod_installer"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 3s
       start_period: 5s
@@ -62,7 +62,13 @@ services:
       - ADDR=:8180
       - METRICS_ADDR=${METRICS_ADDR:-:9090}
       - API_SCHEMAS=${API_SCHEMAS:-v1,v2}
-      - DATABASE_URL=${DATABASE_URL:-postgres://postgres:${POSTGRES_PASSWORD:-password}@postgres:5432/au_mod_installer?sslmode=disable}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - POSTGRES_HOST=${POSTGRES_HOST:-postgres}
+      - POSTGRES_PORT=${POSTGRES_PORT:-5432}
+      - POSTGRES_DB=${POSTGRES_DB:-au_mod_installer}
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-password}
+      - POSTGRES_SSLMODE=${POSTGRES_SSLMODE:-disable}
       - VALKEY_URL=${VALKEY_URL:-redis://valkey:6379/0}
       - AUTO_MIGRATE=${AUTO_MIGRATE:-false}
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
