@@ -22,7 +22,7 @@ require (
 	github.com/urfave/cli/v3 v3.16.0
 	github.com/zzl/go-win32api/v2 v2.2.0
 	golang.org/x/mod v0.44.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 	gorm.io/driver/postgres v1.6.3
 	gorm.io/gorm v1.31.2
