@@ -1,0 +1,96 @@
+package config
+
+import (
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestLoad_DefaultsAndEnvPrecedence(t *testing.T) {
+	t.Setenv("ADDR", "")
+	t.Setenv("METRICS_ADDR", ":9090")
+	t.Setenv("PATH_PREFIX", "/custom")
+	t.Setenv("API_SCHEMAS", "v1:deprecated,v2")
+	t.Setenv("DATABASE_URL", "postgres://u:p@db:5432/app")
+	t.Setenv("VALKEY_URL", "redis://valkey:6379/0")
+	t.Setenv("AUTO_MIGRATE", "true")
+	t.Setenv("VERSION_INFO_TTL", "5m")
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1/32, 172.16.0.0/12")
+
+	cfg, warnings, err := Load(Overrides{
+		Addr:       ":8180",
+		PathPrefix: "/ignored",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+	assert.Equal(t, ":8180", cfg.Addr)
+	assert.Equal(t, ":9090", cfg.MetricsAddr)
+	assert.Equal(t, "/custom", cfg.PathPrefix)
+	assert.Equal(t, "v1:deprecated,v2", cfg.APISchemas)
+	assert.Equal(t, "postgres://u:p@db:5432/app", cfg.DatabaseURL)
+	assert.Equal(t, "redis://valkey:6379/0", cfg.ValkeyURL)
+	assert.True(t, cfg.AutoMigrate)
+	assert.Equal(t, 5*time.Minute, cfg.VersionInfoTTL)
+	assert.Equal(t, []string{"127.0.0.1/32", "172.16.0.0/12"}, cfg.TrustedProxies)
+}
+
+func TestLoad_InvalidAutoMigrateFails(t *testing.T) {
+	t.Setenv("AUTO_MIGRATE", "not-a-bool")
+	_, _, err := Load(Overrides{})
+	assert.Error(t, err)
+}
+
+func TestLoad_InvalidVersionInfoTTLWarns(t *testing.T) {
+	t.Setenv("AUTO_MIGRATE", "")
+	t.Setenv("VERSION_INFO_TTL", "bad-duration")
+	cfg, warnings, err := Load(Overrides{})
+	require.NoError(t, err)
+	assert.Zero(t, cfg.VersionInfoTTL)
+	assert.Len(t, warnings, 1)
+}
+
+func TestResolveDatabaseURL(t *testing.T) {
+	t.Run("empty when nothing set", func(t *testing.T) {
+		t.Setenv("DATABASE_URL", "")
+		t.Setenv("POSTGRES_HOST", "")
+		t.Setenv("POSTGRES_PORT", "")
+		t.Setenv("POSTGRES_DB", "")
+		t.Setenv("POSTGRES_USER", "")
+		t.Setenv("POSTGRES_PASSWORD", "")
+		t.Setenv("POSTGRES_SSLMODE", "")
+
+		assert.Empty(t, ResolveDatabaseURL())
+	})
+
+	t.Run("explicit DATABASE_URL overrides POSTGRES_*", func(t *testing.T) {
+		t.Setenv("DATABASE_URL", "postgres://override:secret@custom:5433/other?sslmode=require")
+		t.Setenv("POSTGRES_HOST", "postgres")
+		t.Setenv("POSTGRES_PASSWORD", "abc%zz")
+
+		assert.Equal(t, "postgres://override:secret@custom:5433/other?sslmode=require", ResolveDatabaseURL())
+	})
+
+	t.Run("encodes special characters in POSTGRES_PASSWORD", func(t *testing.T) {
+		for _, pw := range []string{"abc%zz", "p@ss:w/rd#1?x", " lead & trail "} {
+			t.Setenv("DATABASE_URL", "")
+			t.Setenv("POSTGRES_HOST", "postgres")
+			t.Setenv("POSTGRES_PORT", "5432")
+			t.Setenv("POSTGRES_DB", "au_mod_installer")
+			t.Setenv("POSTGRES_USER", "my:user")
+			t.Setenv("POSTGRES_PASSWORD", pw)
+			t.Setenv("POSTGRES_SSLMODE", "disable")
+
+			dsn := ResolveDatabaseURL()
+			parsed, err := pgconn.ParseConfig(dsn)
+			require.NoError(t, err, "password=%q dsn=%q", pw, dsn)
+			assert.Equal(t, "postgres", parsed.Host)
+			assert.Equal(t, uint16(5432), parsed.Port)
+			assert.Equal(t, "au_mod_installer", parsed.Database)
+			assert.Equal(t, "my:user", parsed.User)
+			assert.Equal(t, pw, parsed.Password)
+		}
+	})
+}

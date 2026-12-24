@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -9,15 +10,20 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
 
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/config"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/db"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/migrations"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 	gormrepo "github.com/ikafly144/au_mod_installer/v2/server/repository/gorm"
-	"github.com/ikafly144/au_mod_installer/v2/server/service"
 )
 
 func main() {
@@ -25,110 +31,309 @@ func main() {
 	handler := zerolog.NewSlogHandler(zl)
 	slog.SetDefault(slog.New(handler))
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if err := realMain(ctx); err != nil {
+	if err := realMain(ctx, os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		slog.ErrorContext(ctx, err.Error())
+		os.Exit(1)
 	}
 }
 
-func realMain(ctx context.Context) error {
-	var addr = flag.String("addr", ":8080", "Address to listen on")
-	var pathPrefix = flag.String("path-prefix", "/api", "Path prefix for API endpoints")
-	var apiSchemas = flag.String("api-schemas", DefaultAPISchemasSpec, "Comma-separated API schema mounts (e.g. v1,v2 or v1:deprecated,v2,staging:latest)")
-	var basePath = flag.String("base-path", "", "Deprecated: ignored; use -api-schemas / API_SCHEMAS instead")
-	flag.Parse()
+func realMain(ctx context.Context, args []string) error {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "migrate":
+			return runMigrateCommand(ctx, args[1:])
+		case "bootstrap-admin":
+			return runBootstrapAdminCommand(ctx, args[1:])
+		default:
+			return fmt.Errorf("unknown subcommand %q (supported: migrate, bootstrap-admin)", args[0])
+		}
+	}
+	return runServer(ctx, args)
+}
 
-	// read from environment variables
-	if envAddr := os.Getenv("ADDR"); envAddr != "" {
-		*addr = envAddr
+func runMigrateCommand(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	if envPathPrefix := os.Getenv("PATH_PREFIX"); envPathPrefix != "" {
-		*pathPrefix = envPathPrefix
+	action := "up"
+	if fs.NArg() > 0 {
+		action = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	}
-	if envAPISchemas := os.Getenv("API_SCHEMAS"); envAPISchemas != "" {
-		*apiSchemas = envAPISchemas
+
+	pg, err := db.Open(ctx, config.ResolveDatabaseURL())
+	if err != nil {
+		return err
 	}
-	if *basePath != "" || os.Getenv("BASE_PATH") != "" {
+	defer pg.Close()
+
+	switch action {
+	case "up":
+		results, err := migrations.Up(ctx, pg.SQL)
+		if err != nil {
+			return fmt.Errorf("migrate up failed: %w", err)
+		}
+		slog.InfoContext(ctx, "Database migrations applied", "count", len(results))
+		return nil
+	case "down":
+		res, err := migrations.Down(ctx, pg.SQL)
+		if err != nil {
+			return fmt.Errorf("migrate down failed: %w", err)
+		}
+		if res != nil {
+			slog.InfoContext(ctx, "Rolled back database migration", "version", res.Source.Version)
+		}
+		return nil
+	case "status":
+		statuses, err := migrations.Status(ctx, pg.SQL)
+		if err != nil {
+			return fmt.Errorf("migrate status failed: %w", err)
+		}
+		for _, st := range statuses {
+			fmt.Printf("%05d\t%-8s\t%s\n", st.Source.Version, st.State, st.Source.Path)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown migrate action %q (supported: up, down, status)", action)
+	}
+}
+
+func runBootstrapAdminCommand(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("bootstrap-admin", flag.ContinueOnError)
+	keyName := fs.String("name", "bootstrap-admin", "Human-readable name for the admin API key")
+	outputPath := fs.String("output", "", "Optional path to write credentials exclusively (mode 0600); defaults to stdout")
+	reissue := fs.Bool("reissue", false, "Issue a new admin:* API key for an existing active admin account")
+	revokeExisting := fs.Bool("revoke-existing", false, "With --reissue, revoke existing active API keys of that admin")
+	accountID := fs.String("account-id", "", "With --reissue, target active admin account ID when multiple exist")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	opts := BootstrapAdminOptions{
+		KeyName:        *keyName,
+		Reissue:        *reissue,
+		RevokeExisting: *revokeExisting,
+		AccountID:      *accountID,
+	}
+	if err := validateBootstrapOptions(opts); err != nil {
+		return err
+	}
+
+	pg, err := db.Open(ctx, config.ResolveDatabaseURL())
+	if err != nil {
+		return err
+	}
+	defer pg.Close()
+
+	outPath := strings.TrimSpace(*outputPath)
+	var (
+		wroteFile   bool
+		wroteStdout bool
+	)
+	_, err = bootstrapAdmin(ctx, pg.SQL, opts, func(res *BootstrapAdminResult) error {
+		content := formatBootstrapOutput(res)
+		if outPath != "" {
+			if err := writeBootstrapFile(outPath, content); err != nil {
+				return err
+			}
+			wroteFile = true
+			return nil
+		}
+		if _, err := os.Stdout.WriteString(content); err != nil {
+			return err
+		}
+		wroteStdout = true
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errBootstrapCommitUncertain) {
+			if wroteFile {
+				_, _ = os.Stderr.WriteString("WARNING: database commit outcome is uncertain; keeping output file " + outPath + " because the issued key may already be active. Verify in the database or run bootstrap-admin --reissue --revoke-existing.\n")
+			}
+			if wroteStdout {
+				_, _ = os.Stderr.WriteString("WARNING: database commit outcome is uncertain; the printed token may already be active. Verify in the database or run bootstrap-admin --reissue --revoke-existing.\n")
+			}
+		} else {
+			if wroteFile {
+				_ = os.Remove(outPath)
+			}
+			if wroteStdout {
+				_, _ = os.Stderr.WriteString("WARNING: database transaction failed after writing credentials; the printed token is NOT valid.\n")
+			}
+		}
+		return err
+	}
+
+	if outPath != "" {
+		if _, err := os.Stdout.WriteString("Admin credentials written to " + outPath + "\n"); err != nil {
+			return fmt.Errorf("write confirmation: %w", err)
+		}
+	}
+	return nil
+}
+
+func runServer(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("server", flag.ContinueOnError)
+	addrFlag := fs.String("addr", config.DefaultAddr, "Address to listen on")
+	metricsAddrFlag := fs.String("metrics-addr", "", "Optional internal address for /internal/ready and /internal/health (e.g. :9090)")
+	pathPrefixFlag := fs.String("path-prefix", config.DefaultPathPrefix, "Path prefix for API endpoints")
+	apiSchemasFlag := fs.String("api-schemas", DefaultAPISchemasSpec, "Comma-separated API schema mounts (e.g. v1,v2 or v1:deprecated,v2,staging:latest)")
+	autoMigrateFlag := fs.Bool("auto-migrate", false, "Run embedded SQL migrations on startup")
+	basePathFlag := fs.String("base-path", "", "Deprecated: ignored; use -api-schemas / API_SCHEMAS instead")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *basePathFlag != "" || os.Getenv("BASE_PATH") != "" {
 		slog.WarnContext(ctx, "BASE_PATH / -base-path is deprecated and ignored; configure API_SCHEMAS / -api-schemas instead")
 	}
 
-	mounts, err := ParseAPISchemas(*apiSchemas)
+	cfg, warnings, err := config.Load(config.Overrides{
+		Addr:        *addrFlag,
+		MetricsAddr: *metricsAddrFlag,
+		PathPrefix:  *pathPrefixFlag,
+		APISchemas:  *apiSchemasFlag,
+		AutoMigrate: *autoMigrateFlag,
+	})
+	if err != nil {
+		return fmt.Errorf("invalid server configuration: %w", err)
+	}
+	for _, w := range warnings {
+		slog.WarnContext(ctx, w)
+	}
+
+	mounts, err := ParseAPISchemas(cfg.APISchemas)
 	if err != nil {
 		return fmt.Errorf("invalid API schema configuration: %w", err)
 	}
 
-	db, err := gorm.Open(postgres.Open(os.Getenv("DATABASE_URL")))
+	pg, err := db.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("failed to connect to database: %w", err)
 	}
-	modSrv := service.NewModService(gormrepo.NewGormRepository(db))
-	versionInfoTTL := time.Duration(0)
-	if rawTTL := os.Getenv("VERSION_INFO_TTL"); rawTTL != "" {
-		parsedTTL, err := time.ParseDuration(rawTTL)
+	defer pg.Close()
+
+	if cfg.AutoMigrate {
+		results, err := migrations.Up(ctx, pg.SQL)
 		if err != nil {
-			slog.WarnContext(ctx, "Invalid VERSION_INFO_TTL; using default", "value", rawTTL, "error", err)
-		} else {
-			versionInfoTTL = parsedTTL
+			return fmt.Errorf("auto-migrate failed: %w", err)
 		}
+		slog.InfoContext(ctx, "Applied startup database migrations", "count", len(results))
 	}
-	versionSvc := service.NewVersionInfoService(service.VersionInfoOptions{
+
+	var vkStore valkey.Store
+	if cfg.ValkeyURL != "" {
+		vkClient, err := valkey.Open(ctx, cfg.ValkeyURL)
+		if err != nil {
+			return fmt.Errorf("failed to connect to valkey: %w", err)
+		}
+		vkStore = vkClient
+		slog.InfoContext(ctx, "Connected to Valkey")
+	} else {
+		vkStore = valkey.NewMemoryStore()
+		slog.WarnContext(ctx, "VALKEY_URL not set; using in-memory fallback store (not suitable for production)")
+	}
+	defer vkStore.Close()
+
+	catalogSvc := catalog.NewService(gormrepo.NewGormRepository(pg.Gorm))
+	roomsSvc := roomlegacy.NewService()
+	defer roomsSvc.Close()
+
+	versionSvc := catalog.NewVersionInfoService(catalog.VersionInfoOptions{
 		HTTPClient: &http.Client{Timeout: 10 * time.Second},
-		Token:      os.Getenv("GITHUB_TOKEN"),
-		TTL:        versionInfoTTL,
+		Token:      cfg.GitHubToken,
+		TTL:        cfg.VersionInfoTTL,
 	})
 
-	var trustedProxies []string
-	if rawProxies := os.Getenv("TRUSTED_PROXIES"); rawProxies != "" {
-		for _, p := range strings.Split(rawProxies, ",") {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				trustedProxies = append(trustedProxies, trimmed)
-			}
-		}
-	}
-	if len(trustedProxies) > 0 {
-		slog.InfoContext(ctx, "Configured trusted proxies", "trusted_proxies", trustedProxies)
+	if len(cfg.TrustedProxies) > 0 {
+		slog.InfoContext(ctx, "Configured trusted proxies", "trusted_proxies", cfg.TrustedProxies)
 	} else {
 		slog.InfoContext(ctx, "TRUSTED_PROXIES not set; forwarded IP headers will be ignored")
 	}
 
-	handler, err := newRouter(modSrv, versionSvc, RouterConfig{
-		PathPrefix:     *pathPrefix,
+	handler, err := newRouter(RouterDeps{
+		Catalog:     catalogSvc,
+		Rooms:       roomsSvc,
+		VersionInfo: versionSvc,
+	}, RouterConfig{
+		PathPrefix:     cfg.PathPrefix,
 		Mounts:         mounts,
-		TrustedProxies: trustedProxies,
+		TrustedProxies: cfg.TrustedProxies,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize router: %w", err)
 	}
-	slog.InfoContext(ctx, "Configured API schema mounts", "path_prefix", *pathPrefix, "api_schemas", *apiSchemas)
+	slog.InfoContext(ctx, "Configured API schema mounts", "path_prefix", cfg.PathPrefix, "api_schemas", cfg.APISchemas)
 
 	srv := &http.Server{
-		Addr:              *addr,
+		Addr:              cfg.Addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
+	var internalSrv *http.Server
+	if cfg.MetricsAddr != "" {
+		internalHandler := newInternalRouter(func(c *gin.Context) error {
+			checkCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+			defer cancel()
+			if err := pg.Ping(checkCtx); err != nil {
+				return fmt.Errorf("postgres: %w", err)
+			}
+			if err := vkStore.Ping(checkCtx); err != nil {
+				return fmt.Errorf("valkey: %w", err)
+			}
+			return nil
+		})
+		internalSrv = &http.Server{
+			Addr:              cfg.MetricsAddr,
+			Handler:           internalHandler,
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		go func() {
+			if err := internalSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.ErrorContext(ctx, "internal server listen failed", "addr", cfg.MetricsAddr, "err", err)
+			}
+		}()
+		slog.InfoContext(ctx, "Internal readiness server started", "addr", cfg.MetricsAddr)
+	}
+
+	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.ErrorContext(ctx, "listen: %s\n", "err", err)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
 		}
 	}()
 
-	slog.InfoContext(ctx, "Server started")
+	slog.InfoContext(ctx, "Server started", "addr", cfg.Addr)
 
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case listenErr := <-errCh:
+		return fmt.Errorf("server listen failed: %w", listenErr)
+	}
 
 	slog.InfoContext(ctx, "Server shutting down")
-	modSrv.Close()
+	roomsSvc.Close()
+
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		slog.ErrorContext(ctx, "Server forced to shutdown: %s\n", "err", err)
+		slog.ErrorContext(ctx, "Server forced to shutdown", "err", err)
+	}
+	if internalSrv != nil {
+		if err := internalSrv.Shutdown(shutdownCtx); err != nil {
+			slog.ErrorContext(ctx, "Internal server forced to shutdown", "err", err)
+		}
 	}
 
 	slog.InfoContext(ctx, "Server exiting")
-
 	return nil
 }

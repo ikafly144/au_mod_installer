@@ -20,7 +20,9 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
-	"github.com/ikafly144/au_mod_installer/v2/server/service"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 )
 
 const (
@@ -164,7 +166,13 @@ func (cfg RouterConfig) Validate() error {
 	return nil
 }
 
-func newRouter(srv *service.ModService, versionProvider service.VersionInfoProvider, cfg RouterConfig) (http.Handler, error) {
+type RouterDeps struct {
+	Catalog     *catalog.Service
+	Rooms       *roomlegacy.Service
+	VersionInfo catalog.VersionInfoProvider
+}
+
+func newRouter(deps RouterDeps, cfg RouterConfig) (http.Handler, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -193,11 +201,11 @@ func newRouter(srv *service.ModService, versionProvider service.VersionInfoProvi
 	}
 
 	versionInfoHandler := func(ctx *gin.Context) {
-		if versionProvider == nil {
+		if deps.VersionInfo == nil {
 			ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "version info not available"})
 			return
 		}
-		info, err := versionProvider.GetVersionInfo(ctx.Request.Context())
+		info, err := deps.VersionInfo.GetVersionInfo(ctx.Request.Context())
 		if err != nil {
 			slog.ErrorContext(ctx.Request.Context(), "Failed to get version info", "error", err)
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get version info"})
@@ -259,7 +267,7 @@ func newRouter(srv *service.ModService, versionProvider service.VersionInfoProvi
 		if m.Target == APISchemaTargetDeprecated {
 			continue
 		}
-		mountSchemaRoutes(r, srv, versionInfoHandler, cfg.PathPrefix, m, trustProxyHeaders)
+		mountSchemaRoutes(r, deps, versionInfoHandler, cfg.PathPrefix, m, trustProxyHeaders)
 	}
 
 	prefix := strings.TrimRight(strings.TrimSpace(cfg.PathPrefix), "/")
@@ -269,12 +277,31 @@ func newRouter(srv *service.ModService, versionProvider service.VersionInfoProvi
 	return r.Handler(), nil
 }
 
-func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandler gin.HandlerFunc, pathPrefix string, mount APISchemaMount, trustProxyHeaders bool) {
+func newInternalRouter(readyCheck func(ctx *gin.Context) error) http.Handler {
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.GET("/internal/health", func(ctx *gin.Context) {
+		ctx.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+	r.GET("/internal/ready", func(ctx *gin.Context) {
+		if readyCheck != nil {
+			if err := readyCheck(ctx); err != nil {
+				slog.ErrorContext(ctx.Request.Context(), "Readiness check failed", "error", err)
+				ctx.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready"})
+				return
+			}
+		}
+		ctx.JSON(http.StatusOK, gin.H{"status": "ready"})
+	})
+	return r.Handler()
+}
+
+func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.HandlerFunc, pathPrefix string, mount APISchemaMount, trustProxyHeaders bool) {
 	mountBasePath := "/" + mount.MountPath
 	resolvedVer := mount.ResolvedVersion()
-	pool := service.RoomPoolV1
+	pool := roomlegacy.RoomPoolV1
 	if resolvedVer == rest.APIVersionV2 {
-		pool = service.RoomPoolV2
+		pool = roomlegacy.RoomPoolV2
 	}
 
 	api := r.Group(mountBasePath)
@@ -291,7 +318,7 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 			}
 		}
 
-		modIDs, nextID, err := srv.GetModIds(after, limit)
+		modIDs, nextID, err := deps.Catalog.GetModIds(after, limit)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to get mod IDs", "error", err)
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get mod IDs"})
@@ -306,7 +333,7 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 	api.GET(rest.EndpointGetModDetail.Route, func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 
-		details, err := srv.GetModDetails(modID)
+		details, err := deps.Catalog.GetModDetails(modID)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to get mod details", "mod_id", modID, "error", err)
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get mod details"})
@@ -318,7 +345,7 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 	api.GET(rest.EndpointGetModVersionList.Route, func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 
-		versionIDs, err := srv.GetModVersionIds(modID)
+		versionIDs, err := deps.Catalog.GetModVersionIds(modID)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to get mod version IDs", "mod_id", modID, "error", err)
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get mod version IDs"})
@@ -333,7 +360,7 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 		modID := ctx.Param("mod_id")
 		versionID := ctx.Param("version_id")
 
-		details, err := srv.GetModVersionDetails(modID, versionID)
+		details, err := deps.Catalog.GetModVersionDetails(modID, versionID)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to get mod version details", "mod_id", modID, "version_id", versionID, "error", err)
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get mod version details"})
@@ -345,7 +372,7 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 	api.GET(rest.EndpointGetModThumbnail.Route, func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 
-		modDetails, err := srv.GetModDetails(modID)
+		modDetails, err := deps.Catalog.GetModDetails(modID)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to get mod details", "mod_id", modID, "error", err)
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get mod details"})
@@ -443,9 +470,9 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 			return
 		}
 		ip := clientIP(ctx)
-		rs, err := srv.CreateSharedGame(pool, ip, req)
+		rs, err := deps.Rooms.CreateSharedGame(pool, ip, req)
 		if err != nil {
-			if err == service.ErrShareGameRateLimited {
+			if err == roomlegacy.ErrShareGameRateLimited {
 				ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limited"})
 				return
 			}
@@ -464,11 +491,11 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": "session_id and host_key are required"})
 			return
 		}
-		if err := srv.DeleteSharedGame(pool, sessionID, hostKey); err != nil {
+		if err := deps.Rooms.DeleteSharedGame(pool, sessionID, hostKey); err != nil {
 			switch err {
-			case service.ErrShareGameNotFound:
+			case roomlegacy.ErrShareGameNotFound:
 				ctx.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
-			case service.ErrShareGameUnauthorized:
+			case roomlegacy.ErrShareGameUnauthorized:
 				ctx.JSON(http.StatusForbidden, gin.H{"error": "invalid host key"})
 			default:
 				slog.ErrorContext(ctx, "Failed to delete shared game", "error", err, "session_id", sessionID, "pool", pool)
@@ -485,12 +512,12 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": "session_id and host_key are required"})
 			return
 		}
-		rs, err := srv.UpdateSharedGameExpiration(pool, sessionID, hostKey)
+		rs, err := deps.Rooms.UpdateSharedGameExpiration(pool, sessionID, hostKey)
 		if err != nil {
 			switch err {
-			case service.ErrShareGameNotFound:
+			case roomlegacy.ErrShareGameNotFound:
 				ctx.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
-			case service.ErrShareGameUnauthorized:
+			case roomlegacy.ErrShareGameUnauthorized:
 				ctx.JSON(http.StatusForbidden, gin.H{"error": "invalid host key"})
 			default:
 				slog.ErrorContext(ctx, "Failed to update shared game expiration", "error", err, "session_id", sessionID, "pool", pool)
@@ -509,12 +536,12 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 			return
 		}
 		if ctx.Query("download") != "" {
-			data, err := srv.GetJoinGameDownload(pool, sessionID)
+			data, err := deps.Rooms.GetJoinGameDownload(pool, sessionID)
 			if err != nil {
 				switch err {
-				case service.ErrShareGameNotFound:
+				case roomlegacy.ErrShareGameNotFound:
 					ctx.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
-				case service.ErrShareGameExpired:
+				case roomlegacy.ErrShareGameExpired:
 					ctx.JSON(http.StatusGone, gin.H{"error": "session expired"})
 				default:
 					slog.ErrorContext(ctx, "Failed to get join game download", "error", err, "session_id", sessionID, "pool", pool)
@@ -527,15 +554,15 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 		}
 
 		serverBase := absoluteURL(ctx, combinePath(pathPrefix, mountBasePath, ""), trustProxyHeaders)
-		_, err := srv.GetJoinGameMeta(pool, sessionID)
+		_, err := deps.Rooms.GetJoinGameMeta(pool, sessionID)
 		if err != nil {
 			message := "この参加リンクは無効です。時間切れの可能性があります。"
 			errorType := rest.JoinGameErrorInvalidSession
 			switch err {
-			case service.ErrShareGameExpired:
+			case roomlegacy.ErrShareGameExpired:
 				message = "この参加リンクは有効期限切れです。"
 				errorType = rest.JoinGameErrorSessionExpired
-			case service.ErrShareGameNotFound:
+			case roomlegacy.ErrShareGameNotFound:
 				message = "この参加リンクは見つかりません。"
 				errorType = rest.JoinGameErrorSessionNotFound
 			}
@@ -550,17 +577,17 @@ func mountSchemaRoutes(r *gin.Engine, srv *service.ModService, versionInfoHandle
 	})
 
 	if resolvedVer == rest.APIVersionV2 {
-		mountRoomVoiceRoutes(api, srv)
+		mountRoomVoiceRoutes(api, deps.Rooms)
 	}
 }
 
-func mountRoomVoiceRoutes(api *gin.RouterGroup, srv *service.ModService) {
+func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service) {
 	api.POST(rest.EndpointJoinRoomVoiceSession.Route, func(ctx *gin.Context) {
 		var req rest.RoomVoiceSessionRequest
-		if !readJSONLimited(ctx, 4096, &req) {
+		if !httputil.ReadJSONLimited(ctx, 4096, &req) {
 			return
 		}
-		rs, err := srv.JoinRoomVoiceSession(clientIP(ctx), req)
+		rs, err := rooms.JoinRoomVoiceSession(clientIP(ctx), req)
 		if err != nil {
 			writeRoomVoiceError(ctx, "join room voice session", err)
 			return
@@ -575,10 +602,10 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, srv *service.ModService) {
 			return
 		}
 		var req rest.RoomVoiceSessionRequest
-		if !readJSONLimited(ctx, 4096, &req) {
+		if !httputil.ReadJSONLimited(ctx, 4096, &req) {
 			return
 		}
-		rs, err := srv.UpdateRoomVoiceSession(clientIP(ctx), token, req)
+		rs, err := rooms.UpdateRoomVoiceSession(clientIP(ctx), token, req)
 		if err != nil {
 			writeRoomVoiceError(ctx, "update room voice session", err)
 			return
@@ -597,7 +624,7 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, srv *service.ModService) {
 			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "missing room voice session token"})
 			return
 		}
-		if err := srv.LeaveRoomVoiceSession(roomKey, token); err != nil {
+		if err := rooms.LeaveRoomVoiceSession(roomKey, token); err != nil {
 			writeRoomVoiceError(ctx, "leave room voice session", err)
 			return
 		}
@@ -611,10 +638,10 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, srv *service.ModService) {
 			return
 		}
 		var req rest.SetRoomVoiceStateRequest
-		if !readJSONLimited(ctx, 4096, &req) {
+		if !httputil.ReadJSONLimited(ctx, 4096, &req) {
 			return
 		}
-		rs, err := srv.SetRoomVoiceState(clientIP(ctx), token, req)
+		rs, err := rooms.SetRoomVoiceState(clientIP(ctx), token, req)
 		if err != nil {
 			writeRoomVoiceError(ctx, "set room voice state", err)
 			return
@@ -638,7 +665,7 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, srv *service.ModService) {
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "streaming unsupported"})
 			return
 		}
-		sub, err := srv.SubscribeRoomVoiceEvents(roomKey, token)
+		sub, err := rooms.SubscribeRoomVoiceEvents(roomKey, token)
 		if err != nil {
 			writeRoomVoiceError(ctx, "subscribe room voice events", err)
 			return
@@ -655,7 +682,7 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, srv *service.ModService) {
 			return
 		}
 
-		keepalive := time.NewTicker(service.RoomVoiceSSEKeepaliveInterval)
+		keepalive := time.NewTicker(roomlegacy.RoomVoiceSSEKeepaliveInterval)
 		defer keepalive.Stop()
 
 		for {
@@ -685,40 +712,23 @@ func clientIP(ctx *gin.Context) string {
 	return ctx.ClientIP()
 }
 
-func readJSONLimited(ctx *gin.Context, maxBytes int64, dst any) bool {
-	bodyBytes, err := io.ReadAll(io.LimitReader(ctx.Request.Body, maxBytes+1))
-	if err != nil {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
-		return false
-	}
-	if int64(len(bodyBytes)) > maxBytes {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": "request body too large"})
-		return false
-	}
-	if err := json.Unmarshal(bodyBytes, dst); err != nil {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid json body"})
-		return false
-	}
-	return true
-}
-
 func writeRoomVoiceError(ctx *gin.Context, action string, err error) {
 	switch {
-	case errors.Is(err, service.ErrRoomVoiceInvalidKey):
+	case errors.Is(err, roomlegacy.ErrRoomVoiceInvalidKey):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid room_key"})
-	case errors.Is(err, service.ErrRoomVoiceInvalidInput):
+	case errors.Is(err, roomlegacy.ErrRoomVoiceInvalidInput):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid room voice input"})
-	case errors.Is(err, service.ErrRoomVoiceInvalidSession):
+	case errors.Is(err, roomlegacy.ErrRoomVoiceInvalidSession):
 		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid room voice session"})
-	case errors.Is(err, service.ErrRoomVoiceNotHost):
+	case errors.Is(err, roomlegacy.ErrRoomVoiceNotHost):
 		ctx.JSON(http.StatusForbidden, gin.H{"error": "caller is not authorized room host"})
-	case errors.Is(err, service.ErrRoomVoiceDuplicateClient):
+	case errors.Is(err, roomlegacy.ErrRoomVoiceDuplicateClient):
 		ctx.JSON(http.StatusConflict, gin.H{"error": "client_id already registered"})
-	case errors.Is(err, service.ErrRoomVoiceRoomFull):
+	case errors.Is(err, roomlegacy.ErrRoomVoiceRoomFull):
 		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "room voice session limit reached"})
-	case errors.Is(err, service.ErrRoomVoiceRateLimited):
+	case errors.Is(err, roomlegacy.ErrRoomVoiceRateLimited):
 		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limited"})
-	case errors.Is(err, service.ErrRoomVoiceCapacity):
+	case errors.Is(err, roomlegacy.ErrRoomVoiceCapacity):
 		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "room voice capacity reached"})
 	default:
 		slog.ErrorContext(ctx, "Failed to "+action, "error", err)
