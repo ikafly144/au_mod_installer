@@ -25,6 +25,10 @@ const (
 // ErrAdminAlreadyExists is returned when bootstrap-admin is invoked after an active admin already exists.
 var ErrAdminAlreadyExists = errors.New("an active admin account already exists; bootstrap-admin can only run once (use --reissue to issue a new key)")
 
+// errBootstrapCommitUncertain is returned when tx.Commit() fails and the database
+// commit outcome cannot be confirmed (the issued key may already be active).
+var errBootstrapCommitUncertain = errors.New("bootstrap transaction commit outcome uncertain")
+
 // BootstrapAdminOptions configures initial admin creation or admin API key reissue.
 type BootstrapAdminOptions struct {
 	KeyName        string
@@ -295,7 +299,7 @@ func bootstrapAdmin(ctx context.Context, sqlDB *sql.DB, opts BootstrapAdminOptio
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit bootstrap transaction: %w", err)
+		return nil, fmt.Errorf("%w: %w", errBootstrapCommitUncertain, err)
 	}
 
 	return res, nil

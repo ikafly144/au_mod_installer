@@ -152,11 +152,20 @@ func runBootstrapAdminCommand(ctx context.Context, args []string) error {
 		return nil
 	})
 	if err != nil {
-		if wroteFile {
-			_ = os.Remove(outPath)
-		}
-		if wroteStdout {
-			_, _ = os.Stderr.WriteString("WARNING: database transaction failed after writing credentials; the printed token is NOT valid.\n")
+		if errors.Is(err, errBootstrapCommitUncertain) {
+			if wroteFile {
+				_, _ = os.Stderr.WriteString("WARNING: database commit outcome is uncertain; keeping output file " + outPath + " because the issued key may already be active. Verify in the database or run bootstrap-admin --reissue --revoke-existing.\n")
+			}
+			if wroteStdout {
+				_, _ = os.Stderr.WriteString("WARNING: database commit outcome is uncertain; the printed token may already be active. Verify in the database or run bootstrap-admin --reissue --revoke-existing.\n")
+			}
+		} else {
+			if wroteFile {
+				_ = os.Remove(outPath)
+			}
+			if wroteStdout {
+				_, _ = os.Stderr.WriteString("WARNING: database transaction failed after writing credentials; the printed token is NOT valid.\n")
+			}
 		}
 		return err
 	}

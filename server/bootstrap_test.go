@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -55,7 +56,9 @@ func TestWriteBootstrapFile(t *testing.T) {
 	require.NoError(t, writeBootstrapFile(target, "secret-content\n"))
 	info, err := os.Stat(target)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
 
 	data, err := os.ReadFile(target)
 	require.NoError(t, err)
@@ -68,11 +71,13 @@ func TestWriteBootstrapFile(t *testing.T) {
 	assert.Equal(t, "secret-content\n", string(data))
 
 	// Refuses dangling symlink target (O_CREAT|O_EXCL never follows symlinks).
-	dangling := filepath.Join(dir, "dangling-link")
-	require.NoError(t, os.Symlink(filepath.Join(dir, "nonexistent"), dangling))
-	assert.Error(t, writeBootstrapFile(dangling, "via-link\n"))
-	_, statErr := os.Stat(filepath.Join(dir, "nonexistent"))
-	assert.True(t, os.IsNotExist(statErr))
+	if runtime.GOOS != "windows" {
+		dangling := filepath.Join(dir, "dangling-link")
+		require.NoError(t, os.Symlink(filepath.Join(dir, "nonexistent"), dangling))
+		assert.Error(t, writeBootstrapFile(dangling, "via-link\n"))
+		_, statErr := os.Stat(filepath.Join(dir, "nonexistent"))
+		assert.True(t, os.IsNotExist(statErr))
+	}
 }
 
 // Lightweight stdlib database/sql/driver stub to verify transaction commit/rollback
@@ -86,6 +91,7 @@ type stubBootstrapDBState struct {
 	existingAdmins int64
 	adminIDs       []string
 	revokedRows    int64
+	commitErr      error
 	commits        int
 	rollbacks      int
 	execs          []stubExecCall
@@ -119,7 +125,7 @@ func (c *stubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error)
 }
 func (c *stubConn) Commit() error {
 	c.state.commits++
-	return nil
+	return c.state.commitErr
 }
 func (c *stubConn) Rollback() error {
 	c.state.rollbacks++
@@ -296,4 +302,19 @@ func TestBootstrapAdmin_ReissueRevokeAndRollback(t *testing.T) {
 		assert.Contains(t, err.Error(), "--account-id")
 		assert.Equal(t, 0, state.commits)
 	})
+}
+
+func TestBootstrapAdmin_CommitErrorIsUncertain(t *testing.T) {
+	state := &stubBootstrapDBState{
+		commitErr: errors.New("connection reset after commit"),
+	}
+	db := newStubSQLDB(state)
+	defer db.Close()
+
+	_, err := bootstrapAdmin(context.Background(), db, BootstrapAdminOptions{KeyName: "init"}, func(*BootstrapAdminResult) error {
+		return nil
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errBootstrapCommitUncertain)
+	assert.Equal(t, 1, state.commits)
 }
