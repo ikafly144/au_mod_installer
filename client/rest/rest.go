@@ -12,6 +12,7 @@ var (
 	ErrAPIVersionDeprecated       = errors.New("api version deprecated")
 	ErrRoomVoiceUnavailable       = errors.New("room voice api unavailable")
 	ErrRoomVoiceInsecureTransport = errors.New("room voice requires https for non-loopback servers")
+	ErrAuthInsecureTransport      = errors.New("account auth requires https for non-loopback servers")
 	ErrRoomVoiceUnauthorized      = errors.New("room voice session unauthorized")
 	ErrRoomVoiceForbidden         = errors.New("caller is not authorized room host")
 	ErrRoomVoiceConflict          = errors.New("room voice client_id already registered")
@@ -20,6 +21,9 @@ var (
 
 type Client interface {
 	ServerBaseURL() string
+	EnsureAccount(ctx context.Context) (string, error)
+	AccountID() string
+	GetAuthMe(ctx context.Context) (*rest.AuthMeResponse, error)
 	GetHealthStatus() (*rest.HealthStatus, error)
 	GetVersionInfo() (*rest.VersionInfo, error)
 	GetModIDs(limit int, after string, before string) ([]string, error)

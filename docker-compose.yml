@@ -71,6 +71,9 @@ services:
       - POSTGRES_SSLMODE=${POSTGRES_SSLMODE:-disable}
       - VALKEY_URL=${VALKEY_URL:-redis://valkey:6379/0}
       - AUTO_MIGRATE=${AUTO_MIGRATE:-false}
+      - JWT_SIGNING_KEY=${JWT_SIGNING_KEY:-}
+      - JWT_ACCESS_TTL=${JWT_ACCESS_TTL:-20m}
+      - REFRESH_TOKEN_TTL=${REFRESH_TOKEN_TTL:-2160h}
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
     depends_on:
       postgres:

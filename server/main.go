@@ -17,10 +17,12 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/config"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/db"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/migrations"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 	gormrepo "github.com/ikafly144/au_mod_installer/v2/server/repository/gorm"
@@ -212,6 +214,9 @@ func runServer(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("invalid API schema configuration: %w", err)
 	}
+	if len(cfg.JWTSigningKey) < 32 {
+		return fmt.Errorf("JWT_SIGNING_KEY is required (base64-encoded >= 32 bytes; generate with: openssl rand -base64 32)")
+	}
 
 	pg, err := db.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -245,6 +250,22 @@ func runServer(ctx context.Context, args []string) error {
 	roomsSvc := roomlegacy.NewService()
 	defer roomsSvc.Close()
 
+	limiter := ratelimit.New(vkStore)
+	tokenMgr, err := auth.NewTokenManager(cfg.JWTSigningKey, cfg.JWTAccessTTL)
+	if err != nil {
+		return fmt.Errorf("failed to initialize token manager: %w", err)
+	}
+	authSvc, err := auth.NewService(auth.ServiceOptions{
+		Store:      auth.NewSQLStore(pg.SQL),
+		Tokens:     tokenMgr,
+		Limiter:    limiter,
+		IPHashSalt: cfg.IPHashSalt,
+		RefreshTTL: cfg.RefreshTokenTTL,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to initialize auth service: %w", err)
+	}
+
 	versionSvc := catalog.NewVersionInfoService(catalog.VersionInfoOptions{
 		HTTPClient: &http.Client{Timeout: 10 * time.Second},
 		Token:      cfg.GitHubToken,
@@ -261,6 +282,7 @@ func runServer(ctx context.Context, args []string) error {
 		Catalog:     catalogSvc,
 		Rooms:       roomsSvc,
 		VersionInfo: versionSvc,
+		Auth:        authSvc,
 	}, RouterConfig{
 		PathPrefix:     cfg.PathPrefix,
 		Mounts:         mounts,

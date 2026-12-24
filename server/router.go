@@ -20,6 +20,7 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
@@ -170,6 +171,7 @@ type RouterDeps struct {
 	Catalog     *catalog.Service
 	Rooms       *roomlegacy.Service
 	VersionInfo catalog.VersionInfoProvider
+	Auth        *auth.Service
 }
 
 func newRouter(deps RouterDeps, cfg RouterConfig) (http.Handler, error) {
@@ -577,6 +579,9 @@ func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.Ha
 	})
 
 	if resolvedVer == rest.APIVersionV2 {
+		if deps.Auth != nil {
+			auth.RegisterPublicRoutes(api, deps.Auth)
+		}
 		mountRoomVoiceRoutes(api, deps.Rooms)
 	}
 }

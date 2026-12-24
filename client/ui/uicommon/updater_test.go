@@ -40,6 +40,18 @@ func (m *mockRestClient) ServerBaseURL() string {
 	return "http://localhost"
 }
 
+func (m *mockRestClient) EnsureAccount(context.Context) (string, error) {
+	return "", nil
+}
+
+func (m *mockRestClient) AccountID() string {
+	return ""
+}
+
+func (m *mockRestClient) GetAuthMe(context.Context) (*restcommon.AuthMeResponse, error) {
+	return nil, nil
+}
+
 func (m *mockRestClient) GetHealthStatus() (*restcommon.HealthStatus, error) {
 	return &restcommon.HealthStatus{Status: "ok"}, nil
 }

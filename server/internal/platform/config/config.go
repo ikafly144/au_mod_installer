@@ -1,6 +1,10 @@
 package config
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -11,25 +15,32 @@ import (
 )
 
 const (
-	DefaultAddr          = ":8080"
-	DefaultPathPrefix    = "/api"
-	DefaultAPISchemas    = "v1,v2"
-	DefaultVersionInfoTT = time.Duration(0)
+	DefaultAddr            = ":8080"
+	DefaultPathPrefix      = "/api"
+	DefaultAPISchemas      = "v1,v2"
+	DefaultVersionInfoTT   = time.Duration(0)
+	DefaultJWTAccessTTL    = 20 * time.Minute
+	DefaultRefreshTokenTTL = 90 * 24 * time.Hour
+	minJWTSigningKeyBytes  = 32
+	ipHashSaltDomain       = "modofus:ip-hash-salt:v1"
 )
 
 // Config holds runtime configuration for the Mod of Us server.
 type Config struct {
-	Addr           string
-	MetricsAddr    string
-	PathPrefix     string
-	APISchemas     string
-	DatabaseURL    string
-	ValkeyURL      string
-	AutoMigrate    bool
-	GitHubToken    string
-	VersionInfoTTL time.Duration
-	TrustedProxies []string
-	IPHashSalt     string
+	Addr            string
+	MetricsAddr     string
+	PathPrefix      string
+	APISchemas      string
+	DatabaseURL     string
+	ValkeyURL       string
+	AutoMigrate     bool
+	GitHubToken     string
+	VersionInfoTTL  time.Duration
+	TrustedProxies  []string
+	IPHashSalt      string
+	JWTSigningKey   []byte
+	JWTAccessTTL    time.Duration
+	RefreshTokenTTL time.Duration
 }
 
 // ResolveDatabaseURL returns the PostgreSQL connection string.
@@ -100,10 +111,12 @@ func Load(ov Overrides) (Config, []string, error) {
 	var warnings []string
 
 	cfg := Config{
-		Addr:        DefaultAddr,
-		PathPrefix:  DefaultPathPrefix,
-		APISchemas:  DefaultAPISchemas,
-		AutoMigrate: ov.AutoMigrate,
+		Addr:            DefaultAddr,
+		PathPrefix:      DefaultPathPrefix,
+		APISchemas:      DefaultAPISchemas,
+		AutoMigrate:     ov.AutoMigrate,
+		JWTAccessTTL:    DefaultJWTAccessTTL,
+		RefreshTokenTTL: DefaultRefreshTokenTTL,
 	}
 
 	if strings.TrimSpace(ov.Addr) != "" {
@@ -135,6 +148,48 @@ func Load(ov Overrides) (Config, []string, error) {
 	cfg.ValkeyURL = strings.TrimSpace(os.Getenv("VALKEY_URL"))
 	cfg.GitHubToken = os.Getenv("GITHUB_TOKEN")
 	cfg.IPHashSalt = os.Getenv("IP_HASH_SALT")
+
+	if rawKey := strings.TrimSpace(os.Getenv("JWT_SIGNING_KEY")); rawKey != "" {
+		decoded, err := base64.StdEncoding.DecodeString(rawKey)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(rawKey)
+			if err != nil {
+				return Config{}, warnings, fmt.Errorf("invalid JWT_SIGNING_KEY: must be valid base64")
+			}
+		}
+		if len(decoded) < minJWTSigningKeyBytes {
+			return Config{}, warnings, fmt.Errorf("invalid JWT_SIGNING_KEY: decoded key must be at least %d bytes", minJWTSigningKeyBytes)
+		}
+		cfg.JWTSigningKey = decoded
+	}
+
+	if rawAccessTTL := strings.TrimSpace(os.Getenv("JWT_ACCESS_TTL")); rawAccessTTL != "" {
+		parsed, err := time.ParseDuration(rawAccessTTL)
+		if err != nil {
+			return Config{}, warnings, fmt.Errorf("invalid JWT_ACCESS_TTL %q: %w", rawAccessTTL, err)
+		}
+		if parsed < time.Minute || parsed > 2*time.Hour {
+			return Config{}, warnings, fmt.Errorf("invalid JWT_ACCESS_TTL %q: must be between 1m and 2h", rawAccessTTL)
+		}
+		cfg.JWTAccessTTL = parsed
+	}
+
+	if rawRefreshTTL := strings.TrimSpace(os.Getenv("REFRESH_TOKEN_TTL")); rawRefreshTTL != "" {
+		parsed, err := time.ParseDuration(rawRefreshTTL)
+		if err != nil {
+			return Config{}, warnings, fmt.Errorf("invalid REFRESH_TOKEN_TTL %q: %w", rawRefreshTTL, err)
+		}
+		if parsed < time.Hour {
+			return Config{}, warnings, fmt.Errorf("invalid REFRESH_TOKEN_TTL %q: must be at least 1h", rawRefreshTTL)
+		}
+		cfg.RefreshTokenTTL = parsed
+	}
+
+	if cfg.IPHashSalt == "" && len(cfg.JWTSigningKey) >= minJWTSigningKeyBytes {
+		mac := hmac.New(sha256.New, cfg.JWTSigningKey)
+		_, _ = mac.Write([]byte(ipHashSaltDomain))
+		cfg.IPHashSalt = hex.EncodeToString(mac.Sum(nil))
+	}
 
 	if rawAuto := strings.TrimSpace(os.Getenv("AUTO_MIGRATE")); rawAuto != "" {
 		parsed, err := strconv.ParseBool(rawAuto)

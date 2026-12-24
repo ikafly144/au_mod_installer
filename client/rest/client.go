@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 const (
 	defaultHTTPTimeout      = 30 * time.Second
 	roomVoiceRequestTimeout = 10 * time.Second
+	roomVoiceAuthBudget     = 2 * time.Second
 	roomVoiceSSEIdleTimeout = 45 * time.Second
 )
 
@@ -55,12 +58,17 @@ func parseHTTPStatusError(statusCode int, body io.Reader) *HTTPStatusError {
 }
 
 type clientImpl struct {
-	BaseURL          string
-	UserAgent        string
-	HTTPClient       *http.Client
-	defaultTimeout   time.Duration
-	roomVoiceTimeout time.Duration
-	sseIdleTimeout   time.Duration
+	BaseURL              string
+	UserAgent            string
+	HTTPClient           *http.Client
+	defaultTimeout       time.Duration
+	roomVoiceTimeout     time.Duration
+	roomVoiceAuthTimeout time.Duration
+	sseIdleTimeout       time.Duration
+	auth                 *authManager
+	authStore            AccountCredentialStore
+	authClientVer        string
+	authEnabled          bool
 }
 
 func (c *clientImpl) effectiveDefaultTimeout() time.Duration {
@@ -75,6 +83,17 @@ func (c *clientImpl) effectiveRoomVoiceTimeout() time.Duration {
 		return c.roomVoiceTimeout
 	}
 	return roomVoiceRequestTimeout
+}
+
+func (c *clientImpl) effectiveRoomVoiceAuthBudget(totalTimeout time.Duration) time.Duration {
+	budget := c.roomVoiceAuthTimeout
+	if budget <= 0 {
+		budget = roomVoiceAuthBudget
+	}
+	if half := totalTimeout / 2; half > 0 && budget > half {
+		budget = half
+	}
+	return budget
 }
 
 func (c *clientImpl) effectiveSSEIdleTimeout() time.Duration {
@@ -99,6 +118,16 @@ func WithHTTPClient(httpClient *http.Client) config {
 	}
 }
 
+// WithAccountAuth enables automatic anonymous account bootstrap, wincred persistence,
+// Bearer token injection, and singleflight 401 refresh-and-retry.
+func WithAccountAuth(store AccountCredentialStore, clientVersion string) config {
+	return func(c *clientImpl) {
+		c.authEnabled = true
+		c.authStore = store
+		c.authClientVer = clientVersion
+	}
+}
+
 func NewClient(baseURL string, configs ...config) *clientImpl {
 	client := &clientImpl{
 		BaseURL:    baseURL,
@@ -107,11 +136,87 @@ func NewClient(baseURL string, configs ...config) *clientImpl {
 	for _, config := range configs {
 		config(client)
 	}
+	if client.authEnabled {
+		client.auth = newAuthManager(client.BaseURL, client.UserAgent, client.authClientVer, client.HTTPClient, client.authStore)
+	}
 	return client
 }
 
 func (c *clientImpl) ServerBaseURL() string {
 	return c.BaseURL
+}
+
+func (c *clientImpl) EnsureAccount(ctx context.Context) (string, error) {
+	if c.auth == nil {
+		return "", nil
+	}
+	if _, err := c.auth.EnsureAccessToken(ctx); err != nil {
+		return "", err
+	}
+	return c.auth.AccountID(), nil
+}
+
+func (c *clientImpl) AccountID() string {
+	if c.auth == nil {
+		return ""
+	}
+	return c.auth.AccountID()
+}
+
+func (c *clientImpl) GetAuthMe(ctx context.Context) (*rest.AuthMeResponse, error) {
+	var me rest.AuthMeResponse
+	if err := c.doAuthenticated(ctx, c.HTTPClient, rest.EndpointAuthMe.Compile(nil), nil, nil, &me); err != nil {
+		return nil, err
+	}
+	return &me, nil
+}
+
+func authHTTPClient(base *http.Client, fallbackTimeout time.Duration) *http.Client {
+	var cp http.Client
+	if base != nil {
+		cp = *base
+	} else {
+		cp.Timeout = fallbackTimeout
+	}
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return ErrAuthInsecureTransport
+	}
+	return &cp
+}
+
+func (c *clientImpl) doAuthenticated(ctx context.Context, httpClient *http.Client, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
+	if c.auth == nil {
+		return c.doWithClientContextAndHeaders(ctx, httpClient, endpoint, headers, rqBody, rsBody)
+	}
+	if err := validateAuthBaseURL(c.BaseURL); err != nil {
+		return err
+	}
+	secureClient := authHTTPClient(httpClient, c.effectiveDefaultTimeout())
+	token, err := c.auth.EnsureAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	reqHeaders := cloneHeaders(headers)
+	reqHeaders["Authorization"] = "Bearer " + token
+
+	err = c.doWithClientContextAndHeaders(ctx, secureClient, endpoint, reqHeaders, rqBody, rsBody)
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
+		newToken, refreshErr := c.auth.RefreshAfterUnauthorized(ctx, token)
+		if refreshErr != nil {
+			return err
+		}
+		retryHeaders := cloneHeaders(headers)
+		retryHeaders["Authorization"] = "Bearer " + newToken
+		return c.doWithClientContextAndHeaders(ctx, secureClient, endpoint, retryHeaders, rqBody, rsBody)
+	}
+	return err
+}
+
+func cloneHeaders(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src)+1)
+	maps.Copy(dst, src)
+	return dst
 }
 
 func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
@@ -135,6 +240,29 @@ func (c *clientImpl) roomVoiceHTTPClient(streaming bool) *http.Client {
 func (c *clientImpl) doRoomVoiceWithHeaders(timeout time.Duration, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	if c.auth != nil {
+		authBudget := c.effectiveRoomVoiceAuthBudget(timeout)
+		authCtx, authCancel := context.WithTimeout(ctx, authBudget)
+		token, err := c.auth.EnsureAccessToken(authCtx)
+		authCancel()
+		if err == nil && token != "" {
+			reqHeaders := cloneHeaders(headers)
+			reqHeaders["Authorization"] = "Bearer " + token
+			err = c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, reqHeaders, rqBody, rsBody)
+			var statusErr *HTTPStatusError
+			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized && statusErr.Code == rest.ErrorCodeUnauthorized {
+				retryAuthCtx, retryAuthCancel := context.WithTimeout(ctx, authBudget)
+				newToken, refreshErr := c.auth.RefreshAfterUnauthorized(retryAuthCtx, token)
+				retryAuthCancel()
+				if refreshErr == nil && newToken != "" {
+					retryHeaders := cloneHeaders(headers)
+					retryHeaders["Authorization"] = "Bearer " + newToken
+					return c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, retryHeaders, rqBody, rsBody)
+				}
+			}
+			return err
+		}
+	}
 	return c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, headers, rqBody, rsBody)
 }
 

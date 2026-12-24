@@ -33,6 +33,9 @@ var (
 	EndpointSetRoomVoiceState      = NewEndpoint("PUT", "/room_voice/state")
 	EndpointRoomVoiceEvents        = NewEndpoint("GET", "/room_voice/events")
 	EndpointGetVersionInfo         = NewEndpoint("GET", "/version_info")
+	EndpointAuthAnonymous          = NewEndpoint("POST", "/auth/anonymous")
+	EndpointAuthRefresh            = NewEndpoint("POST", "/auth/refresh")
+	EndpointAuthMe                 = NewEndpoint("GET", "/auth/me")
 )
 
 func NewEndpoint(method, path string) *Endpoint {

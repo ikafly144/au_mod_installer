@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"testing"
 	"time"
 
@@ -93,4 +95,60 @@ func TestResolveDatabaseURL(t *testing.T) {
 			assert.Equal(t, pw, parsed.Password)
 		}
 	})
+}
+
+func TestLoad_JWTConfigAndDerivedIPHashSalt(t *testing.T) {
+	key := bytes.Repeat([]byte{0x42}, 32)
+	b64Key := base64.StdEncoding.EncodeToString(key)
+
+	t.Setenv("AUTO_MIGRATE", "")
+	t.Setenv("VERSION_INFO_TTL", "")
+	t.Setenv("JWT_SIGNING_KEY", b64Key)
+	t.Setenv("JWT_ACCESS_TTL", "15m")
+	t.Setenv("REFRESH_TOKEN_TTL", "720h")
+	t.Setenv("IP_HASH_SALT", "")
+
+	cfg, _, err := Load(Overrides{})
+	require.NoError(t, err)
+	assert.Equal(t, key, cfg.JWTSigningKey)
+	assert.Equal(t, 15*time.Minute, cfg.JWTAccessTTL)
+	assert.Equal(t, 720*time.Hour, cfg.RefreshTokenTTL)
+	assert.Len(t, cfg.IPHashSalt, 64)
+
+	// Raw (unpadded) base64 is also accepted.
+	t.Setenv("JWT_SIGNING_KEY", base64.RawStdEncoding.EncodeToString(key))
+	cfg, _, err = Load(Overrides{})
+	require.NoError(t, err)
+	assert.Equal(t, key, cfg.JWTSigningKey)
+
+	// Explicit IP_HASH_SALT overrides derived salt.
+	t.Setenv("IP_HASH_SALT", "explicit-salt")
+	cfg, _, err = Load(Overrides{})
+	require.NoError(t, err)
+	assert.Equal(t, "explicit-salt", cfg.IPHashSalt)
+
+	// Invalid base64 fails.
+	t.Setenv("JWT_SIGNING_KEY", "not!valid!base64")
+	_, _, err = Load(Overrides{})
+	assert.Error(t, err)
+
+	// Short key (< 32 bytes) fails.
+	t.Setenv("JWT_SIGNING_KEY", base64.StdEncoding.EncodeToString([]byte("too-short")))
+	_, _, err = Load(Overrides{})
+	assert.Error(t, err)
+
+	// Out-of-range TTLs fail.
+	t.Setenv("JWT_SIGNING_KEY", b64Key)
+	t.Setenv("JWT_ACCESS_TTL", "30s")
+	_, _, err = Load(Overrides{})
+	assert.Error(t, err)
+
+	t.Setenv("JWT_ACCESS_TTL", "3h")
+	_, _, err = Load(Overrides{})
+	assert.Error(t, err)
+
+	t.Setenv("JWT_ACCESS_TTL", "20m")
+	t.Setenv("REFRESH_TOKEN_TTL", "30m")
+	_, _, err = Load(Overrides{})
+	assert.Error(t, err)
 }

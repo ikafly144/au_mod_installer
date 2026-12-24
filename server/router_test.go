@@ -19,7 +19,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 )
 
@@ -882,4 +886,62 @@ func TestInternalRouter_HealthAndReady(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	assert.Contains(t, rec.Body.String(), "not_ready")
 	assert.NotContains(t, rec.Body.String(), "valkey down")
+}
+
+func TestRouter_AuthRoutesMountedOnlyOnV2(t *testing.T) {
+	rooms := roomlegacy.NewService()
+	defer rooms.Close()
+
+	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte{0x55}, 32), 20*time.Minute)
+	require.NoError(t, err)
+	authSvc, err := auth.NewService(auth.ServiceOptions{
+		Store:      auth.NewMemoryStoreWithAudit(audit.NewMemoryStore()),
+		Tokens:     tokens,
+		Limiter:    ratelimit.New(valkey.NewMemoryStore()),
+		IPHashSalt: "test-salt",
+	})
+	require.NoError(t, err)
+
+	mounts, err := ParseAPISchemas("v1,v2,staging:latest")
+	require.NoError(t, err)
+	handler, err := newRouter(RouterDeps{
+		Catalog:     catalog.NewService(nil),
+		Rooms:       rooms,
+		VersionInfo: staticVersionInfoProvider{},
+		Auth:        authSvc,
+	}, RouterConfig{
+		PathPrefix: "/api",
+		Mounts:     mounts,
+	})
+	require.NoError(t, err)
+
+	// v1 must NOT mount auth routes.
+	v1Rec := httptest.NewRecorder()
+	handler.ServeHTTP(v1Rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/anonymous", nil))
+	assert.Equal(t, http.StatusNotFound, v1Rec.Code)
+
+	// v2 creates anonymous account; staging alias shares the auth service.
+	v2Rec := httptest.NewRecorder()
+	handler.ServeHTTP(v2Rec, httptest.NewRequest(http.MethodPost, "/api/v2/auth/anonymous", nil))
+	require.Equal(t, http.StatusOK, v2Rec.Code)
+
+	var tok restcommon.AuthTokenResponse
+	require.NoError(t, json.Unmarshal(v2Rec.Body.Bytes(), &tok))
+	assert.NotEmpty(t, tok.AccessToken)
+
+	meReq := httptest.NewRequest(http.MethodGet, "/api/staging/auth/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	meRec := httptest.NewRecorder()
+	handler.ServeHTTP(meRec, meReq)
+	require.Equal(t, http.StatusOK, meRec.Code)
+
+	var me restcommon.AuthMeResponse
+	require.NoError(t, json.Unmarshal(meRec.Body.Bytes(), &me))
+	assert.Equal(t, tok.AccountID, me.AccountID)
+
+	refBody, err := json.Marshal(restcommon.AuthRefreshRequest{RefreshToken: tok.RefreshToken})
+	require.NoError(t, err)
+	refRec := httptest.NewRecorder()
+	handler.ServeHTTP(refRec, httptest.NewRequest(http.MethodPost, "/api/v2/auth/refresh", bytes.NewReader(refBody)))
+	require.Equal(t, http.StatusOK, refRec.Code)
 }

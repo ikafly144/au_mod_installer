@@ -207,7 +207,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 		client = f
 	} else {
 		slog.Info("Running in server mode", "server", server)
-		client = rest.NewClient(server)
+		client = rest.NewClient(server, rest.WithAccountAuth(rest.NewDefaultCredentialStore(server), version))
 	retry:
 		if _, err := client.GetHealthStatus(); err != nil {
 			if errors.Is(err, rest.ErrAPIVersionDeprecated) {
@@ -226,6 +226,15 @@ func realMain(sharedURI string, sharedArchive string) error {
 				return err
 			}
 		}
+		go func(c rest.Client) {
+			authCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if accountID, err := c.EnsureAccount(authCtx); err != nil {
+				slog.Warn("Failed to ensure Mod of Us account session on startup", "error", err)
+			} else if accountID != "" {
+				slog.Info("Mod of Us account session ready", "account_id", accountID)
+			}
+		}(client)
 	}
 
 	w := a.NewWindow(lang.LocalizeKey("app.name", "Mod of Us") + " " + version)
