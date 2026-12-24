@@ -9,17 +9,17 @@ import (
 	"github.com/danieljoos/wincred"
 )
 
-const accountCredentialsKey = "au_mod_installer_account"
-
-type wincredAccountStore struct{}
-
-// NewDefaultCredentialStore returns the Windows Credential Manager-backed store.
-func NewDefaultCredentialStore() AccountCredentialStore {
-	return &wincredAccountStore{}
+type wincredAccountStore struct {
+	key string
 }
 
-func (*wincredAccountStore) Load() (*AccountCredentials, bool) {
-	cred, err := wincred.GetGenericCredential(accountCredentialsKey)
+// NewDefaultCredentialStore returns the Windows Credential Manager-backed store scoped to serverURL.
+func NewDefaultCredentialStore(serverURL string) AccountCredentialStore {
+	return &wincredAccountStore{key: CredentialStoreKey(serverURL)}
+}
+
+func (s *wincredAccountStore) Load() (*AccountCredentials, bool) {
+	cred, err := wincred.GetGenericCredential(s.key)
 	if err != nil {
 		return nil, false
 	}
@@ -30,7 +30,7 @@ func (*wincredAccountStore) Load() (*AccountCredentials, bool) {
 	return &out, true
 }
 
-func (*wincredAccountStore) Save(creds *AccountCredentials) error {
+func (s *wincredAccountStore) Save(creds *AccountCredentials) error {
 	if creds == nil {
 		return fmt.Errorf("account credentials must not be nil")
 	}
@@ -38,17 +38,17 @@ func (*wincredAccountStore) Save(creds *AccountCredentials) error {
 	if err != nil {
 		return err
 	}
-	cred, err := wincred.GetGenericCredential(accountCredentialsKey)
+	cred, err := wincred.GetGenericCredential(s.key)
 	if err != nil {
-		cred = wincred.NewGenericCredential(accountCredentialsKey)
+		cred = wincred.NewGenericCredential(s.key)
 	}
 	cred.CredentialBlob = blob
 	cred.Persist = wincred.PersistLocalMachine
 	return cred.Write()
 }
 
-func (*wincredAccountStore) Clear() error {
-	cred, err := wincred.GetGenericCredential(accountCredentialsKey)
+func (s *wincredAccountStore) Clear() error {
+	cred, err := wincred.GetGenericCredential(s.key)
 	if err != nil {
 		return nil
 	}

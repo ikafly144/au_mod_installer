@@ -10,6 +10,9 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"uuid"
+
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 )
 
 // Store persists accounts, rotating refresh token sessions, and API keys.
@@ -128,9 +131,43 @@ func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSe
 		_ = tx.Rollback()
 	}()
 
+	var accountID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT account_id
+		FROM account_sessions
+		WHERE refresh_token_hash = $1
+	`, oldTokenHash).Scan(&accountID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrInvalidToken
+		}
+		return nil, err
+	}
+
+	// Lock the account row first so concurrent rotations across sibling sessions serialize.
+	var (
+		acc        Account
+		mergedInto sql.NullString
+	)
+	if err := tx.QueryRowContext(ctx, `
+		SELECT id, role, status, merged_into_id, bucket_seed, created_at, last_seen_at
+		FROM accounts
+		WHERE id = $1
+		FOR UPDATE
+	`, accountID).Scan(&acc.ID, &acc.Role, &acc.Status, &mergedInto, &acc.BucketSeed, &acc.CreatedAt, &acc.LastSeenAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrAccountNotFound
+		}
+		return nil, err
+	}
+	if mergedInto.Valid {
+		v := mergedInto.String
+		acc.MergedIntoID = &v
+	}
+
+	// Re-read the target session under the account lock before checking revocation or rotating.
 	var (
 		oldID     string
-		accountID string
 		expiresAt time.Time
 		revokedAt sql.NullTime
 	)
@@ -148,7 +185,7 @@ func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSe
 	}
 
 	if revokedAt.Valid {
-		// Refresh token reuse detected: revoke every active session belonging to this account.
+		// Refresh token reuse detected: revoke every active session and record the audit log atomically.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE account_sessions
 			SET revoked_at = $1
@@ -156,20 +193,11 @@ func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSe
 		`, now, accountID); err != nil {
 			return nil, fmt.Errorf("revoke sessions after token reuse: %w", err)
 		}
-		var (
-			acc        Account
-			mergedInto sql.NullString
-		)
-		if err := tx.QueryRowContext(ctx, `
-			SELECT id, role, status, merged_into_id, bucket_seed, created_at, last_seen_at
-			FROM accounts
-			WHERE id = $1
-		`, accountID).Scan(&acc.ID, &acc.Role, &acc.Status, &mergedInto, &acc.BucketSeed, &acc.CreatedAt, &acc.LastSeenAt); err != nil {
-			return nil, fmt.Errorf("load account after token reuse: %w", err)
-		}
-		if mergedInto.Valid {
-			v := mergedInto.String
-			acc.MergedIntoID = &v
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audit_logs (id, actor_account_id, actor_type, action, target_type, target_id, diff_json, ip_hash, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		`, uuid.NewV7().String(), acc.ID, "system", "auth.token_reuse_detected", "account", acc.ID, []byte("{}"), newSess.IPHash, now); err != nil {
+			return nil, fmt.Errorf("insert token reuse audit log: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, fmt.Errorf("commit token reuse revocation: %w", err)
@@ -181,24 +209,6 @@ func (s *SQLStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSe
 		return nil, ErrTokenExpired
 	}
 
-	var (
-		acc        Account
-		mergedInto sql.NullString
-	)
-	if err := tx.QueryRowContext(ctx, `
-		SELECT id, role, status, merged_into_id, bucket_seed, created_at, last_seen_at
-		FROM accounts
-		WHERE id = $1
-	`, accountID).Scan(&acc.ID, &acc.Role, &acc.Status, &mergedInto, &acc.BucketSeed, &acc.CreatedAt, &acc.LastSeenAt); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrAccountNotFound
-		}
-		return nil, err
-	}
-	if mergedInto.Valid {
-		v := mergedInto.String
-		acc.MergedIntoID = &v
-	}
 	if acc.Status != StatusActive {
 		return nil, ErrAccountSuspended
 	}
@@ -310,20 +320,27 @@ func (s *SQLStore) TouchAPIKeyLastUsed(ctx context.Context, keyID string, now ti
 
 // MemoryStore is a thread-safe in-memory auth Store matching SQLStore semantics.
 type MemoryStore struct {
-	mu        sync.Mutex
-	accounts  map[string]Account
-	providers map[string][]string
-	sessions  map[string]Session
-	apiKeys   map[string]APIKey
+	mu         sync.Mutex
+	accounts   map[string]Account
+	providers  map[string][]string
+	sessions   map[string]Session
+	apiKeys    map[string]APIKey
+	auditStore audit.Store
 }
 
 // NewMemoryStore creates an in-memory auth Store for unit tests.
 func NewMemoryStore() *MemoryStore {
+	return NewMemoryStoreWithAudit(nil)
+}
+
+// NewMemoryStoreWithAudit creates an in-memory auth Store that records reuse audit entries atomically.
+func NewMemoryStoreWithAudit(auditStore audit.Store) *MemoryStore {
 	return &MemoryStore{
-		accounts:  make(map[string]Account),
-		providers: make(map[string][]string),
-		sessions:  make(map[string]Session),
-		apiKeys:   make(map[string]APIKey),
+		accounts:   make(map[string]Account),
+		providers:  make(map[string][]string),
+		sessions:   make(map[string]Session),
+		apiKeys:    make(map[string]APIKey),
+		auditStore: auditStore,
 	}
 }
 
@@ -425,7 +442,7 @@ func (m *MemoryStore) GetAccountProviders(_ context.Context, accountID string) (
 	return list, nil
 }
 
-func (m *MemoryStore) RotateSession(_ context.Context, oldTokenHash []byte, newSess Session, now time.Time) (*Account, error) {
+func (m *MemoryStore) RotateSession(ctx context.Context, oldTokenHash []byte, newSess Session, now time.Time) (*Account, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var (
@@ -445,16 +462,30 @@ func (m *MemoryStore) RotateSession(_ context.Context, oldTokenHash []byte, newS
 		return nil, ErrInvalidToken
 	}
 	if old.RevokedAt != nil {
+		acc, ok := m.accounts[old.AccountID]
+		if !ok {
+			return nil, ErrAccountNotFound
+		}
+		if m.auditStore != nil {
+			actorID := acc.ID
+			if err := m.auditStore.Record(ctx, audit.Entry{
+				ActorAccountID: &actorID,
+				ActorType:      "system",
+				Action:         "auth.token_reuse_detected",
+				TargetType:     "account",
+				TargetID:       acc.ID,
+				IPHash:         newSess.IPHash,
+				CreatedAt:      now,
+			}); err != nil {
+				return nil, fmt.Errorf("insert token reuse audit log: %w", err)
+			}
+		}
 		for id, s := range m.sessions {
 			if s.AccountID == old.AccountID && s.RevokedAt == nil {
 				revoked := now
 				s.RevokedAt = &revoked
 				m.sessions[id] = s
 			}
-		}
-		acc, ok := m.accounts[old.AccountID]
-		if !ok {
-			return nil, ErrAccountNotFound
 		}
 		cp := cloneAccount(acc)
 		return &cp, ErrTokenReuseDetected

@@ -191,10 +191,10 @@ func mapRoomVoiceError(err error) error {
 	return err
 }
 
-func validateRoomVoiceURL(rawBaseURL string) error {
+func validateSecureBaseURL(rawBaseURL string, insecureErr error) error {
 	u, err := url.Parse(strings.TrimSpace(rawBaseURL))
 	if err != nil || u.Host == "" {
-		return ErrRoomVoiceInsecureTransport
+		return insecureErr
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -207,10 +207,18 @@ func validateRoomVoiceURL(rawBaseURL string) error {
 		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
 			return nil
 		}
-		return ErrRoomVoiceInsecureTransport
+		return insecureErr
 	default:
-		return ErrRoomVoiceInsecureTransport
+		return insecureErr
 	}
+}
+
+func validateRoomVoiceURL(rawBaseURL string) error {
+	return validateSecureBaseURL(rawBaseURL, ErrRoomVoiceInsecureTransport)
+}
+
+func validateAuthBaseURL(rawBaseURL string) error {
+	return validateSecureBaseURL(rawBaseURL, ErrAuthInsecureTransport)
 }
 
 func (c *clientImpl) JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {

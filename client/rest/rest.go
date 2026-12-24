@@ -12,6 +12,7 @@ var (
 	ErrAPIVersionDeprecated       = errors.New("api version deprecated")
 	ErrRoomVoiceUnavailable       = errors.New("room voice api unavailable")
 	ErrRoomVoiceInsecureTransport = errors.New("room voice requires https for non-loopback servers")
+	ErrAuthInsecureTransport      = errors.New("account auth requires https for non-loopback servers")
 	ErrRoomVoiceUnauthorized      = errors.New("room voice session unauthorized")
 	ErrRoomVoiceForbidden         = errors.New("caller is not authorized room host")
 	ErrRoomVoiceConflict          = errors.New("room voice client_id already registered")

@@ -207,7 +207,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 		client = f
 	} else {
 		slog.Info("Running in server mode", "server", server)
-		client = rest.NewClient(server, rest.WithAccountAuth(rest.NewDefaultCredentialStore(), version))
+		client = rest.NewClient(server, rest.WithAccountAuth(rest.NewDefaultCredentialStore(server), version))
 	retry:
 		if _, err := client.GetHealthStatus(); err != nil {
 			if errors.Is(err, rest.ErrAPIVersionDeprecated) {

@@ -17,7 +17,6 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
-	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/config"
@@ -251,7 +250,6 @@ func runServer(ctx context.Context, args []string) error {
 	roomsSvc := roomlegacy.NewService()
 	defer roomsSvc.Close()
 
-	auditStore := audit.NewSQLStore(pg.SQL)
 	limiter := ratelimit.New(vkStore)
 	tokenMgr, err := auth.NewTokenManager(cfg.JWTSigningKey, cfg.JWTAccessTTL)
 	if err != nil {
@@ -261,7 +259,6 @@ func runServer(ctx context.Context, args []string) error {
 		Store:      auth.NewSQLStore(pg.SQL),
 		Tokens:     tokenMgr,
 		Limiter:    limiter,
-		Audit:      auditStore,
 		IPHashSalt: cfg.IPHashSalt,
 		RefreshTTL: cfg.RefreshTokenTTL,
 	})

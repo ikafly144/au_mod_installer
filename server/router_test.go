@@ -895,10 +895,9 @@ func TestRouter_AuthRoutesMountedOnlyOnV2(t *testing.T) {
 	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte{0x55}, 32), 20*time.Minute)
 	require.NoError(t, err)
 	authSvc, err := auth.NewService(auth.ServiceOptions{
-		Store:      auth.NewMemoryStore(),
+		Store:      auth.NewMemoryStoreWithAudit(audit.NewMemoryStore()),
 		Tokens:     tokens,
 		Limiter:    ratelimit.New(valkey.NewMemoryStore()),
-		Audit:      audit.NewMemoryStore(),
 		IPHashSalt: "test-salt",
 	})
 	require.NoError(t, err)

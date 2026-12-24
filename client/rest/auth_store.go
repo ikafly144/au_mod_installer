@@ -1,6 +1,47 @@
 package rest
 
-import "sync"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net"
+	"net/url"
+	"strings"
+	"sync"
+)
+
+// NormalizeServerURL canonicalizes a server base URL for credential scoping.
+func NormalizeServerURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" || (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		if strings.Contains(host, ":") {
+			u.Host = "[" + host + "]"
+		} else {
+			u.Host = host
+		}
+	} else {
+		u.Host = net.JoinHostPort(host, port)
+	}
+	u.Scheme = scheme
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.RawFragment = ""
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = strings.TrimRight(u.RawPath, "/")
+	return u.String()
+}
+
+// CredentialStoreKey derives a stable per-server Credential Manager target key.
+func CredentialStoreKey(serverURL string) string {
+	sum := sha256.Sum256([]byte(NormalizeServerURL(serverURL)))
+	return "au_mod_installer_account_" + hex.EncodeToString(sum[:])[:16]
+}
 
 // AccountCredentials stores the persisted anonymous/linked Mod of Us account identity.
 type AccountCredentials struct {

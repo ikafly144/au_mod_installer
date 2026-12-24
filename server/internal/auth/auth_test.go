@@ -3,9 +3,14 @@ package auth
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json/v2"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,8 +27,8 @@ import (
 func newTestAuthEnv(t *testing.T) (*Service, *MemoryStore, *audit.MemoryStore, *valkey.MemoryStore, *time.Time) {
 	t.Helper()
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
-	store := NewMemoryStore()
 	auditStore := audit.NewMemoryStore()
+	store := NewMemoryStoreWithAudit(auditStore)
 	vkStore := valkey.NewMemoryStore()
 	vkStore.SetClock(func() time.Time { return now })
 
@@ -34,7 +39,6 @@ func newTestAuthEnv(t *testing.T) (*Service, *MemoryStore, *audit.MemoryStore, *
 		Store:      store,
 		Tokens:     tokens,
 		Limiter:    ratelimit.New(vkStore),
-		Audit:      auditStore,
 		IPHashSalt: "test-salt",
 		RefreshTTL: 90 * 24 * time.Hour,
 		Now:        func() time.Time { return now },
@@ -239,4 +243,187 @@ func TestAuth_PATScopesAndMiddleware(t *testing.T) {
 	router.ServeHTTP(goodOptRec, goodOptReq)
 	assert.Equal(t, http.StatusOK, goodOptRec.Code)
 	assert.Contains(t, goodOptRec.Body.String(), `"authenticated":true`)
+}
+
+func TestAuth_JWTScopesAdminVsUserVsLimitedPAT(t *testing.T) {
+	svc, store, _, _, now := newTestAuthEnv(t)
+	router := newTestAuthRouter(svc)
+
+	store.AddAccount(Account{ID: "admin-jwt", Role: RoleAdmin, Status: StatusActive, CreatedAt: *now})
+	store.AddAccount(Account{ID: "user-jwt", Role: RoleUser, Status: StatusActive, CreatedAt: *now})
+
+	adminJWT, _, err := svc.tokens.SignAccessToken("admin-jwt", RoleAdmin, *now)
+	require.NoError(t, err)
+	userJWT, _, err := svc.tokens.SignAccessToken("user-jwt", RoleUser, *now)
+	require.NoError(t, err)
+
+	limitedPlain, limitedPrefix, limitedHash, err := GeneratePAT()
+	require.NoError(t, err)
+	store.AddAPIKey(APIKey{
+		ID:        "k-admin-limited",
+		AccountID: "admin-jwt",
+		KeyPrefix: limitedPrefix,
+		KeyHash:   limitedHash,
+		Scopes:    []string{"flags:read"},
+		CreatedAt: *now,
+	})
+
+	// Admin JWT receives implicit admin:* scope and passes RequireScope("mods:write").
+	req := httptest.NewRequest(http.MethodGet, "/v2/admin-only", nil)
+	req.Header.Set("Authorization", "Bearer "+adminJWT)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// User JWT keeps empty scopes and is rejected with 403.
+	req = httptest.NewRequest(http.MethodGet, "/v2/admin-only", nil)
+	req.Header.Set("Authorization", "Bearer "+userJWT)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// Admin-owned PAT strictly honors api_keys.scopes and is rejected with 403.
+	req = httptest.NewRequest(http.MethodGet, "/v2/admin-only", nil)
+	req.Header.Set("Authorization", "Bearer "+limitedPlain)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+}
+
+type rotateStubState struct {
+	queries         []string
+	failAuditInsert bool
+	committed       bool
+	rolledBack      bool
+	now             time.Time
+}
+
+type rotateStubConnector struct {
+	state *rotateStubState
+}
+
+func (c *rotateStubConnector) Connect(context.Context) (driver.Conn, error) {
+	return &rotateStubConn{state: c.state}, nil
+}
+
+func (c *rotateStubConnector) Driver() driver.Driver { return nil }
+
+type rotateStubConn struct {
+	state *rotateStubState
+}
+
+func (c *rotateStubConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *rotateStubConn) Close() error { return nil }
+func (c *rotateStubConn) Begin() (driver.Tx, error) {
+	return &rotateStubTx{state: c.state}, nil
+}
+func (c *rotateStubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &rotateStubTx{state: c.state}, nil
+}
+func (c *rotateStubConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.state.queries = append(c.state.queries, query)
+	switch {
+	case strings.Contains(query, "FROM account_sessions") && !strings.Contains(query, "FOR UPDATE"):
+		return &rotateStubRows{
+			cols: []string{"account_id"},
+			rows: [][]driver.Value{{"acc-sql-1"}},
+		}, nil
+	case strings.Contains(query, "FROM accounts") && strings.Contains(query, "FOR UPDATE"):
+		return &rotateStubRows{
+			cols: []string{"id", "role", "status", "merged_into_id", "bucket_seed", "created_at", "last_seen_at"},
+			rows: [][]driver.Value{{"acc-sql-1", RoleUser, StatusActive, nil, "seed", c.state.now, c.state.now}},
+		}, nil
+	case strings.Contains(query, "FROM account_sessions") && strings.Contains(query, "FOR UPDATE"):
+		return &rotateStubRows{
+			cols: []string{"id", "account_id", "expires_at", "revoked_at"},
+			rows: [][]driver.Value{{"sess-old", "acc-sql-1", c.state.now.Add(time.Hour), c.state.now.Add(-time.Minute)}},
+		}, nil
+	default:
+		return nil, errors.New("unexpected query: " + query)
+	}
+}
+func (c *rotateStubConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.state.queries = append(c.state.queries, query)
+	if strings.Contains(query, "INSERT INTO audit_logs") {
+		if c.state.failAuditInsert {
+			return nil, errors.New("audit insert failed")
+		}
+		if len(args) != 9 {
+			return nil, errors.New("expected 9 audit args")
+		}
+	}
+	return driver.RowsAffected(1), nil
+}
+
+type rotateStubTx struct {
+	state *rotateStubState
+}
+
+func (tx *rotateStubTx) Commit() error {
+	tx.state.committed = true
+	return nil
+}
+
+func (tx *rotateStubTx) Rollback() error {
+	tx.state.rolledBack = true
+	return nil
+}
+
+type rotateStubRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *rotateStubRows) Columns() []string { return r.cols }
+func (r *rotateStubRows) Close() error      { return nil }
+func (r *rotateStubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestSQLStore_RotateSession_AccountLockOrderAndAtomicAudit(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	t.Run("locks account before re-reading session and commits audit in same tx", func(t *testing.T) {
+		st := &rotateStubState{now: now}
+		db := sql.OpenDB(&rotateStubConnector{state: st})
+		defer db.Close()
+
+		acc, err := NewSQLStore(db).RotateSession(context.Background(), []byte("old-hash"), Session{IPHash: "iphash"}, now)
+		require.ErrorIs(t, err, ErrTokenReuseDetected)
+		require.NotNil(t, acc)
+		assert.Equal(t, "acc-sql-1", acc.ID)
+		assert.True(t, st.committed)
+		assert.False(t, st.rolledBack)
+
+		require.Len(t, st.queries, 5)
+		assert.Contains(t, st.queries[0], "FROM account_sessions")
+		assert.NotContains(t, st.queries[0], "FOR UPDATE")
+		assert.Contains(t, st.queries[1], "FROM accounts")
+		assert.Contains(t, st.queries[1], "FOR UPDATE")
+		assert.Contains(t, st.queries[2], "FROM account_sessions")
+		assert.Contains(t, st.queries[2], "FOR UPDATE")
+		assert.Contains(t, st.queries[3], "UPDATE account_sessions")
+		assert.Contains(t, st.queries[4], "INSERT INTO audit_logs")
+	})
+
+	t.Run("rolls back revocation if audit insert fails", func(t *testing.T) {
+		st := &rotateStubState{now: now, failAuditInsert: true}
+		db := sql.OpenDB(&rotateStubConnector{state: st})
+		defer db.Close()
+
+		acc, err := NewSQLStore(db).RotateSession(context.Background(), []byte("old-hash"), Session{IPHash: "iphash"}, now)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrTokenReuseDetected)
+		assert.Nil(t, acc)
+		assert.False(t, st.committed)
+		assert.True(t, st.rolledBack)
+	})
 }

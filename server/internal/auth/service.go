@@ -10,7 +10,6 @@ import (
 	"uuid"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
-	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 )
@@ -30,7 +29,6 @@ type ServiceOptions struct {
 	Store      Store
 	Tokens     *TokenManager
 	Limiter    *ratelimit.Limiter
-	Audit      audit.Store
 	IPHashSalt string
 	RefreshTTL time.Duration
 	Now        func() time.Time
@@ -41,7 +39,6 @@ type Service struct {
 	store      Store
 	tokens     *TokenManager
 	limiter    *ratelimit.Limiter
-	auditStore audit.Store
 	ipHashSalt string
 	refreshTTL time.Duration
 	now        func() time.Time
@@ -67,7 +64,6 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		store:      opts.Store,
 		tokens:     opts.Tokens,
 		limiter:    opts.Limiter,
-		auditStore: opts.Audit,
 		ipHashSalt: opts.IPHashSalt,
 		refreshTTL: refreshTTL,
 		now:        nowFn,
@@ -171,20 +167,6 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken, clientVersion, i
 
 	acc, err := s.store.RotateSession(ctx, oldHash, newSess, now)
 	if err != nil {
-		if errors.Is(err, ErrTokenReuseDetected) && acc != nil && s.auditStore != nil {
-			actorID := acc.ID
-			if auditErr := s.auditStore.Record(ctx, audit.Entry{
-				ActorAccountID: &actorID,
-				ActorType:      "system",
-				Action:         "auth.token_reuse_detected",
-				TargetType:     "account",
-				TargetID:       acc.ID,
-				IPHash:         ipHash,
-				CreatedAt:      now,
-			}); auditErr != nil {
-				slog.WarnContext(ctx, "Failed to record token reuse audit entry", "account_id", acc.ID, "error", auditErr)
-			}
-		}
 		return nil, err
 	}
 
@@ -270,10 +252,15 @@ func (s *Service) AuthenticateBearer(ctx context.Context, rawToken string) (*Pri
 	if acc.Status != StatusActive {
 		return nil, ErrAccountSuspended
 	}
+	var scopes []string
+	if acc.Role == RoleAdmin {
+		scopes = []string{"admin:*"}
+	}
 	return &Principal{
 		AccountID: acc.ID,
 		Role:      acc.Role,
 		Status:    acc.Status,
+		Scopes:    scopes,
 		AuthType:  AuthTypeJWT,
 	}, nil
 }

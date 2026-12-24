@@ -13,23 +13,32 @@ import (
 	commonrest "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
-const accessTokenRefreshLead = 60 * time.Second
+const maxAccessTokenRefreshLead = 30 * time.Second
+
+type authFlight struct {
+	done  chan struct{}
+	token string
+	err   error
+}
 
 type authManager struct {
-	baseURL       string
-	userAgent     string
-	clientVersion string
-	httpClient    *http.Client
-	store         AccountCredentialStore
-	now           func() time.Time
+	baseURL        string
+	userAgent      string
+	clientVersion  string
+	httpClient     *http.Client
+	defaultTimeout time.Duration
+	store          AccountCredentialStore
+	now            func() time.Time
 
 	mu              sync.Mutex
 	loaded          bool
 	accountID       string
 	accessToken     string
 	accessExpiresAt time.Time
+	accessRefreshAt time.Time
 	refreshToken    string
-	inflight        chan struct{}
+	persistDirty    bool
+	inflight        *authFlight
 }
 
 func newAuthManager(baseURL, userAgent, clientVersion string, httpClient *http.Client, store AccountCredentialStore) *authManager {
@@ -37,13 +46,35 @@ func newAuthManager(baseURL, userAgent, clientVersion string, httpClient *http.C
 		store = NewMemoryCredentialStore()
 	}
 	return &authManager{
-		baseURL:       baseURL,
-		userAgent:     userAgent,
-		clientVersion: clientVersion,
-		httpClient:    httpClient,
-		store:         store,
-		now:           time.Now,
+		baseURL:        baseURL,
+		userAgent:      userAgent,
+		clientVersion:  clientVersion,
+		httpClient:     httpClient,
+		defaultTimeout: defaultHTTPTimeout,
+		store:          store,
+		now:            time.Now,
 	}
+}
+
+func computeRefreshLead(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return 0
+	}
+	lead := ttl / 4
+	if lead > maxAccessTokenRefreshLead {
+		lead = maxAccessTokenRefreshLead
+	}
+	return lead
+}
+
+func (m *authManager) effectiveTimeout() time.Duration {
+	if m.httpClient != nil && m.httpClient.Timeout > 0 {
+		return m.httpClient.Timeout
+	}
+	if m.defaultTimeout > 0 {
+		return m.defaultTimeout
+	}
+	return defaultHTTPTimeout
 }
 
 func (m *authManager) loadLocked() {
@@ -64,76 +95,138 @@ func (m *authManager) AccountID() string {
 	return m.accountID
 }
 
+func (m *authManager) setAccessTokenLocked(token string, expiresAt time.Time) {
+	m.accessToken = token
+	m.accessExpiresAt = expiresAt
+	ttl := expiresAt.Sub(m.now())
+	m.accessRefreshAt = expiresAt.Add(-computeRefreshLead(ttl))
+}
+
 func (m *authManager) accessTokenValidLocked() bool {
-	return m.accessToken != "" && m.now().Add(accessTokenRefreshLead).Before(m.accessExpiresAt)
+	return m.accessToken != "" && m.now().Before(m.accessRefreshAt)
+}
+
+func (m *authManager) waitFlight(ctx context.Context, f *authFlight) (string, error) {
+	select {
+	case <-f.done:
+		return f.token, f.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 func (m *authManager) EnsureAccessToken(ctx context.Context) (string, error) {
-	for {
-		m.mu.Lock()
-		m.loadLocked()
-		if m.accessTokenValidLocked() {
-			tok := m.accessToken
-			m.mu.Unlock()
-			return tok, nil
-		}
-		if m.inflight != nil {
-			ch := m.inflight
-			m.mu.Unlock()
-			select {
-			case <-ch:
-				continue
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
-		}
-		ch := make(chan struct{})
-		m.inflight = ch
-		refreshTok := m.refreshToken
+	m.mu.Lock()
+	m.loadLocked()
+	if m.inflight != nil {
+		f := m.inflight
 		m.mu.Unlock()
-
-		return m.fetchAndStore(ctx, ch, refreshTok)
+		return m.waitFlight(ctx, f)
 	}
+	if m.persistDirty {
+		creds := &AccountCredentials{
+			AccountID:    m.accountID,
+			RefreshToken: m.refreshToken,
+		}
+		f := &authFlight{done: make(chan struct{})}
+		m.inflight = f
+		m.mu.Unlock()
+		go m.runRetryPersist(f, creds)
+		return m.waitFlight(ctx, f)
+	}
+	if m.accessTokenValidLocked() {
+		tok := m.accessToken
+		m.mu.Unlock()
+		return tok, nil
+	}
+	f := &authFlight{done: make(chan struct{})}
+	m.inflight = f
+	refreshTok := m.refreshToken
+	m.mu.Unlock()
+
+	go m.runFetchAndStore(f, refreshTok)
+	return m.waitFlight(ctx, f)
 }
 
 func (m *authManager) RefreshAfterUnauthorized(ctx context.Context, rejectedToken string) (string, error) {
-	for {
-		m.mu.Lock()
-		m.loadLocked()
-		if m.accessToken != "" && m.accessToken != rejectedToken && m.accessTokenValidLocked() {
-			tok := m.accessToken
-			m.mu.Unlock()
-			return tok, nil
-		}
-		if m.inflight != nil {
-			ch := m.inflight
-			m.mu.Unlock()
-			select {
-			case <-ch:
-				continue
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
-		}
-		m.accessToken = ""
-		m.accessExpiresAt = time.Time{}
-		ch := make(chan struct{})
-		m.inflight = ch
-		refreshTok := m.refreshToken
+	m.mu.Lock()
+	m.loadLocked()
+	if m.inflight != nil {
+		f := m.inflight
 		m.mu.Unlock()
-
-		return m.fetchAndStore(ctx, ch, refreshTok)
+		return m.waitFlight(ctx, f)
 	}
+	if m.persistDirty {
+		if m.accessToken == rejectedToken {
+			m.accessToken = ""
+			m.accessExpiresAt = time.Time{}
+			m.accessRefreshAt = time.Time{}
+		}
+		creds := &AccountCredentials{
+			AccountID:    m.accountID,
+			RefreshToken: m.refreshToken,
+		}
+		f := &authFlight{done: make(chan struct{})}
+		m.inflight = f
+		m.mu.Unlock()
+		go m.runRetryPersist(f, creds)
+		return m.waitFlight(ctx, f)
+	}
+	if m.accessToken != "" && m.accessToken != rejectedToken && m.accessTokenValidLocked() {
+		tok := m.accessToken
+		m.mu.Unlock()
+		return tok, nil
+	}
+	m.accessToken = ""
+	m.accessExpiresAt = time.Time{}
+	m.accessRefreshAt = time.Time{}
+	f := &authFlight{done: make(chan struct{})}
+	m.inflight = f
+	refreshTok := m.refreshToken
+	m.mu.Unlock()
+
+	go m.runFetchAndStore(f, refreshTok)
+	return m.waitFlight(ctx, f)
 }
 
-func (m *authManager) fetchAndStore(ctx context.Context, ch chan struct{}, refreshTok string) (string, error) {
+func (m *authManager) runRetryPersist(f *authFlight, creds *AccountCredentials) {
+	if saveErr := m.store.Save(creds); saveErr != nil {
+		slog.Warn("Failed to persist pending account credentials", "error", saveErr)
+		m.mu.Lock()
+		f.err = saveErr
+		m.inflight = nil
+		close(f.done)
+		m.mu.Unlock()
+		return
+	}
+
+	m.mu.Lock()
+	m.persistDirty = false
+	if m.accessTokenValidLocked() {
+		f.token = m.accessToken
+		m.inflight = nil
+		close(f.done)
+		m.mu.Unlock()
+		return
+	}
+	refreshTok := m.refreshToken
+	m.mu.Unlock()
+
+	m.runFetchAndStore(f, refreshTok)
+}
+
+func (m *authManager) runFetchAndStore(f *authFlight, refreshTok string) {
+	// Detach from caller ctx so cancelling the leader does not cancel waiters sharing this flight.
+	bgCtx, cancel := context.WithTimeout(context.Background(), m.effectiveTimeout())
+	defer cancel()
+
 	var (
 		resp          *commonrest.AuthTokenResponse
 		err           error
 		clearedOnAuth bool
 	)
 	if refreshTok != "" {
-		resp, err = m.postRefresh(ctx, refreshTok)
+		resp, err = m.postRefresh(bgCtx, refreshTok)
 		if err != nil {
 			var statusErr *HTTPStatusError
 			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
@@ -142,18 +235,19 @@ func (m *authManager) fetchAndStore(ctx context.Context, ch chan struct{}, refre
 				if clearErr := m.store.Clear(); clearErr != nil {
 					slog.Warn("Failed to clear invalidated account credentials", "error", clearErr)
 				}
-				resp, err = m.postAnonymous(ctx)
+				resp, err = m.postAnonymous(bgCtx)
 			} else {
-				// Network / 5xx / 429 error: keep stored refresh token intact for retry.
+				// Network / 5xx / 429 / insecure transport error: keep stored refresh token intact for retry.
 				m.mu.Lock()
+				f.err = err
 				m.inflight = nil
-				close(ch)
+				close(f.done)
 				m.mu.Unlock()
-				return "", err
+				return
 			}
 		}
 	} else {
-		resp, err = m.postAnonymous(ctx)
+		resp, err = m.postAnonymous(bgCtx)
 	}
 
 	if err != nil {
@@ -163,30 +257,39 @@ func (m *authManager) fetchAndStore(ctx context.Context, ch chan struct{}, refre
 			m.refreshToken = ""
 			m.accessToken = ""
 			m.accessExpiresAt = time.Time{}
+			m.accessRefreshAt = time.Time{}
+			m.persistDirty = false
 		}
+		f.err = err
 		m.inflight = nil
-		close(ch)
+		close(f.done)
 		m.mu.Unlock()
-		return "", err
+		return
 	}
 
-	if saveErr := m.store.Save(&AccountCredentials{
+	saveErr := m.store.Save(&AccountCredentials{
 		AccountID:    resp.AccountID,
 		RefreshToken: resp.RefreshToken,
-	}); saveErr != nil {
+	})
+	if saveErr != nil {
 		slog.Warn("Failed to persist account credentials", "error", saveErr)
 	}
 
 	m.mu.Lock()
 	m.accountID = resp.AccountID
-	m.accessToken = resp.AccessToken
-	m.accessExpiresAt = resp.AccessExpiresAt
 	m.refreshToken = resp.RefreshToken
+	m.setAccessTokenLocked(resp.AccessToken, resp.AccessExpiresAt)
 	m.loaded = true
+	if saveErr != nil {
+		m.persistDirty = true
+		f.err = saveErr
+	} else {
+		m.persistDirty = false
+		f.token = resp.AccessToken
+	}
 	m.inflight = nil
-	close(ch)
+	close(f.done)
 	m.mu.Unlock()
-	return resp.AccessToken, nil
 }
 
 func (m *authManager) postAnonymous(ctx context.Context) (*commonrest.AuthTokenResponse, error) {
@@ -213,9 +316,16 @@ func (m *authManager) postRefresh(ctx context.Context, refreshToken string) (*co
 }
 
 func (m *authManager) postJSON(ctx context.Context, endpoint *commonrest.CompiledEndpoint, rqBody any, rsBody any) error {
-	httpClient := m.httpClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
+	if err := validateAuthBaseURL(m.baseURL); err != nil {
+		return err
+	}
+	httpClient := authHTTPClient(m.httpClient, m.effectiveTimeout())
+	if httpClient.Timeout == 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, m.effectiveTimeout())
+			defer cancel()
+		}
 	}
 	raw, err := json.Marshal(rqBody)
 	if err != nil {
