@@ -35,6 +35,9 @@ func main() {
 	defer cancel()
 
 	if err := realMain(ctx, os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		slog.ErrorContext(ctx, err.Error())
 		os.Exit(1)
 	}
@@ -119,11 +122,20 @@ func runBootstrapAdminCommand(ctx context.Context, args []string) error {
 		return err
 	}
 
-	fmt.Printf("Admin account created (this token is shown ONLY once):\n")
-	fmt.Printf("  account_id: %s\n", res.AccountID)
-	fmt.Printf("  api_key_id: %s\n", res.APIKeyID)
-	fmt.Printf("  key_prefix: %s\n", res.KeyPrefix)
-	fmt.Printf("  token:      %s\n", res.PlainToken)
+	var sb strings.Builder
+	sb.WriteString("Admin account created (this token is shown ONLY once):\n")
+	sb.WriteString("  account_id: ")
+	sb.WriteString(res.AccountID)
+	sb.WriteString("\n  api_key_id: ")
+	sb.WriteString(res.KeyRecordID)
+	sb.WriteString("\n  key_prefix: ")
+	sb.WriteString(res.KeyPrefix)
+	sb.WriteString("\n  token:      ")
+	sb.WriteString(res.PlainToken)
+	sb.WriteByte('\n')
+	if _, err := os.Stdout.WriteString(sb.String()); err != nil {
+		return fmt.Errorf("write bootstrap output: %w", err)
+	}
 	return nil
 }
 

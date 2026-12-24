@@ -62,7 +62,7 @@ services:
       - ADDR=:8180
       - METRICS_ADDR=${METRICS_ADDR:-:9090}
       - API_SCHEMAS=${API_SCHEMAS:-v1,v2}
-      - DATABASE_URL=${DATABASE_URL:-postgres://postgres:password@postgres:5432/au_mod_installer?sslmode=disable}
+      - DATABASE_URL=${DATABASE_URL:-postgres://postgres:${POSTGRES_PASSWORD:-password}@postgres:5432/au_mod_installer?sslmode=disable}
       - VALKEY_URL=${VALKEY_URL:-redis://valkey:6379/0}
       - AUTO_MIGRATE=${AUTO_MIGRATE:-false}
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 )
 
 //go:embed sql/*.sql
@@ -18,13 +19,18 @@ func FS() (fs.FS, error) {
 	return fs.Sub(embeddedSQL, "sql")
 }
 
-// NewProvider constructs a goose.Provider backed by the embedded SQL migrations.
+// NewProvider constructs a goose.Provider backed by the embedded SQL migrations
+// and protected by a PostgreSQL session advisory lock.
 func NewProvider(db *sql.DB) (*goose.Provider, error) {
 	sqlFS, err := FS()
 	if err != nil {
 		return nil, fmt.Errorf("load embedded migrations fs: %w", err)
 	}
-	provider, err := goose.NewProvider(goose.DialectPostgres, db, sqlFS)
+	locker, err := lock.NewPostgresSessionLocker()
+	if err != nil {
+		return nil, fmt.Errorf("initialize postgres session locker: %w", err)
+	}
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, sqlFS, goose.WithSessionLocker(locker))
 	if err != nil {
 		return nil, fmt.Errorf("initialize goose provider: %w", err)
 	}

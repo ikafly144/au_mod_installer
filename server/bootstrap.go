@@ -26,10 +26,10 @@ var ErrAdminAlreadyExists = errors.New("an active admin account already exists; 
 
 // BootstrapAdminResult holds the one-shot output of server bootstrap-admin.
 type BootstrapAdminResult struct {
-	AccountID  string
-	APIKeyID   string
-	KeyPrefix  string
-	PlainToken string
+	AccountID   string
+	KeyRecordID string
+	KeyPrefix   string
+	PlainToken  string
 }
 
 func generateBootstrapPAT() (plain string, prefix string, hash []byte, err error) {
@@ -125,8 +125,8 @@ func bootstrapAdmin(ctx context.Context, sqlDB *sql.DB, keyName string) (*Bootst
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO audit_logs (id, actor_account_id, actor_type, action, target_type, target_id, diff_json, ip_hash, created_at)
-		VALUES ($1, $2, 'system', 'admin.bootstrap', 'account', $2, $3, '', $4)
-	`, auditID, accountID, diffJSON, now); err != nil {
+		VALUES ($1, $2, 'system', 'admin.bootstrap', 'account', $3, $4, '', $5)
+	`, auditID, accountID, accountID, diffJSON, now); err != nil {
 		return nil, fmt.Errorf("insert bootstrap audit log: %w", err)
 	}
 
@@ -135,9 +135,9 @@ func bootstrapAdmin(ctx context.Context, sqlDB *sql.DB, keyName string) (*Bootst
 	}
 
 	return &BootstrapAdminResult{
-		AccountID:  accountID,
-		APIKeyID:   apiKeyID,
-		KeyPrefix:  keyPrefix,
-		PlainToken: plainToken,
+		AccountID:   accountID,
+		KeyRecordID: apiKeyID,
+		KeyPrefix:   keyPrefix,
+		PlainToken:  plainToken,
 	}, nil
 }

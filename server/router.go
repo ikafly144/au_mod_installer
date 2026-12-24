@@ -286,7 +286,8 @@ func newInternalRouter(readyCheck func(ctx *gin.Context) error) http.Handler {
 	r.GET("/internal/ready", func(ctx *gin.Context) {
 		if readyCheck != nil {
 			if err := readyCheck(ctx); err != nil {
-				ctx.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "error": err.Error()})
+				slog.ErrorContext(ctx.Request.Context(), "Readiness check failed", "error", err)
+				ctx.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready"})
 				return
 			}
 		}

@@ -40,6 +40,20 @@ func TestMemoryStore_KVAndIncrWithWindow(t *testing.T) {
 	c3, err := store.IncrWithWindow(ctx, "rl:1", 30*time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), c3)
+
+	// Zero/negative window matches Client.IncrWithWindow's 1ms minimum TTL.
+	z1, err := store.IncrWithWindow(ctx, "rl:zero", 0)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), z1)
+
+	z2, err := store.IncrWithWindow(ctx, "rl:zero", 0)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), z2)
+
+	now = now.Add(time.Millisecond)
+	z3, err := store.IncrWithWindow(ctx, "rl:zero", 0)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), z3)
 }
 
 func TestMemoryStore_ZAcquireWithLimit(t *testing.T) {

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json/v2"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 	"uuid"
@@ -134,16 +136,58 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{}
 }
 
+func cloneEntry(entry Entry) Entry {
+	if entry.ActorAccountID != nil {
+		id := *entry.ActorAccountID
+		entry.ActorAccountID = &id
+	}
+	if entry.Diff != nil {
+		entry.Diff = cloneMap(entry.Diff)
+	}
+	return entry
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = cloneValue(v)
+	}
+	return dst
+}
+
+func cloneValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneMap(tv)
+	case []any:
+		dst := make([]any, len(tv))
+		for i, item := range tv {
+			dst[i] = cloneValue(item)
+		}
+		return dst
+	case []string:
+		return append([]string(nil), tv...)
+	case []byte:
+		return append([]byte(nil), tv...)
+	default:
+		return v
+	}
+}
+
 func (m *MemoryStore) Record(_ context.Context, entry Entry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if entry.ID == "" {
-		entry.ID = uuid.NewV7().String()
+	stored := cloneEntry(entry)
+	if stored.ID == "" {
+		stored.ID = uuid.NewV7().String()
 	}
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = time.Now().UTC()
+	if stored.CreatedAt.IsZero() {
+		stored.CreatedAt = time.Now().UTC()
 	}
-	m.entries = append(m.entries, entry)
+	m.entries = append(m.entries, stored)
 	return nil
 }
 
@@ -154,9 +198,8 @@ func (m *MemoryStore) List(_ context.Context, filter ListFilter) ([]Entry, error
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	out := make([]Entry, 0, min(limit, len(m.entries)))
-	for i := len(m.entries) - 1; i >= 0; i-- {
-		e := m.entries[i]
+	matched := make([]Entry, 0, len(m.entries))
+	for _, e := range m.entries {
 		if filter.Action != "" && e.Action != filter.Action {
 			continue
 		}
@@ -166,10 +209,20 @@ func (m *MemoryStore) List(_ context.Context, filter ListFilter) ([]Entry, error
 		if filter.Before != nil && !e.CreatedAt.Before(*filter.Before) {
 			continue
 		}
-		out = append(out, e)
-		if len(out) >= limit {
-			break
+		matched = append(matched, e)
+	}
+	slices.SortFunc(matched, func(a, b Entry) int {
+		if cmp := b.CreatedAt.Compare(a.CreatedAt); cmp != 0 {
+			return cmp
 		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	out := make([]Entry, len(matched))
+	for i, e := range matched {
+		out[i] = cloneEntry(e)
 	}
 	return out, nil
 }

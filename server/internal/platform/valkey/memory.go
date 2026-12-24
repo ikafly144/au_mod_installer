@@ -85,11 +85,8 @@ func (m *MemoryStore) IncrWithWindow(_ context.Context, key string, window time.
 	now := m.now()
 	entry, ok := m.kv[key]
 	if !ok || (!entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)) {
-		var exp time.Time
-		if window > 0 {
-			exp = now.Add(window)
-		}
-		m.kv[key] = memoryEntry{value: "1", expiresAt: exp}
+		effWindow := max(window, time.Millisecond)
+		m.kv[key] = memoryEntry{value: "1", expiresAt: now.Add(effWindow)}
 		return 1, nil
 	}
 	n, err := strconv.ParseInt(entry.value, 10, 64)

@@ -880,5 +880,6 @@ func TestInternalRouter_HealthAndReady(t *testing.T) {
 	rec = httptest.NewRecorder()
 	failHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal/ready", nil))
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	assert.Contains(t, rec.Body.String(), "valkey down")
+	assert.Contains(t, rec.Body.String(), "not_ready")
+	assert.NotContains(t, rec.Body.String(), "valkey down")
 }
