@@ -63,6 +63,9 @@ type Settings struct {
 	discordSocialSection        *fyne.Container
 	discordSocialSettingsButton *widget.Button
 
+	modOfUsAccountIDLabel    *widget.Label
+	modOfUsAccountCopyButton *widget.Button
+
 	displayScaleValues  map[string]float32
 	scaleControlSyncing bool
 	currentDisplayScale float32
@@ -198,23 +201,48 @@ func NewSettings(state *uicommon.State) *Settings {
 	displayScaleSlider.SetValue(float64(clampDisplayScale(currentScale)))
 
 	s := &Settings{
-		state:               state,
-		BranchEntry:         branchEntry,
-		BranchHintLabel:     branchHintLabel,
-		BranchStatusLabel:   branchStatusLabel,
-		AutoSharingCheck:    autoSharingCheck,
-		TrayResidentCheck:   trayResidentCheck,
-		StartSilentCheck:    startSilentCheck,
-		AutoStartCheck:      autoStartCheck,
-		DisplayScaleSlider:  displayScaleSlider,
-		DisplayScaleSelect:  displayScaleSelect,
-		epicAccountLabel:    widget.NewLabel(""),
-		discordAccountLabel: widget.NewLabel(""),
-		displayScaleValues:  displayScaleValues,
-		currentDisplayScale: clampDisplayScale(currentScale),
+		state:                 state,
+		BranchEntry:           branchEntry,
+		BranchHintLabel:       branchHintLabel,
+		BranchStatusLabel:     branchStatusLabel,
+		AutoSharingCheck:      autoSharingCheck,
+		TrayResidentCheck:     trayResidentCheck,
+		StartSilentCheck:      startSilentCheck,
+		AutoStartCheck:        autoStartCheck,
+		DisplayScaleSlider:    displayScaleSlider,
+		DisplayScaleSelect:    displayScaleSelect,
+		epicAccountLabel:      widget.NewLabel(""),
+		discordAccountLabel:   widget.NewLabel(""),
+		modOfUsAccountIDLabel: widget.NewLabel(""),
+		displayScaleValues:    displayScaleValues,
+		currentDisplayScale:   clampDisplayScale(currentScale),
 	}
 	s.epicAccountLabel.Wrapping = fyne.TextWrapWord
 	s.discordAccountLabel.Wrapping = fyne.TextWrapWord
+	s.modOfUsAccountIDLabel.Selectable = true
+	s.modOfUsAccountIDLabel.Wrapping = fyne.TextWrapBreak
+	s.modOfUsAccountCopyButton = widget.NewButtonWithIcon(
+		lang.LocalizeKey("settings.modofus_account.copy_id", "Copy ID"),
+		theme.ContentCopyIcon(),
+		func() {
+			if s.state == nil || s.state.Rest == nil {
+				return
+			}
+			accountID := strings.TrimSpace(s.state.Rest.AccountID())
+			if accountID == "" {
+				return
+			}
+			fyne.CurrentApp().Clipboard().SetContent(accountID)
+			s.modOfUsAccountCopyButton.SetText(lang.LocalizeKey("settings.modofus_account.copied", "Copied"))
+			go func() {
+				time.Sleep(2 * time.Second)
+				fyne.Do(func() {
+					s.modOfUsAccountCopyButton.SetText(lang.LocalizeKey("settings.modofus_account.copy_id", "Copy ID"))
+				})
+			}()
+		},
+	)
+	s.modOfUsAccountCopyButton.Disable()
 	s.DisplayScaleSelect.OnChanged = s.onDisplayScaleChanged
 	s.DisplayScaleSlider.OnChanged = s.onDisplayScaleSliderChanged
 	s.DisplayScaleSlider.OnChangeEnded = s.onDisplayScaleSliderChangeEnded
@@ -297,10 +325,30 @@ func (s *Settings) startAccountPolling() {
 			for {
 				go s.refreshDiscordAccountInfo()
 				fyne.Do(s.refreshEpicAccountInfo)
+				fyne.Do(s.refreshModOfUsAccountInfo)
 				<-ticker.C
 			}
 		}()
 	})
+}
+
+func (s *Settings) refreshModOfUsAccountInfo() {
+	if s.modOfUsAccountIDLabel == nil || s.modOfUsAccountCopyButton == nil {
+		return
+	}
+	accountID := ""
+	if s.state != nil && s.state.Rest != nil {
+		accountID = strings.TrimSpace(s.state.Rest.AccountID())
+	}
+	if accountID == "" {
+		s.modOfUsAccountIDLabel.SetText(lang.LocalizeKey("settings.modofus_account.unavailable", "Not initialized"))
+		s.modOfUsAccountCopyButton.Disable()
+		return
+	}
+	s.modOfUsAccountIDLabel.SetText(lang.LocalizeKey("settings.modofus_account.id_label", "Account ID: {{.ID}}", map[string]any{
+		"ID": accountID,
+	}))
+	s.modOfUsAccountCopyButton.Enable()
 }
 
 func (s *Settings) clearCache() {
@@ -317,6 +365,7 @@ func (s *Settings) clearCache() {
 }
 
 func (s *Settings) Tab() (*container.TabItem, error) {
+	s.refreshModOfUsAccountInfo()
 	s.startAccountPolling()
 	entry := widget.NewLabelWithData(s.state.SelectedGamePath)
 	entry.Selectable = true
@@ -454,6 +503,14 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 	basicRefresh.content = basicContent
 
 	accountPage := container.NewVScroll(container.NewVBox(
+		widget.NewCard(
+			lang.LocalizeKey("settings.modofus_account", "Mod of Us Account"),
+			"",
+			container.NewVBox(
+				s.modOfUsAccountIDLabel,
+				container.NewHBox(s.modOfUsAccountCopyButton),
+			),
+		),
 		widget.NewCard(
 			lang.LocalizeKey("settings.discord_account", "Discord Account"),
 			"",

@@ -1,0 +1,128 @@
+package auth
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
+)
+
+const principalContextKey = "auth.principal"
+
+// PrincipalFromContext extracts the authenticated Principal stored by auth middleware.
+func PrincipalFromContext(ctx *gin.Context) (*Principal, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	val, ok := ctx.Get(principalContextKey)
+	if !ok {
+		return nil, false
+	}
+	p, ok := val.(*Principal)
+	return p, ok && p != nil
+}
+
+func extractBearerToken(header string) (string, bool) {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return "", false
+	}
+	scheme, token, ok := strings.Cut(trimmed, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+	return token, true
+}
+
+func writeAuthError(ctx *gin.Context, err error) {
+	switch {
+	case errors.Is(err, ErrAccountSuspended):
+		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "account suspended")
+	case errors.Is(err, ErrTokenReuseDetected):
+		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeTokenReuseDetected, "refresh token reuse detected")
+	case errors.Is(err, ErrTokenExpired):
+		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "token expired")
+	case errors.Is(err, ErrInvalidToken):
+		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "invalid credentials")
+	case errors.Is(err, ErrInsufficientScope):
+		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "insufficient scope")
+	case errors.Is(err, ErrRateLimited):
+		httputil.WriteError(ctx, http.StatusTooManyRequests, rest.ErrorCodeRateLimited, "rate limited")
+	default:
+		slog.ErrorContext(ctx.Request.Context(), "Auth operation failed", "error", err)
+		httputil.WriteError(ctx, http.StatusInternalServerError, "", "internal authentication error")
+	}
+}
+
+// OptionalAuth validates the Authorization Bearer token when present and attaches
+// the resulting Principal to the context. Missing Authorization headers pass through.
+func OptionalAuth(svc *Service) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		rawHeader := strings.TrimSpace(ctx.GetHeader("Authorization"))
+		if rawHeader == "" {
+			ctx.Next()
+			return
+		}
+		token, ok := extractBearerToken(rawHeader)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "invalid authorization header")
+			ctx.Abort()
+			return
+		}
+		principal, err := svc.AuthenticateBearer(ctx.Request.Context(), token)
+		if err != nil {
+			writeAuthError(ctx, err)
+			ctx.Abort()
+			return
+		}
+		ctx.Set(principalContextKey, principal)
+		ctx.Next()
+	}
+}
+
+// RequireAuth requires a valid Bearer JWT or PAT token.
+func RequireAuth(svc *Service) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		token, ok := extractBearerToken(ctx.GetHeader("Authorization"))
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "missing or invalid authorization header")
+			ctx.Abort()
+			return
+		}
+		principal, err := svc.AuthenticateBearer(ctx.Request.Context(), token)
+		if err != nil {
+			writeAuthError(ctx, err)
+			ctx.Abort()
+			return
+		}
+		ctx.Set(principalContextKey, principal)
+		ctx.Next()
+	}
+}
+
+// RequireScope requires that the authenticated Principal holds scope (or matching wildcard).
+func RequireScope(scope string) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		principal, ok := PrincipalFromContext(ctx)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+			ctx.Abort()
+			return
+		}
+		if !principal.HasScope(scope) {
+			httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "insufficient scope")
+			ctx.Abort()
+			return
+		}
+		ctx.Next()
+	}
+}

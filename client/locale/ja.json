@@ -579,5 +579,10 @@
     "launcher.discord_friends.join_request_confirm_message": "{{.Name}} のルームに参加リクエストを送りますか？",
     "launcher.discord_friends.join_request_send": "リクエストを送る",
     "notification.join_request_auto_accepted.title": "参加リクエストを自動承認",
-    "notification.join_request_auto_accepted.message": "{{.Name}} の参加リクエストを自動承認しました。"
+    "notification.join_request_auto_accepted.message": "{{.Name}} の参加リクエストを自動承認しました。",
+    "settings.modofus_account": "Mod of Us アカウント",
+    "settings.modofus_account.id_label": "アカウントID: {{.ID}}",
+    "settings.modofus_account.copy_id": "IDをコピー",
+    "settings.modofus_account.copied": "コピーしました",
+    "settings.modofus_account.unavailable": "未取得"
 }

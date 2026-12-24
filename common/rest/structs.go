@@ -7,6 +7,10 @@ const (
 	JoinGameErrorSessionNotFound  = "session_not_found"
 	JoinGameErrorSessionExpired   = "session_expired"
 	ErrorCodeAPIVersionDeprecated = "api_version_deprecated"
+	ErrorCodeUnauthorized         = "unauthorized"
+	ErrorCodeForbidden            = "forbidden"
+	ErrorCodeRateLimited          = "rate_limited"
+	ErrorCodeTokenReuseDetected   = "token_reuse_detected"
 )
 
 type APIErrorResponse struct {
@@ -88,4 +92,30 @@ type RoomVoiceEvent struct {
 	IsAuthorizedHost bool      `json:"is_authorized_host"`
 	Version          uint64    `json:"version"`
 	ExpiresAt        time.Time `json:"expires_at,omitzero"`
+}
+
+type AuthAnonymousRequest struct {
+	ClientVersion string `json:"client_version,omitempty"`
+}
+
+type AuthRefreshRequest struct {
+	RefreshToken  string `json:"refresh_token"`
+	ClientVersion string `json:"client_version,omitempty"`
+}
+
+type AuthTokenResponse struct {
+	AccountID        string    `json:"account_id"`
+	Role             string    `json:"role"`
+	AccessToken      string    `json:"access_token"`
+	AccessExpiresAt  time.Time `json:"access_expires_at"`
+	RefreshToken     string    `json:"refresh_token"`
+	RefreshExpiresAt time.Time `json:"refresh_expires_at"`
+}
+
+type AuthMeResponse struct {
+	AccountID string    `json:"account_id"`
+	Role      string    `json:"role"`
+	Status    string    `json:"status"`
+	Providers []string  `json:"providers"`
+	CreatedAt time.Time `json:"created_at"`
 }

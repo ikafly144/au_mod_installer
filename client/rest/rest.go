@@ -20,6 +20,9 @@ var (
 
 type Client interface {
 	ServerBaseURL() string
+	EnsureAccount(ctx context.Context) (string, error)
+	AccountID() string
+	GetAuthMe(ctx context.Context) (*rest.AuthMeResponse, error)
 	GetHealthStatus() (*rest.HealthStatus, error)
 	GetVersionInfo() (*rest.VersionInfo, error)
 	GetModIDs(limit int, after string, before string) ([]string, error)

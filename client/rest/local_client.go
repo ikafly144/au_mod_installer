@@ -62,6 +62,18 @@ func (f *FileClient) ServerBaseURL() string {
 	return ""
 }
 
+func (f *FileClient) EnsureAccount(context.Context) (string, error) {
+	return "", nil
+}
+
+func (f *FileClient) AccountID() string {
+	return ""
+}
+
+func (f *FileClient) GetAuthMe(context.Context) (*rest.AuthMeResponse, error) {
+	return nil, fmt.Errorf("local mode: auth not available")
+}
+
 func (f *FileClient) GetHealthStatus() (*rest.HealthStatus, error) {
 	return &rest.HealthStatus{
 		Status: "OK",

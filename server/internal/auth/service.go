@@ -1,0 +1,279 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
+)
+
+const (
+	anonRateNamespace    = "auth_anon"
+	anonRateLimit        = int64(5)
+	anonRateWindow       = 10 * time.Minute
+	refreshRateNamespace = "auth_refresh"
+	refreshRateLimit     = int64(30)
+	refreshRateWindow    = 5 * time.Minute
+	defaultRefreshTTL    = 90 * 24 * time.Hour
+)
+
+// ServiceOptions configures an auth Service.
+type ServiceOptions struct {
+	Store      Store
+	Tokens     *TokenManager
+	Limiter    *ratelimit.Limiter
+	Audit      audit.Store
+	IPHashSalt string
+	RefreshTTL time.Duration
+	Now        func() time.Time
+}
+
+// Service implements anonymous account issuance, rotating refresh sessions, and bearer authentication.
+type Service struct {
+	store      Store
+	tokens     *TokenManager
+	limiter    *ratelimit.Limiter
+	auditStore audit.Store
+	ipHashSalt string
+	refreshTTL time.Duration
+	now        func() time.Time
+}
+
+// NewService constructs a Service.
+func NewService(opts ServiceOptions) (*Service, error) {
+	if opts.Store == nil {
+		return nil, fmt.Errorf("auth store is required")
+	}
+	if opts.Tokens == nil {
+		return nil, fmt.Errorf("auth token manager is required")
+	}
+	refreshTTL := opts.RefreshTTL
+	if refreshTTL <= 0 {
+		refreshTTL = defaultRefreshTTL
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Service{
+		store:      opts.Store,
+		tokens:     opts.Tokens,
+		limiter:    opts.Limiter,
+		auditStore: opts.Audit,
+		ipHashSalt: opts.IPHashSalt,
+		refreshTTL: refreshTTL,
+		now:        nowFn,
+	}, nil
+}
+
+// CreateAnonymous creates a new anonymous account and returns an initial JWT + refresh token pair.
+func (s *Service) CreateAnonymous(ctx context.Context, clientVersion, ip string) (*rest.AuthTokenResponse, error) {
+	if s.limiter != nil {
+		allowed, err := s.limiter.Allow(ctx, anonRateNamespace, ip, anonRateLimit, anonRateWindow)
+		if err != nil {
+			return nil, fmt.Errorf("rate limit check failed: %w", err)
+		}
+		if !allowed {
+			return nil, ErrRateLimited
+		}
+	}
+
+	now := s.now().UTC()
+	accountID := uuid.NewV7().String()
+	bucketSeed, err := GenerateBucketSeed()
+	if err != nil {
+		return nil, err
+	}
+	refreshPlain, refreshHash, err := GenerateRefreshToken()
+	if err != nil {
+		return nil, err
+	}
+
+	refreshExp := now.Add(s.refreshTTL)
+	acc := Account{
+		ID:         accountID,
+		Role:       RoleUser,
+		Status:     StatusActive,
+		BucketSeed: bucketSeed,
+		CreatedAt:  now,
+		LastSeenAt: now,
+	}
+	sess := Session{
+		ID:               uuid.NewV7().String(),
+		AccountID:        accountID,
+		RefreshTokenHash: refreshHash,
+		ClientVersion:    strings.TrimSpace(clientVersion),
+		IPHash:           httputil.HashIP(ip, s.ipHashSalt),
+		ExpiresAt:        refreshExp,
+		CreatedAt:        now,
+	}
+	if err := s.store.CreateAnonymousAccount(ctx, acc, sess); err != nil {
+		return nil, err
+	}
+
+	accessToken, accessExp, err := s.tokens.SignAccessToken(acc.ID, acc.Role, now)
+	if err != nil {
+		return nil, err
+	}
+
+	return &rest.AuthTokenResponse{
+		AccountID:        acc.ID,
+		Role:             acc.Role,
+		AccessToken:      accessToken,
+		AccessExpiresAt:  accessExp,
+		RefreshToken:     refreshPlain,
+		RefreshExpiresAt: refreshExp,
+	}, nil
+}
+
+// Refresh rotates a valid refresh token and detects reuse of previously rotated tokens.
+func (s *Service) Refresh(ctx context.Context, rawRefreshToken, clientVersion, ip string) (*rest.AuthTokenResponse, error) {
+	if s.limiter != nil {
+		allowed, err := s.limiter.Allow(ctx, refreshRateNamespace, ip, refreshRateLimit, refreshRateWindow)
+		if err != nil {
+			return nil, fmt.Errorf("rate limit check failed: %w", err)
+		}
+		if !allowed {
+			return nil, ErrRateLimited
+		}
+	}
+
+	rawRefreshToken = strings.TrimSpace(rawRefreshToken)
+	if !strings.HasPrefix(rawRefreshToken, RefreshTokenPrefix) {
+		return nil, ErrInvalidToken
+	}
+
+	now := s.now().UTC()
+	oldHash := HashToken(rawRefreshToken)
+	newRefreshPlain, newRefreshHash, err := GenerateRefreshToken()
+	if err != nil {
+		return nil, err
+	}
+	refreshExp := now.Add(s.refreshTTL)
+	ipHash := httputil.HashIP(ip, s.ipHashSalt)
+
+	newSess := Session{
+		ID:               uuid.NewV7().String(),
+		RefreshTokenHash: newRefreshHash,
+		ClientVersion:    strings.TrimSpace(clientVersion),
+		IPHash:           ipHash,
+		ExpiresAt:        refreshExp,
+		CreatedAt:        now,
+	}
+
+	acc, err := s.store.RotateSession(ctx, oldHash, newSess, now)
+	if err != nil {
+		if errors.Is(err, ErrTokenReuseDetected) && acc != nil && s.auditStore != nil {
+			actorID := acc.ID
+			if auditErr := s.auditStore.Record(ctx, audit.Entry{
+				ActorAccountID: &actorID,
+				ActorType:      "system",
+				Action:         "auth.token_reuse_detected",
+				TargetType:     "account",
+				TargetID:       acc.ID,
+				IPHash:         ipHash,
+				CreatedAt:      now,
+			}); auditErr != nil {
+				slog.WarnContext(ctx, "Failed to record token reuse audit entry", "account_id", acc.ID, "error", auditErr)
+			}
+		}
+		return nil, err
+	}
+
+	accessToken, accessExp, err := s.tokens.SignAccessToken(acc.ID, acc.Role, now)
+	if err != nil {
+		return nil, err
+	}
+
+	return &rest.AuthTokenResponse{
+		AccountID:        acc.ID,
+		Role:             acc.Role,
+		AccessToken:      accessToken,
+		AccessExpiresAt:  accessExp,
+		RefreshToken:     newRefreshPlain,
+		RefreshExpiresAt: refreshExp,
+	}, nil
+}
+
+// GetMe returns public profile metadata for accountID.
+func (s *Service) GetMe(ctx context.Context, accountID string) (*rest.AuthMeResponse, error) {
+	acc, err := s.store.GetAccountByID(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if acc.Status != StatusActive {
+		return nil, ErrAccountSuspended
+	}
+	providers, err := s.store.GetAccountProviders(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if providers == nil {
+		providers = []string{}
+	}
+	return &rest.AuthMeResponse{
+		AccountID: acc.ID,
+		Role:      acc.Role,
+		Status:    acc.Status,
+		Providers: providers,
+		CreatedAt: acc.CreatedAt,
+	}, nil
+}
+
+// AuthenticateBearer resolves either a PAT (mus_pat_*) or a signed HS256 JWT into a Principal.
+func (s *Service) AuthenticateBearer(ctx context.Context, rawToken string) (*Principal, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" {
+		return nil, ErrInvalidToken
+	}
+
+	now := s.now().UTC()
+	if strings.HasPrefix(rawToken, PATPrefix) {
+		keyHash := HashToken(rawToken)
+		apiKey, acc, err := s.store.LookupAPIKeyByHash(ctx, keyHash, now)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.store.TouchAPIKeyLastUsed(ctx, apiKey.ID, now); err != nil {
+			slog.WarnContext(ctx, "Failed to update api key last_used_at", "error", err)
+		}
+		return &Principal{
+			AccountID:  acc.ID,
+			Role:       acc.Role,
+			Status:     acc.Status,
+			Scopes:     apiKey.Scopes,
+			AuthType:   AuthTypeAPIKey,
+			APIKeyID:   apiKey.ID,
+			ModIDScope: apiKey.ModIDScope,
+		}, nil
+	}
+
+	accountID, _, err := s.tokens.VerifyAccessToken(rawToken, now)
+	if err != nil {
+		return nil, err
+	}
+	acc, err := s.store.GetAccountByID(ctx, accountID)
+	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) {
+			return nil, ErrInvalidToken
+		}
+		return nil, err
+	}
+	if acc.Status != StatusActive {
+		return nil, ErrAccountSuspended
+	}
+	return &Principal{
+		AccountID: acc.ID,
+		Role:      acc.Role,
+		Status:    acc.Status,
+		AuthType:  AuthTypeJWT,
+	}, nil
+}
