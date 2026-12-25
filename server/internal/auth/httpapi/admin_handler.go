@@ -50,18 +50,41 @@ func newAPIKeyAuditEntry(ctx *gin.Context, p *auth.Principal, ipHashSalt, action
 	}
 }
 
+func canManageAPIKey(p *auth.Principal, k auth.APIKey) bool {
+	if p == nil {
+		return false
+	}
+	if p.HasScope("admin:*") {
+		return true
+	}
+	if k.AccountID != p.AccountID {
+		return false
+	}
+	if p.ModIDScope != nil && *p.ModIDScope != "" {
+		return k.ModIDScope != nil && strings.TrimSpace(*k.ModIDScope) == *p.ModIDScope
+	}
+	return true
+}
+
 // RegisterAdminRoutes mounts Admin Plane API key routes under admin (which must already require authentication).
 func RegisterAdminRoutes(admin *gin.RouterGroup, svc *auth.Service, auditStore audit.Store, ipHashSalt string) {
 	admin.GET("/api-keys", RequireScope("apikeys:read"), func(ctx *gin.Context) {
+		p, ok := PrincipalFromContext(ctx)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+			return
+		}
 		keys, err := svc.ListAPIKeys(ctx.Request.Context())
 		if err != nil {
 			slog.ErrorContext(ctx.Request.Context(), "Failed to list api keys", "error", err)
 			httputil.WriteError(ctx, http.StatusInternalServerError, "", "failed to list api keys")
 			return
 		}
-		out := make([]rest.AdminAPIKey, len(keys))
-		for i, k := range keys {
-			out[i] = toAdminAPIKey(k)
+		out := make([]rest.AdminAPIKey, 0, len(keys))
+		for _, k := range keys {
+			if canManageAPIKey(p, k) {
+				out = append(out, toAdminAPIKey(k))
+			}
 		}
 		ctx.JSON(http.StatusOK, rest.AdminAPIKeysListResponse{APIKeys: out})
 	})
@@ -122,10 +145,35 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *auth.Service, auditStore a
 	})
 
 	admin.DELETE("/api-keys/:key_id", RequireScope("apikeys:write"), func(ctx *gin.Context) {
-		p, _ := PrincipalFromContext(ctx)
+		p, ok := PrincipalFromContext(ctx)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+			return
+		}
 		keyID := strings.TrimSpace(ctx.Param("key_id"))
 		if _, err := uuid.Parse(keyID); err != nil {
 			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "key_id must be a valid UUID")
+			return
+		}
+		keys, err := svc.ListAPIKeys(ctx.Request.Context())
+		if err != nil {
+			slog.ErrorContext(ctx.Request.Context(), "Failed to load api keys", "error", err)
+			httputil.WriteError(ctx, http.StatusInternalServerError, "", "failed to revoke api key")
+			return
+		}
+		var target *auth.APIKey
+		for i := range keys {
+			if keys[i].ID == keyID {
+				target = &keys[i]
+				break
+			}
+		}
+		if target == nil {
+			httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, "api key not found")
+			return
+		}
+		if !canManageAPIKey(p, *target) {
+			httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "cannot revoke api key owned by another account or outside mod_id_scope")
 			return
 		}
 		auditEntry := newAPIKeyAuditEntry(ctx, p, ipHashSalt, "api_key.revoke", keyID)
