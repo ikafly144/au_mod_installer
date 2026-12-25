@@ -89,9 +89,7 @@ func (s *State) handleOLEDroppedFiles(files []string) {
 	slog.Info("Received OLE dropped files", "count", len(files), "files", files)
 	for _, file := range files {
 		if strings.EqualFold(filepath.Ext(file), ".aupack") {
-			if s.OnSharedArchiveReceived != nil {
-				s.OnSharedArchiveReceived(file)
-			}
+			s.NotifySharedArchive(file)
 			return
 		}
 	}
@@ -113,15 +111,11 @@ func (s *State) handleOLEDroppedText(text string) {
 			continue
 		}
 		if archivePath, ok := parseDroppedArchivePath(token); ok {
-			if s.OnSharedArchiveReceived != nil {
-				s.OnSharedArchiveReceived(archivePath)
-			}
+			s.NotifySharedArchive(archivePath)
 			return
 		}
 		if parsedURI, ok := parseDroppedURI(token); ok {
-			if s.OnSharedURIReceived != nil {
-				s.OnSharedURIReceived(parsedURI)
-			}
+			s.NotifySharedURI(parsedURI)
 			return
 		}
 	}

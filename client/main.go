@@ -307,7 +307,7 @@ func startIPCListener(s *uicommon.State) {
 			_ = ln.Close()
 		})
 	}
-	s.CloseIPC = closePipe
+	s.SetCloseIPC(closePipe)
 	defer closePipe()
 
 	for {
@@ -334,21 +334,19 @@ func startIPCListener(s *uicommon.State) {
 				switch {
 				case strings.HasPrefix(message, "uri:"):
 					uri := strings.TrimPrefix(message, "uri:")
-					if uri != "" && s.OnSharedURIReceived != nil {
+					if uri != "" {
 						slog.Info("Received shared URI via IPC", "uri", uri)
-						s.OnSharedURIReceived(uri)
+						s.NotifySharedURI(uri)
 					}
 				case strings.HasPrefix(message, "archive:"):
 					path := strings.TrimPrefix(message, "archive:")
-					if path != "" && s.OnSharedArchiveReceived != nil {
+					if path != "" {
 						slog.Info("Received shared archive path via IPC", "path", path)
-						s.OnSharedArchiveReceived(path)
+						s.NotifySharedArchive(path)
 					}
 				case message == "activate":
 					slog.Info("Received activate command via IPC")
-					if s.OnActivateReceived != nil {
-						s.OnActivateReceived()
-					}
+					s.NotifyActivate()
 				}
 			}
 		}(conn)

@@ -71,10 +71,6 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	state.SharedURI = sharedURI
 	state.SharedArchive = sharedArchive
 
-	for _, init := range config.stateInits {
-		init(state)
-	}
-
 	var (
 		initOnce             sync.Once
 		textDropCleanup      func()
@@ -88,29 +84,33 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		settingsListenerOnce sync.Once
 	)
 
-	// Set fallback handlers for IPC before full UI is built
-	state.OnActivateReceived = func() {
+	// Set fallback handlers for IPC before stateInits (which starts the IPC listener)
+	state.SetOnActivateReceived(func() {
 		fyne.Do(func() {
 			if state.ShowWindow != nil {
 				state.ShowWindow()
 			}
 		})
-	}
-	state.OnSharedURIReceived = func(uri string) {
-		state.SharedURI = uri
+	})
+	state.SetOnSharedURIReceived(func(uri string) {
 		fyne.Do(func() {
+			state.SharedURI = uri
 			if state.ShowWindow != nil {
 				state.ShowWindow()
 			}
 		})
-	}
-	state.OnSharedArchiveReceived = func(path string) {
-		state.SharedArchive = path
+	})
+	state.SetOnSharedArchiveReceived(func(path string) {
 		fyne.Do(func() {
+			state.SharedArchive = path
 			if state.ShowWindow != nil {
 				state.ShowWindow()
 			}
 		})
+	})
+
+	for _, init := range config.stateInits {
+		init(state)
 	}
 
 	buildFullUI := func() {
@@ -308,9 +308,7 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		if topBar != nil {
 			topBar.Close()
 		}
-		if state.CloseIPC != nil {
-			state.CloseIPC()
-		}
+		state.InvokeCloseIPC()
 		if state.Core != nil && state.Core.DiscordService != nil {
 			state.Core.DiscordService.SetIdleActivityEnabled(false)
 		}

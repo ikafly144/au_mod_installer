@@ -5,7 +5,9 @@ package explorer
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
@@ -79,10 +81,20 @@ func OpenFolder(path string) error {
 	if path == "" {
 		return errors.New("folder path is empty")
 	}
-	cmd := exec.Command("cmd", "/c", "start", "", path)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cleanPath := filepath.Clean(path)
+	info, err := os.Stat(cleanPath)
+	if err != nil {
+		return fmt.Errorf("folder path is not accessible: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("path is not a directory: %s", cleanPath)
+	}
+	cmd := exec.Command("explorer.exe", cleanPath)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to open folder in explorer: %w", err)
 	}
+	go func() {
+		_ = cmd.Wait()
+	}()
 	return nil
 }

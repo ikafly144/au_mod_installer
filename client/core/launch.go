@@ -503,8 +503,10 @@ func (a *App) ExecuteLaunch(gamePath string, dllDir string, joinInfo *LaunchJoin
 					}
 				}()
 			}
-			if err := onStartedOld(pid); err != nil {
-				return err
+			if onStartedOld != nil {
+				if err := onStartedOld(pid); err != nil {
+					return err
+				}
 			}
 			return nil
 		}

@@ -441,13 +441,7 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 	appConfigDir := filepath.Join(configDir, "au_mod_installer")
 	profileManager, err := profile.NewManager(appConfigDir)
 	if err != nil {
-		if err := os.RemoveAll(appConfigDir); err != nil {
-			return nil, fmt.Errorf("failed to remove profile path: %w", err)
-		}
-		profileManager, err = profile.NewManager(appConfigDir)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create profile manager after removal: %w", err)
-		}
+		return nil, fmt.Errorf("failed to initialize profile manager at %s: %w", appConfigDir, err)
 	}
 
 	epicSessionManager, err := aumgr.NewEpicSessionManager(appConfigDir)

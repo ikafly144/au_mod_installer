@@ -184,6 +184,7 @@ type State struct {
 	SharedURI     string
 	SharedArchive string
 
+	ipcMu                   sync.RWMutex
 	OnSharedURIReceived     func(uri string)
 	OnSharedArchiveReceived func(path string)
 	OnActivateReceived      func()
@@ -208,6 +209,66 @@ func (s *State) SetWindowVisible(visible bool) {
 	s.windowVisibilityMu.Lock()
 	s.isWindowVisible = visible
 	s.windowVisibilityMu.Unlock()
+}
+
+func (s *State) SetOnSharedURIReceived(fn func(uri string)) {
+	s.ipcMu.Lock()
+	s.OnSharedURIReceived = fn
+	s.ipcMu.Unlock()
+}
+
+func (s *State) NotifySharedURI(uri string) {
+	s.ipcMu.RLock()
+	fn := s.OnSharedURIReceived
+	s.ipcMu.RUnlock()
+	if fn != nil {
+		fn(uri)
+	}
+}
+
+func (s *State) SetOnSharedArchiveReceived(fn func(path string)) {
+	s.ipcMu.Lock()
+	s.OnSharedArchiveReceived = fn
+	s.ipcMu.Unlock()
+}
+
+func (s *State) NotifySharedArchive(path string) {
+	s.ipcMu.RLock()
+	fn := s.OnSharedArchiveReceived
+	s.ipcMu.RUnlock()
+	if fn != nil {
+		fn(path)
+	}
+}
+
+func (s *State) SetOnActivateReceived(fn func()) {
+	s.ipcMu.Lock()
+	s.OnActivateReceived = fn
+	s.ipcMu.Unlock()
+}
+
+func (s *State) NotifyActivate() {
+	s.ipcMu.RLock()
+	fn := s.OnActivateReceived
+	s.ipcMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *State) SetCloseIPC(fn func()) {
+	s.ipcMu.Lock()
+	s.CloseIPC = fn
+	s.ipcMu.Unlock()
+}
+
+func (s *State) InvokeCloseIPC() {
+	s.ipcMu.RLock()
+	fn := s.CloseIPC
+	s.ipcMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (s *State) AddOnGameExitedListener(listener func(uuid.UUID)) {

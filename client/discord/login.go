@@ -236,28 +236,6 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 		return
 	}
 
-	s.client.SetTokenExpirationCallback(func() {
-		s.client.RefreshToken(creds.ClientID, creds.RefreshToken, func(result *discord.ClientResult, accessToken, refreshToken string, tokenType discord.AuthorizationTokenType, expiresIn int32, scopes string) {
-			if !result.Successful() {
-				slog.Warn("Failed to refresh Discord token", "error", result.ErrorCode())
-				s.signInMu.Lock()
-				s.loggedIn = false
-				s.signInMu.Unlock()
-				return
-			}
-			creds.AccessToken = accessToken
-			creds.RefreshToken = refreshToken
-			creds.TokenType = tokenType
-			creds.ExpiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second).Unix()
-			if err := s.saveCredentials(creds); err != nil {
-				slog.Error("Failed to save updated Discord credentials", "error", err)
-			}
-			s.signInMu.Lock()
-			s.loggedIn = true
-			s.signInMu.Unlock()
-		})
-	})
-
 	s.client.UpdateToken(creds.TokenType, creds.AccessToken, func(result *discord.ClientResult) {
 		if !result.Successful() {
 			slog.Warn("Failed to update Discord token", "error", result.ErrorCode())
@@ -274,9 +252,47 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 		}
 		s.signInMu.Lock()
 		s.authGen++
+		gen := s.authGen
 		s.loggedIn = true
 		s.cachedUserID = 0
 		s.signInMu.Unlock()
+
+		currentCreds := *creds
+		s.client.SetTokenExpirationCallback(func() {
+			s.signInMu.Lock()
+			if s.authGen != gen || !s.loggedIn {
+				s.signInMu.Unlock()
+				return
+			}
+			clientID := currentCreds.ClientID
+			refreshTok := currentCreds.RefreshToken
+			s.signInMu.Unlock()
+
+			s.client.RefreshToken(clientID, refreshTok, func(result *discord.ClientResult, accessToken, refreshToken string, tokenType discord.AuthorizationTokenType, expiresIn int32, scopes string) {
+				s.signInMu.Lock()
+				if s.authGen != gen {
+					s.signInMu.Unlock()
+					return
+				}
+				if !result.Successful() {
+					slog.Warn("Failed to refresh Discord token", "error", result.ErrorCode())
+					s.loggedIn = false
+					s.signInMu.Unlock()
+					return
+				}
+				currentCreds.AccessToken = accessToken
+				currentCreds.RefreshToken = refreshToken
+				currentCreds.TokenType = tokenType
+				currentCreds.ExpiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second).Unix()
+				updated := currentCreds
+				s.loggedIn = true
+				s.signInMu.Unlock()
+
+				if err := s.saveCredentials(&updated); err != nil {
+					slog.Error("Failed to save updated Discord credentials", "error", err)
+				}
+			})
+		})
 		slog.Info("Successfully logged in to Discord")
 		s.client.Connect()
 		for _, callback := range callbacks {

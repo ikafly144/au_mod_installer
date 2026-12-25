@@ -195,9 +195,9 @@ func (l *Launcher) init() {
 		},
 	})
 
-	l.state.OnSharedURIReceived = func(uri string) {
-		l.state.SharedURI = uri
+	l.state.SetOnSharedURIReceived(func(uri string) {
 		fyne.Do(func() {
+			l.state.SharedURI = uri
 			if l.state.ShowWindow != nil {
 				l.state.ShowWindow()
 			} else {
@@ -206,10 +206,10 @@ func (l *Launcher) init() {
 			}
 			l.checkSharedURI()
 		})
-	}
-	l.state.OnSharedArchiveReceived = func(path string) {
-		l.state.SharedArchive = path
+	})
+	l.state.SetOnSharedArchiveReceived(func(path string) {
 		fyne.Do(func() {
+			l.state.SharedArchive = path
 			if l.state.ShowWindow != nil {
 				l.state.ShowWindow()
 			} else {
@@ -218,8 +218,8 @@ func (l *Launcher) init() {
 			}
 			l.checkSharedArchive()
 		})
-	}
-	l.state.OnActivateReceived = func() {
+	})
+	l.state.SetOnActivateReceived(func() {
 		fyne.Do(func() {
 			if l.state.ShowWindow != nil {
 				l.state.ShowWindow()
@@ -228,7 +228,7 @@ func (l *Launcher) init() {
 				l.state.Window.RequestFocus()
 			}
 		})
-	}
+	})
 	l.state.OnDroppedURIs = func(uris []fyne.URI) {
 		fyne.Do(func() {
 			l.handleDroppedURIs(uris)
