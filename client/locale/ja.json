@@ -605,5 +605,6 @@
     "sidebar.status.idle": "退席中",
     "sidebar.status.dnd": "取り込み中",
     "sidebar.status.offline": "オフライン",
-    "sidebar.status.playing_modofus": "Mod of Us をプレイ中"
+    "sidebar.status.playing_modofus": "Mod of Us をプレイ中",
+    "topbar.you.connecting": "接続中..."
 }

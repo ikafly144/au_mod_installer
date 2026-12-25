@@ -696,17 +696,12 @@ func (s *Settings) refreshDiscordAccountInfo() {
 		fyne.Do(func() {
 			if ds.IsSigningIn() {
 				s.discordAccountLabel.SetText(lang.LocalizeKey("settings.discord_login_waiting", "Discord login waiting..."))
-				s.discordLoginButton.Disable()
-				s.discordLoginButton.Show()
-				s.discordLogoutButton.Hide()
-				s.discordSocialSection.Hide()
 			} else {
 				s.discordAccountLabel.SetText(lang.LocalizeKey("settings.discord_connecting", "Connecting to Discord..."))
-				s.discordLoginButton.Disable()
-				s.discordLoginButton.Show()
-				s.discordLogoutButton.Hide()
-				s.discordSocialSection.Hide()
 			}
+			s.discordLoginButton.Hide()
+			s.discordLogoutButton.Hide()
+			s.discordSocialSection.Hide()
 		})
 		go func() {
 			ds.WaitReady()

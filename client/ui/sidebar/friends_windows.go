@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/lang"
@@ -51,6 +52,7 @@ type FriendsSidebar struct {
 	pendingStore *PendingStore[*discordsdk.ActivityInvite]
 
 	root             fyne.CanvasObject
+	connectingView   fyne.CanvasObject
 	loggedOutView    fyne.CanvasObject
 	loggedInView     fyne.CanvasObject
 	contentStack     *fyne.Container
@@ -65,6 +67,7 @@ type FriendsSidebar struct {
 
 	mu             sync.Mutex
 	closed         bool
+	waitingReady   bool
 	refreshSeq     uint64
 	lastBlocked    []discord.RelationshipEntry
 	relCbID        int
@@ -101,6 +104,29 @@ func (s *FriendsSidebar) Object() fyne.CanvasObject {
 }
 
 func (s *FriendsSidebar) buildUI() {
+	// Connecting / sign-in in progress view (no login button)
+	connectingTitle := widget.NewLabelWithStyle(
+		lang.LocalizeKey("sidebar.title", "Friends"),
+		fyne.TextAlignCenter,
+		fyne.TextStyle{Bold: true},
+	)
+	connectingMsg := uitheme.NewSecondaryLabel(
+		lang.LocalizeKey("settings.discord_connecting", "Connecting to Discord..."),
+	)
+	connectingMsg.Alignment = fyne.TextAlignCenter
+	connectingMsg.Wrapping = fyne.TextWrapWord
+	connectingProgress := widget.NewProgressBarInfinite()
+	s.connectingView = container.NewCenter(
+		container.NewPadded(
+			container.NewVBox(
+				container.NewCenter(uicommon.NewDiscordBadgeIcon(36)),
+				connectingTitle,
+				connectingMsg,
+				connectingProgress,
+			),
+		),
+	)
+
 	// Logged-out view
 	loggedOutTitle := widget.NewLabelWithStyle(
 		lang.LocalizeKey("sidebar.title", "Friends"),
@@ -159,7 +185,7 @@ func (s *FriendsSidebar) buildUI() {
 	s.pendingContainer.Hide()
 
 	s.friendsBox = container.NewVBox()
-	s.friendsScroll = container.NewVScroll(s.friendsBox)
+	s.friendsScroll = container.NewVScroll(container.NewPadded(s.friendsBox))
 	s.friendsEmpty = uitheme.NewSecondaryLabel(lang.LocalizeKey("launcher.discord_friends.empty", "No friends found."))
 	s.friendsEmpty.Alignment = fyne.TextAlignCenter
 	s.friendsEmpty.Wrapping = fyne.TextWrapWord
@@ -175,7 +201,7 @@ func (s *FriendsSidebar) buildUI() {
 		container.NewStack(s.friendsScroll, container.NewCenter(s.friendsEmpty)),
 	)
 
-	s.contentStack = container.NewStack(s.loggedOutView, s.loggedInView)
+	s.contentStack = container.NewStack(s.connectingView, s.loggedOutView, s.loggedInView)
 
 	// Enforce fixed width of FriendsSidebarWidth (280px).
 	inner := uicommon.NewFixedWidthContainer(uicommon.FriendsSidebarWidth, s.contentStack)
@@ -268,6 +294,30 @@ func (s *FriendsSidebar) RefreshInviteAvailability() {
 	s.Refresh()
 }
 
+func (s *FriendsSidebar) watchDiscordReady(ds *discord.DiscordService) {
+	if ds == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.waitingReady {
+		s.mu.Unlock()
+		return
+	}
+	s.waitingReady = true
+	s.mu.Unlock()
+
+	go func() {
+		ds.WaitReady()
+		s.mu.Lock()
+		s.waitingReady = false
+		closed := s.closed
+		s.mu.Unlock()
+		if !closed {
+			fyne.Do(s.Refresh)
+		}
+	}()
+}
+
 // Refresh reloads the sidebar state and Discord relationship snapshot.
 func (s *FriendsSidebar) Refresh() {
 	if s.isClosed() {
@@ -276,13 +326,23 @@ func (s *FriendsSidebar) Refresh() {
 	s.renderPending()
 
 	ds := s.discordService()
-	if ds == nil || !ds.IsLoggedIn() || !ds.IsReady() {
+	if ds != nil && ds.IsConnecting() {
+		s.loggedInView.Hide()
+		s.loggedOutView.Hide()
+		s.connectingView.Show()
+		s.contentStack.Refresh()
+		s.watchDiscordReady(ds)
+		return
+	}
+	if ds == nil || !ds.IsLoggedIn() {
+		s.connectingView.Hide()
 		s.loggedInView.Hide()
 		s.loggedOutView.Show()
 		s.contentStack.Refresh()
 		return
 	}
 
+	s.connectingView.Hide()
 	s.loggedOutView.Hide()
 	s.loggedInView.Show()
 	s.contentStack.Refresh()
@@ -430,6 +490,14 @@ func buildSectionHeader(title string, count int) fyne.CanvasObject {
 	return container.NewPadded(lbl)
 }
 
+func wrapFriendCard(content fyne.CanvasObject) fyne.CanvasObject {
+	bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
+	bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
+	bg.StrokeWidth = 1
+	bg.CornerRadius = theme.InputRadiusSize()
+	return container.NewStack(bg, container.NewPadded(content))
+}
+
 func (s *FriendsSidebar) buildFriendRow(entry discord.RelationshipEntry, showDiscordBadge bool) fyne.CanvasObject {
 	avatar := uicommon.NewDiscordAvatarWidget(s.avatars, entry.UserID, entry.AvatarURL, entry.Status, sidebarAvatarSize, sidebarStatusDotSize)
 
@@ -460,7 +528,7 @@ func (s *FriendsSidebar) buildFriendRow(entry discord.RelationshipEntry, showDis
 	rowContent := container.NewBorder(nil, nil, avatar, trailing, container.NewVBox(textCol))
 	var tappable *uicommon.TappableContainer
 	tappable = uicommon.NewTappableContainerWithSecondary(
-		container.NewPadded(rowContent),
+		rowContent,
 		func() {
 			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(tappable)
 			s.showFriendPopup(entry, friendRowKindFriend, pos)
@@ -469,7 +537,7 @@ func (s *FriendsSidebar) buildFriendRow(entry discord.RelationshipEntry, showDis
 			s.showFriendContextMenu(entry, friendRowKindFriend, ev.AbsolutePosition)
 		},
 	)
-	return tappable
+	return wrapFriendCard(tappable)
 }
 
 func (s *FriendsSidebar) buildIncomingRequestRow(entry discord.RelationshipEntry) fyne.CanvasObject {
@@ -492,7 +560,7 @@ func (s *FriendsSidebar) buildIncomingRequestRow(entry discord.RelationshipEntry
 	rowContent := container.NewBorder(nil, nil, avatar, container.NewHBox(acceptBtn, rejectBtn), name)
 	var tappable *uicommon.TappableContainer
 	tappable = uicommon.NewTappableContainerWithSecondary(
-		container.NewPadded(rowContent),
+		rowContent,
 		func() {
 			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(tappable)
 			s.showFriendPopup(entry, friendRowKindIncoming, pos)
@@ -501,7 +569,7 @@ func (s *FriendsSidebar) buildIncomingRequestRow(entry discord.RelationshipEntry
 			s.showFriendContextMenu(entry, friendRowKindIncoming, ev.AbsolutePosition)
 		},
 	)
-	return tappable
+	return wrapFriendCard(tappable)
 }
 
 func (s *FriendsSidebar) buildOutgoingRequestRow(entry discord.RelationshipEntry) fyne.CanvasObject {
@@ -514,7 +582,7 @@ func (s *FriendsSidebar) buildOutgoingRequestRow(entry discord.RelationshipEntry
 	rowContent := container.NewBorder(nil, nil, avatar, nil, name)
 	var tappable *uicommon.TappableContainer
 	tappable = uicommon.NewTappableContainerWithSecondary(
-		container.NewPadded(rowContent),
+		rowContent,
 		func() {
 			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(tappable)
 			s.showFriendPopup(entry, friendRowKindOutgoing, pos)
@@ -523,7 +591,7 @@ func (s *FriendsSidebar) buildOutgoingRequestRow(entry discord.RelationshipEntry
 			s.showFriendContextMenu(entry, friendRowKindOutgoing, ev.AbsolutePosition)
 		},
 	)
-	return tappable
+	return wrapFriendCard(tappable)
 }
 
 type friendRowKind int
@@ -835,7 +903,7 @@ func (s *FriendsSidebar) showBlockedUsersDialog() {
 						s.state.Window,
 					)
 				})
-				listBox.Add(container.NewPadded(container.NewBorder(nil, nil, avatar, unblockBtn, name)))
+				listBox.Add(wrapFriendCard(container.NewBorder(nil, nil, avatar, unblockBtn, name)))
 			}
 		}
 		listBox.Refresh()

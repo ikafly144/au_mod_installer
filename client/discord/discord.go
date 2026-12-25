@@ -335,6 +335,24 @@ func (s *DiscordService) RemoveActivityInviteCallback(id int) {
 }
 
 func (s *DiscordService) resetReady() {
+	s.signInMu.Lock()
+	defer s.signInMu.Unlock()
+	s.resetReadyLocked()
+}
+
+func (s *DiscordService) resetReadyLocked() {
+	s.markReadyLocked()
+	s.readyOnce = sync.Once{}
+	s.ready = make(chan struct{})
+}
+
+func (s *DiscordService) markReady() {
+	s.signInMu.Lock()
+	defer s.signInMu.Unlock()
+	s.markReadyLocked()
+}
+
+func (s *DiscordService) markReadyLocked() {
 	if s.ready != nil {
 		select {
 		case <-s.ready:
@@ -344,8 +362,6 @@ func (s *DiscordService) resetReady() {
 			})
 		}
 	}
-	s.readyOnce = sync.Once{}
-	s.ready = make(chan struct{})
 }
 
 func (s *DiscordService) Client() *discord.Client {

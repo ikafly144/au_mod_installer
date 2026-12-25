@@ -43,9 +43,7 @@ func (s *DiscordService) Connect() {
 			}
 			s.signInMu.Unlock()
 			slog.Info("Discord client is ready")
-			s.readyOnce.Do(func() {
-				close(s.ready)
-			})
+			s.markReady()
 			s.resendCurrentActivity(gen)
 			for _, cb := range readyCbs {
 				go cb()
@@ -67,9 +65,7 @@ func (s *DiscordService) Connect() {
 				clear(s.pendingCleanupLobbies)
 				s.lobbyMu.Unlock()
 				slog.Info("Discord client disconnected")
-				s.readyOnce.Do(func() {
-					close(s.ready)
-				})
+				s.markReady()
 			}
 		}
 		slog.Info("Discord client status changed", "status", arg0, "error", arg1, "code", arg2)
@@ -77,9 +73,7 @@ func (s *DiscordService) Connect() {
 	s.Login(func(success bool) {
 		if !success {
 			slog.Warn("Discord login failed during Connect")
-			s.readyOnce.Do(func() {
-				close(s.ready)
-			})
+			s.markReady()
 		}
 	})
 }
@@ -89,7 +83,10 @@ func (s *DiscordService) Disconnect() {
 }
 
 func (s *DiscordService) WaitReady() {
-	<-s.ready
+	s.signInMu.Lock()
+	ch := s.ready
+	s.signInMu.Unlock()
+	<-ch
 }
 
 func (s *DiscordService) IsLoggedIn() bool {
@@ -111,11 +108,34 @@ func (s *DiscordService) IsClientReady() bool {
 }
 
 func (s *DiscordService) IsReady() bool {
+	s.signInMu.Lock()
+	ch := s.ready
+	s.signInMu.Unlock()
 	select {
-	case <-s.ready:
+	case <-ch:
 		return true
 	default:
 		return false
+	}
+}
+
+// IsConnecting reports whether Discord auto-connect or interactive sign-in is currently in progress.
+func (s *DiscordService) IsConnecting() bool {
+	if s == nil {
+		return false
+	}
+	s.signInMu.Lock()
+	signingIn := s.signingIn
+	ch := s.ready
+	s.signInMu.Unlock()
+	if signingIn {
+		return true
+	}
+	select {
+	case <-ch:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -136,7 +156,7 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 		s.signInMu.Unlock()
 		return false
 	}
-	s.resetReady()
+	s.resetReadyLocked()
 	s.authGen++
 	s.signingIn = true
 	s.signInMu.Unlock()
@@ -152,6 +172,7 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 			slog.Warn("Failed to authorize Discord client", "error", arg0.ErrorCode())
 			s.signInMu.Lock()
 			s.signingIn = false
+			s.markReadyLocked()
 			s.signInMu.Unlock()
 			if callback != nil {
 				callback(false)
@@ -164,6 +185,7 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 					slog.Warn("Failed to get Discord token", "error", result.ErrorCode())
 					s.signInMu.Lock()
 					s.signingIn = false
+					s.markReadyLocked()
 					s.signInMu.Unlock()
 					if callback != nil {
 						callback(false)
@@ -183,6 +205,9 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 				s.Login(func(success bool) {
 					s.signInMu.Lock()
 					s.signingIn = false
+					if !success {
+						s.markReadyLocked()
+					}
 					// loggedIn state is updated within s.Login callbacks
 					s.signInMu.Unlock()
 					if callback != nil {
@@ -198,6 +223,7 @@ func (s *DiscordService) AbortSignIn() {
 	s.client.AbortAuthorize()
 	s.signInMu.Lock()
 	s.signingIn = false
+	s.markReadyLocked()
 	s.signInMu.Unlock()
 }
 

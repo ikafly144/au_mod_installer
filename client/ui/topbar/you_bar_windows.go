@@ -40,10 +40,11 @@ type YouBar struct {
 
 	activePopup *widget.PopUp
 
-	mu         sync.Mutex
-	closed     bool
-	readyCbID  int
-	logoutCbID int
+	mu           sync.Mutex
+	closed       bool
+	waitingReady bool
+	readyCbID    int
+	logoutCbID   int
 }
 
 // NewYouBar creates the right-aligned user profile and settings control bar.
@@ -143,12 +144,57 @@ func (y *YouBar) currentProfile() (profile discord.UserProfileSnapshot, discordC
 	}, false
 }
 
+func (y *YouBar) discordService() *discord.DiscordService {
+	if y.state == nil || y.state.Core == nil {
+		return nil
+	}
+	return y.state.Core.DiscordService
+}
+
+func (y *YouBar) isDiscordConnecting() bool {
+	ds := y.discordService()
+	return ds != nil && ds.IsConnecting()
+}
+
+func (y *YouBar) watchDiscordReady(ds *discord.DiscordService) {
+	if ds == nil {
+		return
+	}
+	y.mu.Lock()
+	if y.closed || y.waitingReady {
+		y.mu.Unlock()
+		return
+	}
+	y.waitingReady = true
+	y.mu.Unlock()
+
+	go func() {
+		ds.WaitReady()
+		y.mu.Lock()
+		y.waitingReady = false
+		closed := y.closed
+		y.mu.Unlock()
+		if !closed {
+			fyne.Do(y.Refresh)
+		}
+	}()
+}
+
 // Refresh updates the avatar, online indicator, and display name.
 func (y *YouBar) Refresh() {
 	y.mu.Lock()
 	closed := y.closed
 	y.mu.Unlock()
 	if closed {
+		return
+	}
+
+	if ds := y.discordService(); ds != nil && ds.IsConnecting() {
+		avatarObj := uicommon.NewDiscordAvatarWidget(y.avatars, 0, "", discordsdk.StatusTypeOffline, youBarAvatarSize, youBarStatusDotSize)
+		y.avatarSlot.Objects = []fyne.CanvasObject{avatarObj}
+		y.avatarSlot.Refresh()
+		y.nameLabel.SetText(lang.LocalizeKey("topbar.you.connecting", "Connecting..."))
+		y.watchDiscordReady(ds)
 		return
 	}
 
@@ -187,9 +233,12 @@ func (y *YouBar) showMiniProfilePopup() {
 	nameLbl.Wrapping = fyne.TextWrapOff
 	nameLbl.Truncation = fyne.TextTruncateEllipsis
 
+	connecting := y.isDiscordConnecting()
 	connText := lang.LocalizeKey("topbar.you.status_guest", "Guest")
 	if connected {
 		connText = lang.LocalizeKey("topbar.you.status_discord", "Connected to Discord")
+	} else if connecting {
+		connText = lang.LocalizeKey("settings.discord_connecting", "Connecting to Discord...")
 	}
 	connLbl := uitheme.NewSecondaryLabel(connText)
 	header := container.NewBorder(nil, nil, avatarObj, nil, container.NewVBox(nameLbl, connLbl))
@@ -226,7 +275,7 @@ func (y *YouBar) showMiniProfilePopup() {
 		body.Add(uitheme.NewSecondaryLabel(lang.LocalizeKey("settings.modofus_account.unavailable", "Unavailable")))
 	}
 
-	if !connected {
+	if !connected && !connecting {
 		body.Add(widget.NewSeparator())
 		loginBtn := uicommon.NewDiscordBlurpleButton(
 			lang.LocalizeKey("settings.discord_login", "Sign in with Discord"),
