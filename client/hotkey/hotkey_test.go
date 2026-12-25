@@ -148,6 +148,34 @@ func TestKeyStateAndEvaluateBindings(t *testing.T) {
 	assert.False(t, state.IsDown(vkRControl))
 }
 
+func TestResetKeyAndTrackerReportsActivePTT(t *testing.T) {
+	pttBind, err := ParseBinding("Ctrl+V")
+	require.NoError(t, err)
+	cfg := Config{PushToTalk: pttBind}
+
+	var state KeyState
+	var tracker StateTracker
+
+	state.Set(vkLControl, true)
+	state.Set('V', true)
+	_, _, pCh, pAct := evaluateBindings(cfg, &state, &tracker)
+	assert.True(t, pCh)
+	assert.True(t, pAct)
+
+	// Reset while PTT is held reports wasPTT=true and clears both key state and tracker.
+	assert.True(t, resetKeyAndTracker(&state, &tracker))
+	assert.Equal(t, ModifierMask(0), state.Modifiers())
+	assert.False(t, state.IsDown('V'))
+	assert.False(t, resetKeyAndTracker(&state, &tracker))
+
+	// After reset, pressing Ctrl+V again activates PTT cleanly (not stuck).
+	state.Set(vkLControl, true)
+	state.Set('V', true)
+	_, _, pCh, pAct = evaluateBindings(cfg, &state, &tracker)
+	assert.True(t, pCh)
+	assert.True(t, pAct)
+}
+
 func TestIsPrimaryCaptureVK(t *testing.T) {
 	assert.True(t, isPrimaryCaptureVK('A'))
 	assert.True(t, isPrimaryCaptureVK('9'))

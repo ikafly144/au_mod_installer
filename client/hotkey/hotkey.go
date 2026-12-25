@@ -282,12 +282,6 @@ func MatchesHold(b Binding, mods ModifierMask, keyDown bool) bool {
 	return (mods & b.Modifiers) == b.Modifiers
 }
 
-// inputEvent represents a low-level key or mouse button press/release event.
-type inputEvent struct {
-	VK   uint32
-	Down bool
-}
-
 // KeyState tracks currently pressed virtual keys from discrete press/release events.
 type KeyState struct {
 	pressed map[uint32]bool
@@ -334,6 +328,14 @@ func (s *KeyState) Modifiers() ModifierMask {
 // Reset clears all tracked key states.
 func (s *KeyState) Reset() {
 	clear(s.pressed)
+}
+
+// Reset clears tracked key and toggle/PTT states and reports whether PTT was active.
+func resetKeyAndTracker(state *KeyState, tracker *StateTracker) (wasPTT bool) {
+	wasPTT = tracker.prevPTT
+	state.Reset()
+	*tracker = StateTracker{}
+	return wasPTT
 }
 
 // evaluateBindings evaluates cfg against state and advances tracker.

@@ -151,8 +151,14 @@ func dispatchRawHookEvent(ev inputEvent) {
 	}
 }
 
+type inputEvent struct {
+	VK   uint32
+	Down bool
+}
+
 type hookSubscriber struct {
 	ch        chan inputEvent
+	resetCh   chan struct{}
 	isCapture bool
 }
 
@@ -176,13 +182,25 @@ var globalHookEngine = &sharedHookEngine{
 	subscribers: make(map[uint64]hookSubscriber),
 }
 
-func (e *sharedHookEngine) subscribe(isCapture bool) (uint64, <-chan inputEvent, error) {
+func (e *sharedHookEngine) notifyResetsLocked() {
+	for _, sub := range e.subscribers {
+		if sub.isCapture || sub.resetCh == nil {
+			continue
+		}
+		select {
+		case sub.resetCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (e *sharedHookEngine) subscribe(isCapture bool) (uint64, <-chan inputEvent, <-chan struct{}, error) {
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
 
 	if !e.running {
 		if err := e.startLocked(); err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 	}
 
@@ -190,12 +208,20 @@ func (e *sharedHookEngine) subscribe(isCapture bool) (uint64, <-chan inputEvent,
 	e.nextID++
 	id := e.nextID
 	ch := make(chan inputEvent, subscriberBufferSize)
-	e.subscribers[id] = hookSubscriber{ch: ch, isCapture: isCapture}
+	var resetCh chan struct{}
+	if !isCapture {
+		resetCh = make(chan struct{}, 1)
+	}
+	e.subscribers[id] = hookSubscriber{ch: ch, resetCh: resetCh, isCapture: isCapture}
 	if isCapture {
+		prev := e.capturingCount
 		e.capturingCount++
+		if prev == 0 {
+			e.notifyResetsLocked()
+		}
 	}
 	e.subMu.Unlock()
-	return id, ch, nil
+	return id, ch, resetCh, nil
 }
 
 func (e *sharedHookEngine) unsubscribe(id uint64) {
@@ -211,6 +237,9 @@ func (e *sharedHookEngine) unsubscribe(id uint64) {
 	delete(e.subscribers, id)
 	if sub.isCapture && e.capturingCount > 0 {
 		e.capturingCount--
+		if e.capturingCount == 0 {
+			e.notifyResetsLocked()
+		}
 	}
 	remaining := len(e.subscribers)
 	e.subMu.Unlock()
@@ -331,7 +360,7 @@ type Manager struct {
 // NewManager creates and starts a global hotkey Manager backed by Windows low-level hooks.
 func NewManager(cfg Config) *Manager {
 	m := &Manager{cfg: cfg}
-	subID, ch, err := globalHookEngine.subscribe(false)
+	subID, ch, resetCh, err := globalHookEngine.subscribe(false)
 	if err != nil {
 		slog.Error("Failed to register Windows global input hooks; hotkeys disabled", "error", err)
 		return m
@@ -341,7 +370,7 @@ func NewManager(cfg Config) *Manager {
 	m.subID = subID
 	m.cancel = cancel
 	m.wg.Add(1)
-	go m.loop(ctx, ch)
+	go m.loop(ctx, ch, resetCh)
 	return m
 }
 
@@ -351,16 +380,38 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	defer m.notifyMu.Unlock()
 
 	m.mu.Lock()
-	wasPTT := m.tracker.prevPTT
+	wasPTT := resetKeyAndTracker(&m.keyState, &m.tracker)
 	onPTT := m.cfg.OnPTTChanged
 	m.cfgGen++
 	m.cfg = cfg
-	m.keyState.Reset()
-	m.tracker = StateTracker{}
 	m.mu.Unlock()
 
 	if wasPTT && onPTT != nil {
 		onPTT(false)
+	}
+}
+
+func (m *Manager) resetState() {
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+
+	m.mu.Lock()
+	wasPTT := resetKeyAndTracker(&m.keyState, &m.tracker)
+	onPTT := m.cfg.OnPTTChanged
+	m.mu.Unlock()
+
+	if wasPTT && onPTT != nil {
+		onPTT(false)
+	}
+}
+
+func drainEvents(ch <-chan inputEvent) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
 	}
 }
 
@@ -377,15 +428,25 @@ func (m *Manager) Close() {
 	})
 }
 
-func (m *Manager) loop(ctx context.Context, ch <-chan inputEvent) {
+func (m *Manager) loop(ctx context.Context, ch <-chan inputEvent, resetCh <-chan struct{}) {
 	defer m.wg.Done()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-resetCh:
+			drainEvents(ch)
+			m.resetState()
 		case ev, ok := <-ch:
 			if !ok {
 				return
+			}
+			select {
+			case <-resetCh:
+				drainEvents(ch)
+				m.resetState()
+				continue
+			default:
 			}
 			m.handleEvent(ev)
 		}
@@ -425,7 +486,7 @@ func CaptureNextBinding(ctx context.Context) (Binding, error) {
 		return Binding{}, err
 	}
 
-	subID, ch, err := globalHookEngine.subscribe(true)
+	subID, ch, _, err := globalHookEngine.subscribe(true)
 	if err != nil {
 		slog.Error("Failed to register Windows input hooks for key capture", "error", err)
 		return Binding{}, err
