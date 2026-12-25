@@ -235,7 +235,7 @@ func TestLoad_Phase2OptionalConfig(t *testing.T) {
 	t.Setenv("DISCORD_APP_ID", "12345")
 
 	// Invalid DISCORD_REDIRECT_URI fails.
-	for _, bad := range []string{"relative/path", "https://", "custom:"} {
+	for _, bad := range []string{"relative/path", "https://", "custom:", "http://127.0.0.1/callback#frag"} {
 		t.Setenv("DISCORD_REDIRECT_URI", bad)
 		_, _, err = Load(Overrides{})
 		assert.Error(t, err, "expected error for DISCORD_REDIRECT_URI=%q", bad)
@@ -249,7 +249,15 @@ func TestLoad_Phase2OptionalConfig(t *testing.T) {
 	assert.Equal(t, "https://issuer.example.com", cfg.GitHubOIDCIssuer)
 
 	// Invalid GITHUB_OIDC_ISSUER fails.
-	for _, bad := range []string{"ftp://example.com", "https://", "not-a-url"} {
+	for _, bad := range []string{
+		"ftp://example.com",
+		"https://",
+		"not-a-url",
+		"https://issuer.example.com/?x=1",
+		"https://issuer.example.com/#frag",
+		"https://u:p@issuer.example.com",
+		"https://issuer.example.com?",
+	} {
 		t.Setenv("GITHUB_OIDC_ISSUER", bad)
 		_, _, err = Load(Overrides{})
 		assert.Error(t, err, "expected error for GITHUB_OIDC_ISSUER=%q", bad)

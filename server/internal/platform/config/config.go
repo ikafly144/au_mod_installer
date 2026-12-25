@@ -276,12 +276,16 @@ func Load(ov Overrides) (Config, []string, error) {
 		if parsed.Host == "" && parsed.Path == "" && parsed.Opaque == "" {
 			return Config{}, warnings, fmt.Errorf("invalid DISCORD_REDIRECT_URI %q: URI must include host or path", rawRedirect)
 		}
+		if strings.Contains(rawRedirect, "#") {
+			return Config{}, warnings, fmt.Errorf("invalid DISCORD_REDIRECT_URI %q: URI must not include fragment", rawRedirect)
+		}
 		cfg.DiscordRedirectURI = rawRedirect
 	}
 	if rawIssuer := strings.TrimSpace(os.Getenv("GITHUB_OIDC_ISSUER")); rawIssuer != "" {
 		parsed, err := url.Parse(rawIssuer)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			return Config{}, warnings, fmt.Errorf("invalid GITHUB_OIDC_ISSUER %q: must be a valid http(s) URL", rawIssuer)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
+			parsed.User != nil || strings.ContainsAny(rawIssuer, "?#") {
+			return Config{}, warnings, fmt.Errorf("invalid GITHUB_OIDC_ISSUER %q: must be a valid http(s) URL without userinfo, query, or fragment", rawIssuer)
 		}
 		cfg.GitHubOIDCIssuer = strings.TrimRight(rawIssuer, "/")
 	}

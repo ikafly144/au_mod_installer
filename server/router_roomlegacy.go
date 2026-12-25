@@ -21,7 +21,10 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 )
 
-const maxShareGameAupackBytes = 10 << 20 // 10 MiB
+const (
+	maxShareGameAupackBytes  = 10 << 20 // 10 MiB
+	roomVoiceSSEWriteTimeout = 10 * time.Second
+)
 
 func mountLegacyShareGameRoutes(
 	api *gin.RouterGroup,
@@ -328,7 +331,8 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service, authS
 		ctx.Header("X-Accel-Buffering", "no")
 		ctx.Status(http.StatusOK)
 
-		if !writeSSEStateEvent(ctx.Writer, flusher, sub.Initial) {
+		rc := http.NewResponseController(ctx.Writer)
+		if !writeSSEStateEvent(ctx.Writer, rc, flusher, sub.Initial) {
 			return
 		}
 
@@ -342,17 +346,16 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service, authS
 			case <-sub.Done:
 				return
 			case ev := <-sub.Events:
-				if !writeSSEStateEvent(ctx.Writer, flusher, ev) {
+				if !writeSSEStateEvent(ctx.Writer, rc, flusher, ev) {
 					return
 				}
 			case <-keepalive.C:
 				if !sub.Touch() {
 					return
 				}
-				if _, err := io.WriteString(ctx.Writer, ": ping\n\n"); err != nil {
+				if !writeSSEPing(ctx.Writer, rc, flusher) {
 					return
 				}
-				flusher.Flush()
 			}
 		}
 	})
@@ -392,15 +395,43 @@ func writeRoomVoiceError(ctx *gin.Context, action string, err error) {
 	}
 }
 
-func writeSSEStateEvent(w io.Writer, flusher http.Flusher, ev rest.RoomVoiceEvent) bool {
+func flushSSE(rc *http.ResponseController, flusher http.Flusher) bool {
+	if rc != nil {
+		if err := rc.Flush(); err != nil {
+			if !errors.Is(err, http.ErrNotSupported) {
+				return false
+			}
+		} else {
+			return true
+		}
+	}
+	flusher.Flush()
+	return true
+}
+
+func writeSSEStateEvent(w io.Writer, rc *http.ResponseController, flusher http.Flusher, ev rest.RoomVoiceEvent) bool {
 	payload, err := json.Marshal(ev)
 	if err != nil {
 		slog.Error("Failed to marshal room voice SSE event", "error", err)
 		return false
 	}
+	if rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(roomVoiceSSEWriteTimeout))
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	}
 	if _, err := fmt.Fprintf(w, "event: state\ndata: %s\n\n", payload); err != nil {
 		return false
 	}
-	flusher.Flush()
-	return true
+	return flushSSE(rc, flusher)
+}
+
+func writeSSEPing(w io.Writer, rc *http.ResponseController, flusher http.Flusher) bool {
+	if rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(roomVoiceSSEWriteTimeout))
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	}
+	if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+		return false
+	}
+	return flushSSE(rc, flusher)
 }
