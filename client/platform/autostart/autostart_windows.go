@@ -1,6 +1,6 @@
 //go:build windows
 
-package uicommon
+package autostart
 
 import (
 	"errors"

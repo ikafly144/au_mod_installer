@@ -1,6 +1,6 @@
 //go:build windows
 
-package uicommon
+package clipboard
 
 import (
 	"fmt"
@@ -20,7 +20,7 @@ type dropFiles struct {
 	FWide  uint32
 }
 
-func (s *State) ClipboardSetFile(path string) error {
+func SetFile(path string) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return fmt.Errorf("failed to get absolute file path: %w", err)

@@ -1,6 +1,6 @@
 //go:build windows
 
-package uicommon
+package explorer
 
 import (
 	"errors"
@@ -10,33 +10,24 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
-	"fyne.io/fyne/v2/driver"
-	"fyne.io/fyne/v2/lang"
 	"github.com/TheTitanrain/w32"
 )
 
-func (s *State) ExplorerOpenFile(fileType, ext string) (path string, err error) {
-	var hwnd uintptr
-	if w, ok := s.Window.(driver.NativeWindow); ok {
-		w.RunNative(func(context any) {
-			if window, ok := context.(driver.WindowsWindowContext); ok {
-				hwnd = window.HWND
-			}
-		})
-	}
+// OpenFile opens the native Windows file picker dialog.
+func OpenFile(ownerHWND uintptr, title, fileType, ext string) (string, error) {
 	buf := make([]uint16, w32.MAX_PATH)
 	filter := unsafe.SliceData(utf16.Encode([]rune(fileType + " (" + ext + ")\000" + ext + "\000\000")))
-	title, err := syscall.UTF16PtrFromString(lang.LocalizeKey("common.select_file", "Select {{.FileType}}", map[string]any{"FileType": fileType}))
+	titlePtr, err := syscall.UTF16PtrFromString(title)
 	if err != nil {
 		return "", err
 	}
 	ofn := &w32.OPENFILENAME{
-		Owner:   w32.HWND(hwnd),
+		Owner:   w32.HWND(ownerHWND),
 		File:    unsafe.SliceData(buf),
 		MaxFile: uint32(len(buf)),
 		Flags:   w32.OFN_FILEMUSTEXIST | w32.OFN_PATHMUSTEXIST | w32.OFN_NOCHANGEDIR,
 		Filter:  filter,
-		Title:   title,
+		Title:   titlePtr,
 	}
 	ofn.StructSize = uint32(unsafe.Sizeof(*ofn))
 	if !w32.GetOpenFileName(ofn) {
@@ -46,19 +37,11 @@ func (s *State) ExplorerOpenFile(fileType, ext string) (path string, err error) 
 	for i < len(buf) && buf[i] != 0 {
 		i++
 	}
-	path = syscall.UTF16ToString(buf[:i])
-	return path, nil
+	return syscall.UTF16ToString(buf[:i]), nil
 }
 
-func (s *State) ExplorerSaveFile(fileType, ext, defaultFileName string) (path string, err error) {
-	var hwnd uintptr
-	if w, ok := s.Window.(driver.NativeWindow); ok {
-		w.RunNative(func(context any) {
-			if window, ok := context.(driver.WindowsWindowContext); ok {
-				hwnd = window.HWND
-			}
-		})
-	}
+// SaveFile opens the native Windows save file dialog.
+func SaveFile(ownerHWND uintptr, title, fileType, ext, defaultFileName string) (string, error) {
 	buf := make([]uint16, w32.MAX_PATH)
 	if defaultFileName != "" {
 		nameUTF16, convErr := syscall.UTF16FromString(defaultFileName)
@@ -68,17 +51,17 @@ func (s *State) ExplorerSaveFile(fileType, ext, defaultFileName string) (path st
 		copy(buf, nameUTF16)
 	}
 	filter := unsafe.SliceData(utf16.Encode([]rune(fileType + " (" + ext + ")\000" + ext + "\000\000")))
-	title, err := syscall.UTF16PtrFromString(lang.LocalizeKey("common.save_file", "Save {{.FileType}}", map[string]any{"FileType": fileType}))
+	titlePtr, err := syscall.UTF16PtrFromString(title)
 	if err != nil {
 		return "", err
 	}
 	ofn := &w32.OPENFILENAME{
-		Owner:   w32.HWND(hwnd),
+		Owner:   w32.HWND(ownerHWND),
 		File:    unsafe.SliceData(buf),
 		MaxFile: uint32(len(buf)),
 		Flags:   w32.OFN_OVERWRITEPROMPT | w32.OFN_PATHMUSTEXIST | w32.OFN_NOCHANGEDIR,
 		Filter:  filter,
-		Title:   title,
+		Title:   titlePtr,
 	}
 	ofn.StructSize = uint32(unsafe.Sizeof(*ofn))
 	if !w32.GetSaveFileName(ofn) {
@@ -88,11 +71,11 @@ func (s *State) ExplorerSaveFile(fileType, ext, defaultFileName string) (path st
 	for i < len(buf) && buf[i] != 0 {
 		i++
 	}
-	path = syscall.UTF16ToString(buf[:i])
-	return path, nil
+	return syscall.UTF16ToString(buf[:i]), nil
 }
 
-func (s *State) ExplorerOpenFolder(path string) error {
+// OpenFolder opens path in Windows Explorer.
+func OpenFolder(path string) error {
 	if path == "" {
 		return errors.New("folder path is empty")
 	}

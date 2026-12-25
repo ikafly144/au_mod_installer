@@ -32,6 +32,7 @@ linters:
             - "**/client/core/**"
             - "**/client/discord/**"
             - "**/client/proximity/**"
+            - "**/client/platform/**"
             - "**/client/rest/**"
           deny:
             - pkg: "fyne.io/fyne/v2"

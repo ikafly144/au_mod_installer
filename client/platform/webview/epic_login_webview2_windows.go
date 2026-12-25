@@ -1,6 +1,6 @@
 //go:build windows
 
-package uicommon
+package webview
 
 import (
 	"encoding/json/v2"
@@ -163,7 +163,8 @@ const epicWebView2BridgeScript = `(function () {
   onPageCheck();
 })();`
 
-func startEpicWebView2Login(authURL string) (<-chan string, <-chan error, func()) {
+// StartEpicWebView2Login opens an embedded WebView2 login window and returns channels for the auth code and errors.
+func StartEpicWebView2Login(authURL string) (<-chan string, <-chan error, func()) {
 	slog.Info("Starting Epic Games WebView2 login flow", "authURL", authURL)
 	codeCh := make(chan string, 1)
 	errCh := make(chan error, 1)

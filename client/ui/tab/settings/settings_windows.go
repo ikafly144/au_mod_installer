@@ -33,6 +33,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"golang.org/x/sys/windows"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/platform/autostart"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
 	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
@@ -166,7 +167,7 @@ func NewSettings(state *uicommon.State) *Settings {
 
 	startSilentCheck := widget.NewCheck(lang.LocalizeKey("settings.start_silent_label", "Start Minimized to Tray on OS Startup"), func(checked bool) {
 		fyne.CurrentApp().Preferences().SetBool("start_silent", checked)
-		uicommon.SyncAutoStart(
+		autostart.SyncAutoStart(
 			fyne.CurrentApp().Preferences().BoolWithFallback("launch_on_startup", true),
 			checked,
 		)
@@ -180,7 +181,7 @@ func NewSettings(state *uicommon.State) *Settings {
 			return
 		}
 		startSilent := fyne.CurrentApp().Preferences().BoolWithFallback("start_silent", true)
-		if err := uicommon.SetAutoStartEnabled(checked, startSilent); err != nil {
+		if err := autostart.SetAutoStartEnabled(checked, startSilent); err != nil {
 			slog.Error("Failed to update auto start setting", "error", err)
 			dialog.ShowError(err, state.Window)
 			updatingAutoStart = true

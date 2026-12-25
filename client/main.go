@@ -29,6 +29,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
+	"github.com/ikafly144/au_mod_installer/v2/client/platform/autostart"
 	"github.com/ikafly144/au_mod_installer/v2/client/rest"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
@@ -185,7 +186,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 		slog.Error("Failed to register scheme", "error", err)
 	}
 
-	uicommon.SyncAutoStart(
+	autostart.SyncAutoStart(
 		a.Preferences().BoolWithFallback("launch_on_startup", true),
 		a.Preferences().BoolWithFallback("start_silent", true),
 	)
