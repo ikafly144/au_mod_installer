@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"strings"
 
-	"fyne.io/fyne/v2/lang"
 	discord "github.com/ikafly144/discord_social_sdk"
 )
 
@@ -184,7 +183,7 @@ func (s *DiscordService) SendInviteWithCallback(userId uint64, inviteUrl string,
 		name = "Unknown"
 	}
 
-	s.client.SendActivityInvite(userId, lang.LocalizeKey("discord.invite_message", "Join {{.Name}} in Mod of Us!\n\n{{.Link}}",
+	s.client.SendActivityInvite(userId, s.localizeKey("discord.invite_message", "Join {{.Name}} in Mod of Us!\n\n{{.Link}}",
 		map[string]any{
 			"Name": name,
 			"Link": inviteUrl,

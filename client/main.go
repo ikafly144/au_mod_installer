@@ -131,7 +131,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 	a.Settings().SetTheme(uitheme.NewAppTheme(a.Settings().Theme()))
 
 	social := sdk.NewClient()
-	activityService := discord.NewDiscordService(social)
+	activityService := discord.NewDiscordService(social, discord.WithLocalizer(uicommon.FyneLocalizer{}))
 	social.SetActivityJoinCallback(func(s string) {
 		slog.Info("Received join activity callback", "uri", s)
 		activityService.PushQueue(s)

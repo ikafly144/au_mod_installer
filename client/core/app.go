@@ -19,11 +19,9 @@ import (
 
 	"uuid"
 
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/lang"
-
 	sdk "github.com/ikafly144/discord_social_sdk"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/core/ports"
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
 	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
 	"github.com/ikafly144/au_mod_installer/v2/client/rest"
@@ -83,6 +81,52 @@ type App struct {
 
 	// Server-evaluated feature flags
 	flags flagsState
+
+	// UI-agnostic injected ports
+	prefs     ports.PreferencesStore
+	localizer ports.Localizer
+}
+
+type appOptions struct {
+	prefs     ports.PreferencesStore
+	localizer ports.Localizer
+}
+
+// Option configures optional dependencies for App.
+type Option func(*appOptions)
+
+// WithPreferences injects a UI-agnostic preferences store into App.
+func WithPreferences(store ports.PreferencesStore) Option {
+	return func(o *appOptions) {
+		o.prefs = store
+	}
+}
+
+// WithLocalizer injects a UI-agnostic localizer into App.
+func WithLocalizer(l ports.Localizer) Option {
+	return func(o *appOptions) {
+		o.localizer = l
+	}
+}
+
+// Preferences returns the configured PreferencesStore (never nil).
+func (a *App) Preferences() ports.PreferencesStore {
+	if a == nil || a.prefs == nil {
+		return ports.NopPreferencesStore{}
+	}
+	return a.prefs
+}
+
+// Localizer returns the configured Localizer (never nil).
+func (a *App) Localizer() ports.Localizer {
+	if a == nil || a.localizer == nil {
+		return ports.NopLocalizer{}
+	}
+	return a.localizer
+}
+
+func (a *App) localizeKey(key, fallback string, data ...any) string {
+	return a.Localizer().LocalizeKey(key, fallback, data...)
 }
 
 type SharedRoomLink struct {
@@ -329,9 +373,9 @@ func (a *App) updateRichPresence() {
 
 	if lobby != nil && lobby.IsConnected {
 		if lobby.GameState == "Started" {
-			act.SetState(lang.LocalizeKey("discord.status.in_game", "In Game"))
+			act.SetState(a.localizeKey("discord.status.in_game", "In Game"))
 		} else {
-			act.SetState(lang.LocalizeKey("discord.status.in_lobby", "In Lobby")) // TODO: More detailed state based on GameState?
+			act.SetState(a.localizeKey("discord.status.in_lobby", "In Lobby")) // TODO: More detailed state based on GameState?
 		}
 		share, canAcceptJoin := a.activeJoinableShareForLobby(profileID, lobby, time.Now())
 		if lobby.MaxPlayers > 0 && lobby.JoinedPlayers > 0 {
@@ -341,7 +385,7 @@ func (a *App) updateRichPresence() {
 				p.SetId(partyID)
 				p.SetMaxSize(int32(lobby.MaxPlayers))
 				p.SetCurrentSize(int32(lobby.JoinedPlayers))
-				if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
+				if a.Preferences().BoolWithFallback("public_party", true) {
 					p.SetPrivacy(sdk.ActivityPartyPrivacyPublic)
 				} else {
 					p.SetPrivacy(sdk.ActivityPartyPrivacyPrivate)
@@ -357,7 +401,7 @@ func (a *App) updateRichPresence() {
 		// Heartbeat sharing if active
 		a.HeartbeatRoomShareAsync()
 	} else {
-		act.SetState(lang.LocalizeKey("discord.status.in_main_menu", "In Main Menu"))
+		act.SetState(a.localizeKey("discord.status.in_main_menu", "In Main Menu"))
 	}
 
 	a.DiscordService.SetActivity(act, func(d *sdk.ClientResult) {
@@ -367,7 +411,20 @@ func (a *App) updateRichPresence() {
 	})
 }
 
-func New(version string, restClient rest.Client, activityService *discord.DiscordService) (*App, error) {
+func New(version string, restClient rest.Client, activityService *discord.DiscordService, opts ...Option) (*App, error) {
+	var cfg appOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.prefs == nil {
+		cfg.prefs = ports.NopPreferencesStore{}
+	}
+	if cfg.localizer == nil {
+		cfg.localizer = ports.NopLocalizer{}
+	}
+
 	configDir, err := os.UserConfigDir()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get user config dir: %w", err)
@@ -397,6 +454,8 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 		EpicSessionManager: epicSessionManager,
 		EpicApi:            aumgr.NewEpicApi(),
 		DiscordService:     activityService,
+		prefs:              cfg.prefs,
+		localizer:          cfg.localizer,
 	}
 	a.initFlagsState()
 

@@ -61,7 +61,17 @@ func NewState(w fyne.Window, version string, options ...Option) (*State, error) 
 		option(&cfg)
 	}
 
-	app, err := core.New(version, cfg.rest, cfg.activityService)
+	var prefs fyne.Preferences
+	if fyneApp := fyne.CurrentApp(); fyneApp != nil {
+		prefs = fyneApp.Preferences()
+	}
+	app, err := core.New(
+		version,
+		cfg.rest,
+		cfg.activityService,
+		core.WithLocalizer(FyneLocalizer{}),
+		core.WithPreferences(NewFynePreferencesStore(prefs)),
+	)
 	if err != nil {
 		return nil, err
 	}
