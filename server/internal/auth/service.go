@@ -316,6 +316,11 @@ func (s *Service) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 	return s.store.ListAPIKeys(ctx)
 }
 
+// GetAPIKeyByID returns API key metadata for keyID (never plaintext tokens).
+func (s *Service) GetAPIKeyByID(ctx context.Context, keyID string) (*APIKey, error) {
+	return s.store.GetAPIKeyByID(ctx, strings.TrimSpace(keyID))
+}
+
 // CreateAPIKey validates the target account and scopes, persists a hashed PAT, and returns
 // the record alongside the one-time plaintext token.
 func (s *Service) CreateAPIKey(ctx context.Context, accountID, name string, scopes []string, modIDScope *string, expiresAt *time.Time) (*APIKey, string, error) {

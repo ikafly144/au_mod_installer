@@ -47,9 +47,13 @@ outer:
 			slog.Info("found tag", "tag", tag.GetName())
 			if before, _, _ := strings.Cut(strings.TrimPrefix(semver.Prerelease(tag.GetName()), "-"), "."); before != "" && !branch.match(before) {
 				slog.Info("skipping tag due to prerelease branch mismatch", "tag", tag.GetName(), "branch", branch)
+				continue
 			}
 			if semver.Compare(tag.GetName(), currentVersion) <= 0 {
 				slog.Info("no newer version found", "current", currentVersion, "found", tag.GetName())
+				if releaseTag != "" || latestStable != "" {
+					break outer
+				}
 				return "", "", nil
 			}
 			if semver.Prerelease(tag.GetName()) != "" && semver.Compare(tag.GetName(), releaseTag) <= 0 {
