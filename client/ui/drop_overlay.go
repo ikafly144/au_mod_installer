@@ -125,14 +125,44 @@ func (o *dropOverlay) Update(preview uicommon.DropPreview) {
 	o.root.Refresh()
 }
 
-// Hide removes the overlay from the window canvas overlay stack.
+// Hide removes only this overlay from the window canvas overlay stack,
+// preserving any overlays (such as confirmation dialogs) opened above it.
 // Must be called on the Fyne UI thread.
 func (o *dropOverlay) Hide() {
 	if o == nil || !o.visible {
 		return
 	}
 	if o.window != nil && o.window.Canvas() != nil {
-		o.window.Canvas().Overlays().Remove(o.root)
+		overlays := o.window.Canvas().Overlays()
+		list := overlays.List()
+		targetIdx := -1
+		for i, item := range list {
+			if item == o.root {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx >= 0 {
+			type savedOverlay struct {
+				obj  fyne.CanvasObject
+				pos  fyne.Position
+				size fyne.Size
+			}
+			var above []savedOverlay
+			for _, item := range list[targetIdx+1:] {
+				above = append(above, savedOverlay{
+					obj:  item,
+					pos:  item.Position(),
+					size: item.Size(),
+				})
+			}
+			overlays.Remove(o.root)
+			for _, s := range above {
+				overlays.Add(s.obj)
+				s.obj.Resize(s.size)
+				s.obj.Move(s.pos)
+			}
+		}
 	}
 	o.visible = false
 }

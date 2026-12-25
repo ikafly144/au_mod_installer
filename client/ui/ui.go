@@ -251,9 +251,14 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		dropOverlayInst = newDropOverlay(w)
 		state.SetOnDragStateChanged(func(preview uicommon.DropPreview) {
 			fyne.Do(func() {
-				if dropOverlayInst != nil {
-					dropOverlayInst.Update(preview)
+				if dropOverlayInst == nil {
+					return
 				}
+				if !state.IsWindowVisible() {
+					dropOverlayInst.Hide()
+					return
+				}
+				dropOverlayInst.Update(preview)
 			})
 		})
 

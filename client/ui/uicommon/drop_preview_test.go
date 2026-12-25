@@ -92,10 +92,22 @@ func TestClassifyDroppedText(t *testing.T) {
 			wantDetail: "my pack.aupack",
 		},
 		{
+			name:       "file uri does not double unescape percent-encoded name",
+			text:       "file:///C:/Users/player/my%2520pack.aupack",
+			wantKind:   DropPreviewProfileArchive,
+			wantDetail: "my%20pack.aupack",
+		},
+		{
 			name:       "plain local path pointing to aupack",
 			text:       `C:\Users\player\pack.aupack`,
 			wantKind:   DropPreviewProfileArchive,
 			wantDetail: "pack.aupack",
+		},
+		{
+			name:       "multiline text skips unsupported mod-of-us uri",
+			text:       "mod-of-us://unknown/path\r\nhttps://example.org/pack.aupack\r\n",
+			wantKind:   DropPreviewArchiveURL,
+			wantDetail: "example.org",
 		},
 		{
 			name:       "multiline text picks first supported token",
@@ -119,6 +131,45 @@ func TestClassifyDroppedText(t *testing.T) {
 			}
 			if got.Detail != tc.wantDetail {
 				t.Fatalf("Detail = %q, want %q", got.Detail, tc.wantDetail)
+			}
+		})
+	}
+}
+
+func TestResolveDroppedFilesAndText(t *testing.T) {
+	archivePath, preview := ResolveDroppedFiles([]string{`C:\tmp\note.txt`, `C:\tmp\pack.aupack`})
+	if archivePath != `C:\tmp\pack.aupack` || preview.Kind != DropPreviewProfileArchive {
+		t.Fatalf("ResolveDroppedFiles mixed = (%q, %+v), want pack.aupack archive", archivePath, preview)
+	}
+	archivePath, preview = ResolveDroppedFiles([]string{`C:\tmp\note.txt`})
+	if archivePath != "" || preview.IsSupported() {
+		t.Fatalf("ResolveDroppedFiles unsupported = (%q, %+v), want empty/none", archivePath, preview)
+	}
+
+	arch, uri, preview := ResolveDroppedText("mod-of-us://unknown/path\nhttps://example.org/pack.aupack")
+	if arch != "" || uri != "https://example.org/pack.aupack" || preview.Kind != DropPreviewArchiveURL || preview.Detail != "example.org" {
+		t.Fatalf("ResolveDroppedText = (%q, %q, %+v), want https://example.org/pack.aupack", arch, uri, preview)
+	}
+}
+
+func TestChooseDropEffect(t *testing.T) {
+	const move uint32 = 2
+	tests := []struct {
+		name      string
+		allowed   uint32
+		supported bool
+		want      uint32
+	}{
+		{name: "supported copy preferred", allowed: dropEffectCopy | dropEffectLink, supported: true, want: dropEffectCopy},
+		{name: "supported link only", allowed: dropEffectLink, supported: true, want: dropEffectLink},
+		{name: "supported move only rejected", allowed: move, supported: true, want: dropEffectNone},
+		{name: "unsupported rejected even with copy", allowed: dropEffectCopy | dropEffectLink, supported: false, want: dropEffectNone},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := chooseDropEffect(tc.allowed, tc.supported); got != tc.want {
+				t.Fatalf("chooseDropEffect(%d, %v) = %d, want %d", tc.allowed, tc.supported, got, tc.want)
 			}
 		})
 	}

@@ -28,39 +28,70 @@ func (p DropPreview) IsSupported() bool {
 	return p.Kind != DropPreviewNone
 }
 
-// ClassifyDroppedFiles inspects dropped file paths and returns a preview for the first supported file.
-func ClassifyDroppedFiles(files []string) DropPreview {
+// ResolveDroppedFiles inspects dropped file paths and returns the first supported .aupack archive path and preview.
+func ResolveDroppedFiles(files []string) (archivePath string, preview DropPreview) {
 	for _, file := range files {
 		if strings.EqualFold(filepath.Ext(file), ".aupack") {
-			return DropPreview{
+			return file, DropPreview{
 				Kind:   DropPreviewProfileArchive,
 				Detail: droppedFileBaseName(file),
 			}
 		}
 	}
-	return DropPreview{Kind: DropPreviewNone}
+	return "", DropPreview{Kind: DropPreviewNone}
 }
 
-// ClassifyDroppedText inspects dropped text or URLs and returns a preview for the first supported line.
-func ClassifyDroppedText(text string) DropPreview {
+// ClassifyDroppedFiles inspects dropped file paths and returns a preview for the first supported file.
+func ClassifyDroppedFiles(files []string) DropPreview {
+	_, preview := ResolveDroppedFiles(files)
+	return preview
+}
+
+// ResolveDroppedText inspects dropped text or URLs and returns the first supported archive path or URI and preview.
+func ResolveDroppedText(text string) (archivePath string, uri string, preview DropPreview) {
 	for line := range strings.SplitSeq(strings.ReplaceAll(text, "\r", "\n"), "\n") {
 		token := strings.TrimSpace(line)
 		if token == "" {
 			continue
 		}
-		if archivePath, ok := parseDroppedArchivePath(token); ok {
-			return DropPreview{
+		if path, ok := parseDroppedArchivePath(token); ok {
+			return path, "", DropPreview{
 				Kind:   DropPreviewProfileArchive,
-				Detail: droppedFileBaseName(archivePath),
+				Detail: droppedFileBaseName(path),
 			}
 		}
 		if parsedURI, ok := parseDroppedURI(token); ok {
-			if preview, supported := classifyDroppedURI(parsedURI); supported {
-				return preview
+			if p, supported := classifyDroppedURI(parsedURI); supported {
+				return "", parsedURI, p
 			}
 		}
 	}
-	return DropPreview{Kind: DropPreviewNone}
+	return "", "", DropPreview{Kind: DropPreviewNone}
+}
+
+// ClassifyDroppedText inspects dropped text or URLs and returns a preview for the first supported line.
+func ClassifyDroppedText(text string) DropPreview {
+	_, _, preview := ResolveDroppedText(text)
+	return preview
+}
+
+const (
+	dropEffectNone uint32 = 0
+	dropEffectCopy uint32 = 1
+	dropEffectLink uint32 = 4
+)
+
+func chooseDropEffect(allowed uint32, supported bool) uint32 {
+	if !supported {
+		return dropEffectNone
+	}
+	if allowed&dropEffectCopy != 0 {
+		return dropEffectCopy
+	}
+	if allowed&dropEffectLink != 0 {
+		return dropEffectLink
+	}
+	return dropEffectNone
 }
 
 func classifyDroppedURI(rawURI string) (DropPreview, bool) {
@@ -117,10 +148,7 @@ func parseDroppedArchivePath(token string) (string, bool) {
 		if err != nil {
 			return "", false
 		}
-		decodedPath, err := url.PathUnescape(u.Path)
-		if err != nil {
-			decodedPath = u.Path
-		}
+		decodedPath := u.Path
 
 		var candidate string
 		switch {

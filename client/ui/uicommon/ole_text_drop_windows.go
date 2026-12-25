@@ -6,9 +6,9 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -18,10 +18,93 @@ import (
 	"github.com/zzl/go-win32api/v2/win32"
 )
 
+type oleDropQueue struct {
+	mu     sync.Mutex
+	items  []func()
+	closed bool
+	notify chan struct{}
+	done   chan struct{}
+}
+
+func newOleDropQueue() *oleDropQueue {
+	q := &oleDropQueue{
+		notify: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+	}
+	go q.run()
+	return q
+}
+
+func (q *oleDropQueue) run() {
+	defer close(q.done)
+	for {
+		<-q.notify
+		for {
+			q.mu.Lock()
+			if len(q.items) == 0 {
+				closed := q.closed
+				q.mu.Unlock()
+				if closed {
+					return
+				}
+				break
+			}
+			fn := q.items[0]
+			q.items[0] = nil
+			q.items = q.items[1:]
+			if len(q.items) == 0 {
+				q.items = nil
+			}
+			q.mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+}
+
+func (q *oleDropQueue) Enqueue(fn func()) bool {
+	if q == nil || fn == nil {
+		return false
+	}
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return false
+	}
+	q.items = append(q.items, fn)
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (q *oleDropQueue) Close() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		<-q.done
+		return
+	}
+	q.closed = true
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	<-q.done
+}
+
 type oleTextDropTarget struct {
 	lpVtbl             *oleTextDropTargetVtbl
 	refCount           int32
-	currentEffect      uint32
+	hasSupported       uint32
+	queue              *oleDropQueue
 	onDropText         func(string)
 	onDropFiles        func([]string)
 	onDragStateChanged func(DropPreview)
@@ -62,9 +145,11 @@ func (s *State) EnableNativeTextDrop() (func(), error) {
 		return nil, fmt.Errorf("OleInitialize failed: 0x%08X", uint32(hr))
 	}
 
+	queue := newOleDropQueue()
 	target := &oleTextDropTarget{
 		lpVtbl:   &globalOleTextDropTargetVtbl,
 		refCount: 1,
+		queue:    queue,
 		onDropText: func(text string) {
 			s.handleOLEDroppedText(text)
 		},
@@ -77,14 +162,16 @@ func (s *State) EnableNativeTextDrop() (func(), error) {
 	}
 	hr = win32.RegisterDragDrop(win32.HWND(hwnd), (*win32.IDropTarget)(unsafe.Pointer(target)))
 	if hr < 0 {
+		queue.Close()
 		win32.OleUninitialize()
 		return nil, fmt.Errorf("RegisterDragDrop failed: 0x%08X", uint32(hr))
 	}
 
 	cleanup := func() {
 		_ = target // keep target alive while registered
-		s.NotifyDragStateChanged(DropPreview{Kind: DropPreviewNone})
 		_ = win32.RevokeDragDrop(win32.HWND(hwnd))
+		queue.Close()
+		s.NotifyDragStateChanged(DropPreview{Kind: DropPreviewNone})
 		win32.OleUninitialize()
 	}
 	return cleanup, nil
@@ -92,11 +179,9 @@ func (s *State) EnableNativeTextDrop() (func(), error) {
 
 func (s *State) handleOLEDroppedFiles(files []string) {
 	slog.Info("Received OLE dropped files", "count", len(files), "files", files)
-	for _, file := range files {
-		if strings.EqualFold(filepath.Ext(file), ".aupack") {
-			s.NotifySharedArchive(file)
-			return
-		}
+	if archivePath, preview := ResolveDroppedFiles(files); preview.IsSupported() && archivePath != "" {
+		s.NotifySharedArchive(archivePath)
+		return
 	}
 
 	if s.OnDroppedURIs != nil && len(files) > 0 {
@@ -110,37 +195,34 @@ func (s *State) handleOLEDroppedFiles(files []string) {
 
 func (s *State) handleOLEDroppedText(text string) {
 	slog.Info("Received OLE dropped text", "text", text)
-	for line := range strings.SplitSeq(strings.ReplaceAll(text, "\r", "\n"), "\n") {
-		token := strings.TrimSpace(line)
-		if token == "" {
-			continue
-		}
-		if archivePath, ok := parseDroppedArchivePath(token); ok {
-			s.NotifySharedArchive(archivePath)
-			return
-		}
-		if parsedURI, ok := parseDroppedURI(token); ok {
-			s.NotifySharedURI(parsedURI)
-			return
-		}
+	archivePath, uri, preview := ResolveDroppedText(text)
+	if !preview.IsSupported() {
+		return
+	}
+	if archivePath != "" {
+		s.NotifySharedArchive(archivePath)
+		return
+	}
+	if uri != "" {
+		s.NotifySharedURI(uri)
 	}
 }
 
-func previewFromDataObject(dataObj *win32.IDataObject) DropPreview {
+func resolveDataObjectDrop(dataObj *win32.IDataObject) (preview DropPreview, files []string, text string, useFiles bool) {
 	if dataObj == nil {
-		return DropPreview{Kind: DropPreviewNone}
+		return DropPreview{Kind: DropPreviewNone}, nil, "", false
 	}
-	if files, ok := extractFilesFromDataObject(dataObj); ok && len(files) > 0 {
-		if preview := ClassifyDroppedFiles(files); preview.IsSupported() {
-			return preview
+	if droppedFiles, ok := extractFilesFromDataObject(dataObj); ok && len(droppedFiles) > 0 {
+		if p := ClassifyDroppedFiles(droppedFiles); p.IsSupported() {
+			return p, droppedFiles, "", true
 		}
 	}
-	if text, ok := extractTextFromDataObject(dataObj); ok && text != "" {
-		if preview := ClassifyDroppedText(text); preview.IsSupported() {
-			return preview
+	if droppedText, ok := extractTextFromDataObject(dataObj); ok && droppedText != "" {
+		if p := ClassifyDroppedText(droppedText); p.IsSupported() {
+			return p, nil, droppedText, false
 		}
 	}
-	return DropPreview{Kind: DropPreviewNone}
+	return DropPreview{Kind: DropPreviewNone}, nil, "", false
 }
 
 func extractFilesFromDataObject(dataObj *win32.IDataObject) ([]string, bool) {
@@ -264,6 +346,7 @@ func oleDropTargetDragEnter(this, dataObjPtr, _, _, effectPtr uintptr) uintptr {
 		return hresultToUintptr(win32.S_OK)
 	}
 	effect := (*uint32)(unsafe.Pointer(effectPtr))
+	allowed := *effect
 	*effect = uint32(win32.DROPEFFECT_NONE)
 
 	if this == 0 {
@@ -271,16 +354,22 @@ func oleDropTargetDragEnter(this, dataObjPtr, _, _, effectPtr uintptr) uintptr {
 	}
 
 	target := (*oleTextDropTarget)(unsafe.Pointer(this))
-	preview := previewFromDataObject((*win32.IDataObject)(unsafe.Pointer(dataObjPtr)))
+	preview, _, _, _ := resolveDataObjectDrop((*win32.IDataObject)(unsafe.Pointer(dataObjPtr)))
+	chosen := chooseDropEffect(allowed, preview.IsSupported())
+	*effect = chosen
 	if preview.IsSupported() {
-		atomic.StoreUint32(&target.currentEffect, uint32(win32.DROPEFFECT_COPY))
-		*effect = uint32(win32.DROPEFFECT_COPY)
+		atomic.StoreUint32(&target.hasSupported, 1)
 	} else {
-		atomic.StoreUint32(&target.currentEffect, uint32(win32.DROPEFFECT_NONE))
+		atomic.StoreUint32(&target.hasSupported, 0)
 	}
-	if target.onDragStateChanged != nil {
-		previewCopy := preview
-		go target.onDragStateChanged(previewCopy)
+	notifyPreview := DropPreview{Kind: DropPreviewNone}
+	if chosen != uint32(win32.DROPEFFECT_NONE) {
+		notifyPreview = preview
+	}
+	if target.onDragStateChanged != nil && target.queue != nil {
+		target.queue.Enqueue(func() {
+			target.onDragStateChanged(notifyPreview)
+		})
 	}
 	return hresultToUintptr(win32.S_OK)
 }
@@ -292,12 +381,13 @@ func oleDropTargetDragOver(this, _, _, effectPtr uintptr) uintptr {
 		return hresultToUintptr(win32.S_OK)
 	}
 	effect := (*uint32)(unsafe.Pointer(effectPtr))
+	allowed := *effect
 	if this == 0 {
 		*effect = uint32(win32.DROPEFFECT_NONE)
 		return hresultToUintptr(win32.S_OK)
 	}
 	target := (*oleTextDropTarget)(unsafe.Pointer(this))
-	*effect = atomic.LoadUint32(&target.currentEffect)
+	*effect = chooseDropEffect(allowed, atomic.LoadUint32(&target.hasSupported) != 0)
 	return hresultToUintptr(win32.S_OK)
 }
 
@@ -306,9 +396,11 @@ func oleDropTargetDragLeave(this uintptr) uintptr {
 	defer recoverOleDropCallback()
 	if this != 0 {
 		target := (*oleTextDropTarget)(unsafe.Pointer(this))
-		atomic.StoreUint32(&target.currentEffect, uint32(win32.DROPEFFECT_NONE))
-		if target.onDragStateChanged != nil {
-			go target.onDragStateChanged(DropPreview{Kind: DropPreviewNone})
+		atomic.StoreUint32(&target.hasSupported, 0)
+		if target.onDragStateChanged != nil && target.queue != nil {
+			target.queue.Enqueue(func() {
+				target.onDragStateChanged(DropPreview{Kind: DropPreviewNone})
+			})
 		}
 	}
 	return hresultToUintptr(win32.S_OK)
@@ -317,51 +409,74 @@ func oleDropTargetDragLeave(this uintptr) uintptr {
 //nolint:govet // COM callback receives object/effect/data pointers as uintptr from Win32.
 func oleDropTargetDrop(this, dataObjPtr, _, _, effectPtr uintptr) uintptr {
 	defer recoverOleDropCallback()
-	if this != 0 {
-		target := (*oleTextDropTarget)(unsafe.Pointer(this))
-		atomic.StoreUint32(&target.currentEffect, uint32(win32.DROPEFFECT_NONE))
-		if target.onDragStateChanged != nil {
-			go target.onDragStateChanged(DropPreview{Kind: DropPreviewNone})
+	if this == 0 {
+		if effectPtr != 0 {
+			*(*uint32)(unsafe.Pointer(effectPtr)) = uint32(win32.DROPEFFECT_NONE)
 		}
-	}
-	if effectPtr == 0 {
-		return hresultToUintptr(win32.S_OK)
-	}
-	effect := (*uint32)(unsafe.Pointer(effectPtr))
-	*effect = uint32(win32.DROPEFFECT_NONE)
-
-	if this == 0 || dataObjPtr == 0 {
 		return hresultToUintptr(win32.E_INVALIDARG)
 	}
 
 	target := (*oleTextDropTarget)(unsafe.Pointer(this))
+	atomic.StoreUint32(&target.hasSupported, 0)
+
+	if effectPtr == 0 {
+		if target.onDragStateChanged != nil && target.queue != nil {
+			target.queue.Enqueue(func() {
+				target.onDragStateChanged(DropPreview{Kind: DropPreviewNone})
+			})
+		}
+		return hresultToUintptr(win32.S_OK)
+	}
+	effect := (*uint32)(unsafe.Pointer(effectPtr))
+	allowed := *effect
+	*effect = uint32(win32.DROPEFFECT_NONE)
+
+	if dataObjPtr == 0 {
+		if target.onDragStateChanged != nil && target.queue != nil {
+			target.queue.Enqueue(func() {
+				target.onDragStateChanged(DropPreview{Kind: DropPreviewNone})
+			})
+		}
+		return hresultToUintptr(win32.E_INVALIDARG)
+	}
+
 	dataObj := (*win32.IDataObject)(unsafe.Pointer(dataObjPtr))
+	preview, files, text, useFiles := resolveDataObjectDrop(dataObj)
+	chosen := chooseDropEffect(allowed, preview.IsSupported())
+	*effect = chosen
 
-	// 1. Try file drop first (CF_HDROP)
-	if files, ok := extractFilesFromDataObject(dataObj); ok && len(files) > 0 {
-		*effect = uint32(win32.DROPEFFECT_COPY)
-		if target.onDropFiles != nil {
-			filesCopy := make([]string, len(files))
+	var filesCopy []string
+	var textCopy string
+	if chosen != uint32(win32.DROPEFFECT_NONE) {
+		if useFiles {
+			filesCopy = make([]string, len(files))
 			copy(filesCopy, files)
-			// Dispatch asynchronously so IDropTarget::Drop returns immediately
-			// without blocking or freezing the OLE drag-and-drop modal loop.
-			go target.onDropFiles(filesCopy)
+		} else {
+			textCopy = text
 		}
-		return hresultToUintptr(win32.S_OK)
 	}
 
-	// 2. Try text/URL drop
-	if text, ok := extractTextFromDataObject(dataObj); ok && text != "" {
-		*effect = uint32(win32.DROPEFFECT_COPY)
-		if target.onDropText != nil {
-			textCopy := text
-			// Dispatch asynchronously so IDropTarget::Drop returns immediately
-			// without blocking or freezing the OLE drag-and-drop modal loop.
-			go target.onDropText(textCopy)
-		}
-		return hresultToUintptr(win32.S_OK)
+	if target.queue != nil {
+		// Dispatch asynchronously via a FIFO queue so IDropTarget::Drop returns immediately
+		// and Hide is always queued before the drop handler (and its confirmation dialogs).
+		target.queue.Enqueue(func() {
+			if target.onDragStateChanged != nil {
+				target.onDragStateChanged(DropPreview{Kind: DropPreviewNone})
+			}
+			if chosen == uint32(win32.DROPEFFECT_NONE) {
+				return
+			}
+			if useFiles {
+				if target.onDropFiles != nil {
+					target.onDropFiles(filesCopy)
+				}
+				return
+			}
+			if target.onDropText != nil {
+				target.onDropText(textCopy)
+			}
+		})
 	}
-
 	return hresultToUintptr(win32.S_OK)
 }
 
