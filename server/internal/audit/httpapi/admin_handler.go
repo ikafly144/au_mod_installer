@@ -1,4 +1,4 @@
-package audit
+package httpapi
 
 import (
 	"log/slog"
@@ -11,11 +11,12 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 )
 
-// RegisterAdminRoutes mounts GET /audit-logs on admin (caller must apply auth.RequireScope("audit:read")).
-func RegisterAdminRoutes(admin *gin.RouterGroup, store Store) {
+// RegisterAdminRoutes mounts GET /audit-logs on admin (caller must apply authhttp.RequireScope("audit:read")).
+func RegisterAdminRoutes(admin *gin.RouterGroup, store audit.Store) {
 	admin.GET("/audit-logs", func(ctx *gin.Context) {
 		limit := 50
 		if raw := strings.TrimSpace(ctx.Query("limit")); raw != "" {
@@ -46,7 +47,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, store Store) {
 				return
 			}
 		}
-		entries, err := store.List(ctx.Request.Context(), ListFilter{
+		entries, err := store.List(ctx.Request.Context(), audit.ListFilter{
 			Action:     strings.TrimSpace(ctx.Query("action")),
 			TargetType: strings.TrimSpace(ctx.Query("target_type")),
 			Before:     before,

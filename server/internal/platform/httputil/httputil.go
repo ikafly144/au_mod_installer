@@ -1,28 +1,19 @@
 package httputil
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json/v2"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/iphash"
 )
 
 // HashIP produces a privacy-preserving deterministic HMAC-SHA256 hex digest of an IP address.
 func HashIP(ip, salt string) string {
-	trimmed := strings.TrimSpace(ip)
-	if trimmed == "" {
-		return ""
-	}
-	mac := hmac.New(sha256.New, []byte(salt))
-	_, _ = mac.Write([]byte(trimmed))
-	return hex.EncodeToString(mac.Sum(nil))
+	return iphash.Hash(ip, salt)
 }
 
 // ReadJSONLimited reads at most maxBytes from the request body and unmarshals JSON into dst.

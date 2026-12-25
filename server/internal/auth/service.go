@@ -13,7 +13,7 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
-	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/iphash"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 )
 
@@ -111,7 +111,7 @@ func (s *Service) CreateAnonymous(ctx context.Context, clientVersion, ip string)
 		AccountID:        accountID,
 		RefreshTokenHash: refreshHash,
 		ClientVersion:    strings.TrimSpace(clientVersion),
-		IPHash:           httputil.HashIP(ip, s.ipHashSalt),
+		IPHash:           iphash.Hash(ip, s.ipHashSalt),
 		ExpiresAt:        refreshExp,
 		CreatedAt:        now,
 	}
@@ -185,7 +185,7 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken, rawRotationID, c
 		return nil, err
 	}
 	refreshExp := now.Add(s.refreshTTL)
-	ipHash := httputil.HashIP(ip, s.ipHashSalt)
+	ipHash := iphash.Hash(ip, s.ipHashSalt)
 
 	newSess := Session{
 		ID:               uuid.NewV7().String(),

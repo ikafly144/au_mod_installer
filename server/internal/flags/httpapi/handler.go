@@ -1,4 +1,4 @@
-package flags
+package httpapi
 
 import (
 	"errors"
@@ -10,6 +10,8 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
+	authhttp "github.com/ikafly144/au_mod_installer/v2/server/internal/auth/httpapi"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 )
 
@@ -61,9 +63,9 @@ func etagMatches(ifNoneMatch, etag string) bool {
 }
 
 // RegisterPublicRoutes mounts GET /flags on api (v2 only).
-func RegisterPublicRoutes(api *gin.RouterGroup, authSvc *auth.Service, flagsSvc *Service) {
-	api.GET(rest.EndpointGetFlags.Route, auth.RequireAuth(authSvc), func(ctx *gin.Context) {
-		principal, ok := auth.PrincipalFromContext(ctx)
+func RegisterPublicRoutes(api *gin.RouterGroup, authSvc *auth.Service, flagsSvc *flags.Service) {
+	api.GET(rest.EndpointGetFlags.Route, authhttp.RequireAuth(authSvc), func(ctx *gin.Context) {
+		principal, ok := authhttp.PrincipalFromContext(ctx)
 		if !ok {
 			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
 			return

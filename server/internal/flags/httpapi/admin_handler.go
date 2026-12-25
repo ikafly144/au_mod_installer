@@ -1,4 +1,4 @@
-package flags
+package httpapi
 
 import (
 	"errors"
@@ -12,12 +12,14 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
+	authhttp "github.com/ikafly144/au_mod_installer/v2/server/internal/auth/httpapi"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 )
 
 const maxFlagAdminJSONBytes = 1 << 20 // 1 MiB
 
-func toAdminFlag(f FeatureFlag) rest.AdminFeatureFlag {
+func toAdminFlag(f flags.FeatureFlag) rest.AdminFeatureFlag {
 	variants := make(map[string]rest.AdminFlagVariant, len(f.Variants))
 	for k, v := range f.Variants {
 		variants[k] = rest.AdminFlagVariant{Enabled: v.Enabled, Payload: v.Payload}
@@ -43,7 +45,7 @@ func toAdminFlag(f FeatureFlag) rest.AdminFeatureFlag {
 	}
 }
 
-func toAdminOverride(ov Override) rest.AdminFlagOverride {
+func toAdminOverride(ov flags.Override) rest.AdminFlagOverride {
 	return rest.AdminFlagOverride{
 		ID:         ov.ID,
 		FlagKey:    ov.FlagKey,
@@ -77,11 +79,11 @@ func newFlagAuditEntry(ctx *gin.Context, p *auth.Principal, ipHashSalt, action, 
 
 func writeFlagError(ctx *gin.Context, err error, fallbackMsg string) {
 	switch {
-	case errors.Is(err, ErrFlagNotFound):
+	case errors.Is(err, flags.ErrFlagNotFound):
 		httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, "feature flag not found")
-	case errors.Is(err, ErrOverrideNotFound):
+	case errors.Is(err, flags.ErrOverrideNotFound):
 		httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, "feature flag override not found")
-	case errors.Is(err, ErrInvalidFlag):
+	case errors.Is(err, flags.ErrInvalidFlag):
 		httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, err.Error())
 	default:
 		slog.ErrorContext(ctx.Request.Context(), fallbackMsg, "error", err)
@@ -90,8 +92,8 @@ func writeFlagError(ctx *gin.Context, err error, fallbackMsg string) {
 }
 
 // RegisterAdminRoutes mounts Admin Plane feature flag routes under admin (which must already require authentication).
-func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.Store, ipHashSalt string) {
-	admin.GET("/flags", auth.RequireScope("flags:read"), func(ctx *gin.Context) {
+func RegisterAdminRoutes(admin *gin.RouterGroup, svc *flags.Service, auditStore audit.Store, ipHashSalt string) {
+	admin.GET("/flags", authhttp.RequireScope("flags:read"), func(ctx *gin.Context) {
 		list, err := svc.ListFlags(ctx.Request.Context())
 		if err != nil {
 			writeFlagError(ctx, err, "failed to list flags")
@@ -104,7 +106,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		ctx.JSON(http.StatusOK, rest.AdminFlagsListResponse{Flags: out})
 	})
 
-	admin.GET("/flags/:key", auth.RequireScope("flags:read"), func(ctx *gin.Context) {
+	admin.GET("/flags/:key", authhttp.RequireScope("flags:read"), func(ctx *gin.Context) {
 		f, err := svc.GetFlag(ctx.Request.Context(), ctx.Param("key"))
 		if err != nil {
 			writeFlagError(ctx, err, "failed to get flag")
@@ -113,20 +115,20 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		ctx.JSON(http.StatusOK, toAdminFlag(*f))
 	})
 
-	admin.PUT("/flags/:key", auth.RequireScope("flags:write"), func(ctx *gin.Context) {
-		p, _ := auth.PrincipalFromContext(ctx)
+	admin.PUT("/flags/:key", authhttp.RequireScope("flags:write"), func(ctx *gin.Context) {
+		p, _ := authhttp.PrincipalFromContext(ctx)
 		key := strings.TrimSpace(ctx.Param("key"))
 		var req rest.AdminUpsertFlagRequest
 		if !httputil.ReadJSONLimited(ctx, maxFlagAdminJSONBytes, &req) {
 			return
 		}
-		variants := make(map[string]VariantDefinition, len(req.Variants))
+		variants := make(map[string]flags.VariantDefinition, len(req.Variants))
 		for k, v := range req.Variants {
-			variants[k] = VariantDefinition{Enabled: v.Enabled, Payload: v.Payload}
+			variants[k] = flags.VariantDefinition{Enabled: v.Enabled, Payload: v.Payload}
 		}
-		rules := make([]FlagRule, len(req.Rules))
+		rules := make([]flags.FlagRule, len(req.Rules))
 		for i, r := range req.Rules {
-			rules[i] = FlagRule{
+			rules[i] = flags.FlagRule{
 				RolloutBPS:       r.RolloutBPS,
 				Variant:          r.Variant,
 				VariantWeights:   r.VariantWeights,
@@ -139,7 +141,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 			"default_variant": req.DefaultVariant,
 			"rule_count":      len(req.Rules),
 		})
-		saved, err := svc.UpsertFlagWithAudit(ctx.Request.Context(), FeatureFlag{
+		saved, err := svc.UpsertFlagWithAudit(ctx.Request.Context(), flags.FeatureFlag{
 			Key:            key,
 			Enabled:        req.Enabled,
 			Salt:           req.Salt,
@@ -154,8 +156,8 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		ctx.JSON(http.StatusOK, toAdminFlag(*saved))
 	})
 
-	admin.DELETE("/flags/:key", auth.RequireScope("flags:write"), func(ctx *gin.Context) {
-		p, _ := auth.PrincipalFromContext(ctx)
+	admin.DELETE("/flags/:key", authhttp.RequireScope("flags:write"), func(ctx *gin.Context) {
+		p, _ := authhttp.PrincipalFromContext(ctx)
 		key := strings.TrimSpace(ctx.Param("key"))
 		auditEntry := newFlagAuditEntry(ctx, p, ipHashSalt, "flag.delete", "feature_flag", key, nil)
 		if err := svc.DeleteFlagWithAudit(ctx.Request.Context(), key, auditEntry); err != nil {
@@ -165,7 +167,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		ctx.Status(http.StatusNoContent)
 	})
 
-	admin.GET("/flags/:key/overrides", auth.RequireScope("flags:read"), func(ctx *gin.Context) {
+	admin.GET("/flags/:key/overrides", authhttp.RequireScope("flags:read"), func(ctx *gin.Context) {
 		overrides, err := svc.ListFlagOverrides(ctx.Request.Context(), ctx.Param("key"))
 		if err != nil {
 			writeFlagError(ctx, err, "failed to list flag overrides")
@@ -178,8 +180,8 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		ctx.JSON(http.StatusOK, rest.AdminFlagOverridesListResponse{Overrides: out})
 	})
 
-	admin.POST("/flags/:key/overrides", auth.RequireScope("flags:write"), func(ctx *gin.Context) {
-		p, _ := auth.PrincipalFromContext(ctx)
+	admin.POST("/flags/:key/overrides", authhttp.RequireScope("flags:write"), func(ctx *gin.Context) {
+		p, _ := authhttp.PrincipalFromContext(ctx)
 		key := strings.TrimSpace(ctx.Param("key"))
 		var req rest.AdminUpsertFlagOverrideRequest
 		if !httputil.ReadJSONLimited(ctx, maxFlagAdminJSONBytes, &req) {
@@ -187,7 +189,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		}
 		targetType := strings.TrimSpace(req.TargetType)
 		if targetType == "" {
-			targetType = TargetTypeAccountID
+			targetType = flags.TargetTypeAccountID
 		}
 		auditEntry := newFlagAuditEntry(ctx, p, ipHashSalt, "flag_override.upsert", "feature_flag_override", "", map[string]any{
 			"flag_key":    key,
@@ -195,7 +197,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 			"target_id":   strings.TrimSpace(req.TargetID),
 			"variant":     req.Variant,
 		})
-		saved, err := svc.UpsertOverrideWithAudit(ctx.Request.Context(), Override{
+		saved, err := svc.UpsertOverrideWithAudit(ctx.Request.Context(), flags.Override{
 			FlagKey:    key,
 			TargetType: targetType,
 			TargetID:   req.TargetID,
@@ -210,8 +212,8 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		ctx.JSON(http.StatusCreated, toAdminOverride(*saved))
 	})
 
-	admin.DELETE("/flags/:key/overrides/:override_id", auth.RequireScope("flags:write"), func(ctx *gin.Context) {
-		p, _ := auth.PrincipalFromContext(ctx)
+	admin.DELETE("/flags/:key/overrides/:override_id", authhttp.RequireScope("flags:write"), func(ctx *gin.Context) {
+		p, _ := authhttp.PrincipalFromContext(ctx)
 		key := strings.TrimSpace(ctx.Param("key"))
 		overrideID := strings.TrimSpace(ctx.Param("override_id"))
 		if _, err := uuid.Parse(overrideID); err != nil {

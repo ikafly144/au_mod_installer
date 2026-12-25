@@ -36,6 +36,16 @@ linters:
           deny:
             - pkg: "fyne.io/fyne/v2"
               desc: "UI framework (Fyne) must not be imported outside client/ui and client main entrypoint"
+        server-domain-isolation:
+          files:
+            - "**/server/internal/**"
+            - "!**/server/internal/**/httpapi/**"
+            - "!**/server/internal/platform/**"
+          deny:
+            - pkg: "github.com/gin-gonic/gin"
+              desc: "Server domain/service/store packages must not import gin; place HTTP handlers in internal/<domain>/httpapi"
+            - pkg: "gorm.io/gorm"
+              desc: "Server internal domain packages must not import GORM directly"
     unused:
       exported-fields-are-used: true
       generated-is-used: true

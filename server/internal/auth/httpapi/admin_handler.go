@@ -1,4 +1,4 @@
-package auth
+package httpapi
 
 import (
 	"errors"
@@ -11,12 +11,13 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 )
 
 const maxAPIKeyAdminJSONBytes = 64 << 10 // 64 KiB
 
-func toAdminAPIKey(k APIKey) rest.AdminAPIKey {
+func toAdminAPIKey(k auth.APIKey) rest.AdminAPIKey {
 	return rest.AdminAPIKey{
 		ID:         k.ID,
 		AccountID:  k.AccountID,
@@ -31,7 +32,7 @@ func toAdminAPIKey(k APIKey) rest.AdminAPIKey {
 	}
 }
 
-func newAPIKeyAuditEntry(ctx *gin.Context, p *Principal, ipHashSalt, action, keyID string) *audit.Entry {
+func newAPIKeyAuditEntry(ctx *gin.Context, p *auth.Principal, ipHashSalt, action, keyID string) *audit.Entry {
 	actorType := "system"
 	var actorID *string
 	if p != nil {
@@ -50,7 +51,7 @@ func newAPIKeyAuditEntry(ctx *gin.Context, p *Principal, ipHashSalt, action, key
 }
 
 // RegisterAdminRoutes mounts Admin Plane API key routes under admin (which must already require authentication).
-func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.Store, ipHashSalt string) {
+func RegisterAdminRoutes(admin *gin.RouterGroup, svc *auth.Service, auditStore audit.Store, ipHashSalt string) {
 	admin.GET("/api-keys", RequireScope("apikeys:read"), func(ctx *gin.Context) {
 		keys, err := svc.ListAPIKeys(ctx.Request.Context())
 		if err != nil {
@@ -102,11 +103,11 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		created, plainToken, err := svc.CreateAPIKeyWithAudit(ctx.Request.Context(), targetAccountID, req.Name, req.Scopes, req.ModIDScope, req.ExpiresAt, auditEntry)
 		if err != nil {
 			switch {
-			case errors.Is(err, ErrInvalidAPIKey):
+			case errors.Is(err, auth.ErrInvalidAPIKey):
 				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, err.Error())
-			case errors.Is(err, ErrAccountNotFound):
+			case errors.Is(err, auth.ErrAccountNotFound):
 				httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, "target account not found")
-			case errors.Is(err, ErrAccountSuspended):
+			case errors.Is(err, auth.ErrAccountSuspended):
 				httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "target account suspended")
 			default:
 				slog.ErrorContext(ctx.Request.Context(), "Failed to create api key", "error", err)
@@ -129,7 +130,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		}
 		auditEntry := newAPIKeyAuditEntry(ctx, p, ipHashSalt, "api_key.revoke", keyID)
 		if err := svc.RevokeAPIKeyWithAudit(ctx.Request.Context(), keyID, auditEntry); err != nil {
-			if errors.Is(err, ErrAPIKeyNotFound) {
+			if errors.Is(err, auth.ErrAPIKeyNotFound) {
 				httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, "api key not found")
 				return
 			}
