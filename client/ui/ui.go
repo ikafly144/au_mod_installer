@@ -75,6 +75,7 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		initOnce             sync.Once
 		textDropCleanup      func()
 		launcherTabInst      *launcher.Launcher
+		dropOverlayInst      *dropOverlay
 		friendsSidebar       *sidebar.FriendsSidebar
 		topBar               *topbar.TopBar
 		settingsInst         *settings.Settings
@@ -247,6 +248,15 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		w.SetContent(container.NewStack(minSizeSpacer, layoutRoot))
 		w.SetFixedSize(false)
 
+		dropOverlayInst = newDropOverlay(w)
+		state.SetOnDragStateChanged(func(preview uicommon.DropPreview) {
+			fyne.Do(func() {
+				if dropOverlayInst != nil {
+					dropOverlayInst.Update(preview)
+				}
+			})
+		})
+
 		for s, ok := state.Core.DiscordService.PopQueue(); ok; s, ok = state.Core.DiscordService.PopQueue() {
 			l.HandleJoinLink(s)
 		}
@@ -313,6 +323,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			state.Core.DiscordService.SetIdleActivityEnabled(false)
 		}
 		uicommon.SaveMainWindowSize(w)
+		if dropOverlayInst != nil {
+			dropOverlayInst.Hide()
+		}
 		if textDropCleanup != nil {
 			textDropCleanup()
 		}
@@ -331,6 +344,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			}
 			if topBar != nil {
 				topBar.DismissPopups()
+			}
+			if dropOverlayInst != nil {
+				dropOverlayInst.Hide()
 			}
 			uicommon.SaveMainWindowSize(w)
 			w.Hide()
