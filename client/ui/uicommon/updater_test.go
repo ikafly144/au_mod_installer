@@ -52,6 +52,10 @@ func (m *mockRestClient) GetAuthMe(context.Context) (*restcommon.AuthMeResponse,
 	return nil, nil
 }
 
+func (m *mockRestClient) GetFlags(context.Context, string) (*restcommon.FlagsResponse, string, bool, error) {
+	return nil, "", false, nil
+}
+
 func (m *mockRestClient) GetHealthStatus() (*restcommon.HealthStatus, error) {
 	return &restcommon.HealthStatus{Status: "ok"}, nil
 }

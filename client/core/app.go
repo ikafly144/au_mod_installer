@@ -80,6 +80,9 @@ type App struct {
 	roomShareMu         sync.Mutex
 	roomShareGenerating bool
 	roomShareCache      SharedRoomLink
+
+	// Server-evaluated feature flags
+	flags flagsState
 }
 
 type SharedRoomLink struct {
@@ -395,9 +398,12 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 		EpicApi:            aumgr.NewEpicApi(),
 		DiscordService:     activityService,
 	}
+	a.initFlagsState()
 
 	if activityService != nil {
 		a.Proximity = proximity.NewController(activityService, activityService.Voice())
+		a.Proximity.SetHostVCFlagAllowed(false)
+		a.Proximity.SetGuestVCJoinFlagAllowed(true)
 		a.Proximity.SetRoomVoiceBackend(restRoomVoiceBackend{client: restClient})
 		a.Proximity.SetLauncherVersion(version)
 		activityService.AddNoAudioInputCallback(func(inputDetected bool) {
@@ -434,6 +440,10 @@ func mapProximityRoomVoiceError(err error) error {
 		return proximity.ErrRoomVoiceConflict
 	case errors.Is(err, rest.ErrRoomVoiceRateLimited):
 		return proximity.ErrRoomVoiceRateLimited
+	case errors.Is(err, rest.ErrRoomVoiceFeatureNotEnabled):
+		return proximity.ErrRoomVoiceFeatureNotEnabled
+	case errors.Is(err, rest.ErrRoomVoiceVCCapacityReached):
+		return proximity.ErrRoomVoiceVCCapacityReached
 	default:
 		return err
 	}

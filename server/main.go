@@ -19,6 +19,7 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/config"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/db"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/migrations"
@@ -265,6 +266,8 @@ func runServer(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize auth service: %w", err)
 	}
+	flagsSvc := flags.NewService(flags.NewSQLStore(pg.SQL), vkStore)
+	roomsSvc.SetVoicePolicy(flags.NewRoomVoicePolicy(authSvc, flagsSvc))
 
 	versionSvc := catalog.NewVersionInfoService(catalog.VersionInfoOptions{
 		HTTPClient: &http.Client{Timeout: 10 * time.Second},
@@ -283,6 +286,7 @@ func runServer(ctx context.Context, args []string) error {
 		Rooms:       roomsSvc,
 		VersionInfo: versionSvc,
 		Auth:        authSvc,
+		Flags:       flagsSvc,
 	}, RouterConfig{
 		PathPrefix:     cfg.PathPrefix,
 		Mounts:         mounts,

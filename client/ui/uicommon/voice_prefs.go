@@ -306,6 +306,7 @@ func (s *State) InitVoiceSubsystem(ctx context.Context) {
 
 	if s.ProximitySimEnabled && s.Core != nil && s.Core.Proximity != nil {
 		simCode := generateSimulatorLobbyCode()
+		s.Core.SetSimulatorMode(true)
 		s.Core.Proximity.SetRoomVoiceBackend(nil)
 		s.Core.Proximity.SetHostRoomVoiceEnabled(true)
 		s.VoiceSim = proximity.NewSimulator(simCode)

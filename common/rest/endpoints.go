@@ -8,6 +8,7 @@ import (
 
 const (
 	HeaderRoomVoiceToken   = "X-Room-Voice-Token"
+	HeaderClientVersion    = "X-Client-Version"
 	HeaderDeprecation      = "Deprecation"
 	HeaderAPILatestVersion = "X-API-Latest-Version"
 
@@ -36,6 +37,7 @@ var (
 	EndpointAuthAnonymous          = NewEndpoint("POST", "/auth/anonymous")
 	EndpointAuthRefresh            = NewEndpoint("POST", "/auth/refresh")
 	EndpointAuthMe                 = NewEndpoint("GET", "/auth/me")
+	EndpointGetFlags               = NewEndpoint("GET", "/flags")
 )
 
 func NewEndpoint(method, path string) *Endpoint {

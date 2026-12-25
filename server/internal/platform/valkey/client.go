@@ -21,8 +21,9 @@ type Store interface {
 	// ZAcquireWithLimit prunes expired members (score <= nowUnix), then either refreshes
 	// an existing member's expiry or adds member if the remaining cardinality is < maxMembers.
 	ZAcquireWithLimit(ctx context.Context, key string, member string, nowUnix, expireUnix int64, maxMembers int64) (bool, error)
-	// ZTouch updates member's expiration score if present.
-	ZTouch(ctx context.Context, key string, member string, expireUnix int64) error
+	// ZTouch updates member's expiration score only if it currently exists and has not expired (score > nowUnix).
+	// Returns false when the member is missing or already expired.
+	ZTouch(ctx context.Context, key string, member string, nowUnix, expireUnix int64) (bool, error)
 	// ZRem removes one or more members from a sorted set.
 	ZRem(ctx context.Context, key string, members ...string) error
 }
@@ -45,6 +46,18 @@ if existing then
 end
 local count = redis.call("ZCARD", KEYS[1])
 if count >= tonumber(ARGV[4]) then
+	return 0
+end
+redis.call("ZADD", KEYS[1], ARGV[3], ARGV[1])
+return 1
+`)
+
+	zTouchIfLiveScript = vk.NewLuaScript(`
+local score = redis.call("ZSCORE", KEYS[1], ARGV[1])
+if not score or tonumber(score) <= tonumber(ARGV[2]) then
+	if score then
+		redis.call("ZREM", KEYS[1], ARGV[1])
+	end
 	return 0
 end
 redis.call("ZADD", KEYS[1], ARGV[3], ARGV[1])
@@ -136,8 +149,21 @@ func (c *Client) ZAcquireWithLimit(ctx context.Context, key string, member strin
 	return res == 1, nil
 }
 
-func (c *Client) ZTouch(ctx context.Context, key string, member string, expireUnix int64) error {
-	return c.client.Do(ctx, c.client.B().Zadd().Key(key).Xx().ScoreMember().ScoreMember(float64(expireUnix), member).Build()).Error()
+func (c *Client) ZTouch(ctx context.Context, key string, member string, nowUnix, expireUnix int64) (bool, error) {
+	res, err := zTouchIfLiveScript.Exec(
+		ctx,
+		c.client,
+		[]string{key},
+		[]string{
+			member,
+			strconv.FormatInt(nowUnix, 10),
+			strconv.FormatInt(expireUnix, 10),
+		},
+	).AsInt64()
+	if err != nil {
+		return false, err
+	}
+	return res == 1, nil
 }
 
 func (c *Client) ZRem(ctx context.Context, key string, members ...string) error {

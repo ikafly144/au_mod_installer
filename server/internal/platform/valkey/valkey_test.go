@@ -89,4 +89,17 @@ func TestMemoryStore_ZAcquireWithLimit(t *testing.T) {
 	ok, err = store.ZAcquireWithLimit(ctx, "vc:active", "room4", 160, 310, 2)
 	require.NoError(t, err)
 	assert.True(t, ok)
+
+	// ZTouch returns true for live members, false for missing or expired members.
+	touched, err := store.ZTouch(ctx, "vc:active", "room4", 200, 400)
+	require.NoError(t, err)
+	assert.True(t, touched)
+
+	touched, err = store.ZTouch(ctx, "vc:active", "missing", 200, 400)
+	require.NoError(t, err)
+	assert.False(t, touched)
+
+	touched, err = store.ZTouch(ctx, "vc:active", "room4", 400, 500)
+	require.NoError(t, err)
+	assert.False(t, touched)
 }

@@ -22,6 +22,7 @@ import (
 	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 )
@@ -172,6 +173,7 @@ type RouterDeps struct {
 	Rooms       *roomlegacy.Service
 	VersionInfo catalog.VersionInfoProvider
 	Auth        *auth.Service
+	Flags       *flags.Service
 }
 
 func newRouter(deps RouterDeps, cfg RouterConfig) (http.Handler, error) {
@@ -581,18 +583,34 @@ func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.Ha
 	if resolvedVer == rest.APIVersionV2 {
 		if deps.Auth != nil {
 			auth.RegisterPublicRoutes(api, deps.Auth)
+			if deps.Flags != nil {
+				flags.RegisterPublicRoutes(api, deps.Auth, deps.Flags)
+			}
 		}
-		mountRoomVoiceRoutes(api, deps.Rooms)
+		mountRoomVoiceRoutes(api, deps.Rooms, deps.Auth)
 	}
 }
 
-func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service) {
-	api.POST(rest.EndpointJoinRoomVoiceSession.Route, func(ctx *gin.Context) {
+func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service, authSvc *auth.Service) {
+	optionalAuth := func(ctx *gin.Context) { ctx.Next() }
+	if authSvc != nil {
+		optionalAuth = auth.OptionalAuth(authSvc)
+	}
+	callerIdentity := func(ctx *gin.Context) (accountID, clientVersion string) {
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			accountID = p.AccountID
+		}
+		clientVersion = strings.TrimSpace(ctx.GetHeader(rest.HeaderClientVersion))
+		return accountID, clientVersion
+	}
+
+	api.POST(rest.EndpointJoinRoomVoiceSession.Route, optionalAuth, func(ctx *gin.Context) {
 		var req rest.RoomVoiceSessionRequest
 		if !httputil.ReadJSONLimited(ctx, 4096, &req) {
 			return
 		}
-		rs, err := rooms.JoinRoomVoiceSession(clientIP(ctx), req)
+		accountID, clientVersion := callerIdentity(ctx)
+		rs, err := rooms.JoinRoomVoiceSessionWithContext(ctx.Request.Context(), clientIP(ctx), accountID, clientVersion, req)
 		if err != nil {
 			writeRoomVoiceError(ctx, "join room voice session", err)
 			return
@@ -600,7 +618,7 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service) {
 		ctx.JSON(http.StatusOK, rs)
 	})
 
-	api.PUT(rest.EndpointUpdateRoomVoiceSession.Route, func(ctx *gin.Context) {
+	api.PUT(rest.EndpointUpdateRoomVoiceSession.Route, optionalAuth, func(ctx *gin.Context) {
 		token := strings.TrimSpace(ctx.GetHeader(rest.HeaderRoomVoiceToken))
 		if token == "" {
 			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "missing room voice session token"})
@@ -610,7 +628,8 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service) {
 		if !httputil.ReadJSONLimited(ctx, 4096, &req) {
 			return
 		}
-		rs, err := rooms.UpdateRoomVoiceSession(clientIP(ctx), token, req)
+		accountID, _ := callerIdentity(ctx)
+		rs, err := rooms.UpdateRoomVoiceSessionWithContext(ctx.Request.Context(), clientIP(ctx), token, accountID, req)
 		if err != nil {
 			writeRoomVoiceError(ctx, "update room voice session", err)
 			return
@@ -636,7 +655,7 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service) {
 		ctx.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
-	api.PUT(rest.EndpointSetRoomVoiceState.Route, func(ctx *gin.Context) {
+	api.PUT(rest.EndpointSetRoomVoiceState.Route, optionalAuth, func(ctx *gin.Context) {
 		token := strings.TrimSpace(ctx.GetHeader(rest.HeaderRoomVoiceToken))
 		if token == "" {
 			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "missing room voice session token"})
@@ -646,7 +665,8 @@ func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service) {
 		if !httputil.ReadJSONLimited(ctx, 4096, &req) {
 			return
 		}
-		rs, err := rooms.SetRoomVoiceState(clientIP(ctx), token, req)
+		accountID, clientVersion := callerIdentity(ctx)
+		rs, err := rooms.SetRoomVoiceStateWithContext(ctx.Request.Context(), clientIP(ctx), token, accountID, clientVersion, req)
 		if err != nil {
 			writeRoomVoiceError(ctx, "set room voice state", err)
 			return
@@ -733,6 +753,12 @@ func writeRoomVoiceError(ctx *gin.Context, action string, err error) {
 		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "room voice session limit reached"})
 	case errors.Is(err, roomlegacy.ErrRoomVoiceRateLimited):
 		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limited"})
+	case errors.Is(err, roomlegacy.ErrRoomVoiceAuthRequired):
+		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+	case errors.Is(err, roomlegacy.ErrRoomVoiceFeatureNotEnabled):
+		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeFeatureNotEnabled, "feature not enabled")
+	case errors.Is(err, roomlegacy.ErrRoomVoiceVCCapacityReached):
+		httputil.WriteError(ctx, http.StatusServiceUnavailable, rest.ErrorCodeVCCapacityReached, "active vc room capacity reached")
 	case errors.Is(err, roomlegacy.ErrRoomVoiceCapacity):
 		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "room voice capacity reached"})
 	default:

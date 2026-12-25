@@ -171,6 +171,82 @@ func (c *clientImpl) GetAuthMe(ctx context.Context) (*rest.AuthMeResponse, error
 	return &me, nil
 }
 
+// GetFlags fetches evaluated feature flags for the authenticated account.
+// When the server returns 304 Not Modified, notModified is true and flags is nil.
+func (c *clientImpl) GetFlags(ctx context.Context, etag string) (*rest.FlagsResponse, string, bool, error) {
+	if err := validateAuthBaseURL(c.BaseURL); err != nil {
+		return nil, "", false, err
+	}
+	if c.auth == nil {
+		return nil, "", false, fmt.Errorf("account auth is not configured")
+	}
+	secureClient := authHTTPClient(c.HTTPClient, c.effectiveDefaultTimeout())
+	token, err := c.auth.EnsureAccessToken(ctx)
+	if err != nil {
+		return nil, "", false, err
+	}
+
+	flags, respETag, notModified, statusErr, err := c.fetchFlagsOnce(ctx, secureClient, token, etag)
+	if err == nil {
+		return flags, respETag, notModified, nil
+	}
+	if statusErr != nil && statusErr.StatusCode == http.StatusUnauthorized {
+		newToken, refreshErr := c.auth.RefreshAfterUnauthorized(ctx, token)
+		if refreshErr != nil {
+			return nil, "", false, err
+		}
+		flags, respETag, notModified, _, retryErr := c.fetchFlagsOnce(ctx, secureClient, newToken, etag)
+		return flags, respETag, notModified, retryErr
+	}
+	return nil, "", false, err
+}
+
+func (c *clientImpl) fetchFlagsOnce(ctx context.Context, httpClient *http.Client, token, etag string) (*rest.FlagsResponse, string, bool, *HTTPStatusError, error) {
+	if httpClient.Timeout == 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, c.effectiveDefaultTimeout())
+			defer cancel()
+		}
+	}
+	endpoint := rest.EndpointGetFlags.Compile(nil)
+	rq, err := http.NewRequestWithContext(ctx, endpoint.Endpoint.Method, c.BaseURL+endpoint.URL, nil)
+	if err != nil {
+		return nil, "", false, nil, err
+	}
+	rq.Header.Set("User-Agent", c.UserAgent)
+	rq.Header.Set("Authorization", "Bearer "+token)
+	if c.authClientVer != "" {
+		rq.Header.Set(rest.HeaderClientVersion, c.authClientVer)
+	}
+	if etag != "" {
+		rq.Header.Set("If-None-Match", etag)
+	}
+
+	resp, err := httpClient.Do(rq)
+	if err != nil {
+		return nil, "", false, nil, err
+	}
+	defer resp.Body.Close()
+
+	respETag := resp.Header.Get("ETag")
+	if resp.StatusCode == http.StatusNotModified {
+		if respETag == "" {
+			respETag = etag
+		}
+		return nil, respETag, true, nil, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		statusErr := parseHTTPStatusError(resp.StatusCode, resp.Body)
+		return nil, "", false, statusErr, statusErr
+	}
+	var out rest.FlagsResponse
+	if err := json.UnmarshalRead(resp.Body, &out); err != nil {
+		return nil, "", false, nil, err
+	}
+	return &out, respETag, false, nil, nil
+}
+
 func authHTTPClient(base *http.Client, fallbackTimeout time.Duration) *http.Client {
 	var cp http.Client
 	if base != nil {
@@ -240,13 +316,17 @@ func (c *clientImpl) roomVoiceHTTPClient(streaming bool) *http.Client {
 func (c *clientImpl) doRoomVoiceWithHeaders(timeout time.Duration, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	baseHeaders := cloneHeaders(headers)
+	if c.authClientVer != "" {
+		baseHeaders[rest.HeaderClientVersion] = c.authClientVer
+	}
 	if c.auth != nil {
 		authBudget := c.effectiveRoomVoiceAuthBudget(timeout)
 		authCtx, authCancel := context.WithTimeout(ctx, authBudget)
 		token, err := c.auth.EnsureAccessToken(authCtx)
 		authCancel()
 		if err == nil && token != "" {
-			reqHeaders := cloneHeaders(headers)
+			reqHeaders := cloneHeaders(baseHeaders)
 			reqHeaders["Authorization"] = "Bearer " + token
 			err = c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, reqHeaders, rqBody, rsBody)
 			var statusErr *HTTPStatusError
@@ -255,7 +335,7 @@ func (c *clientImpl) doRoomVoiceWithHeaders(timeout time.Duration, endpoint *res
 				newToken, refreshErr := c.auth.RefreshAfterUnauthorized(retryAuthCtx, token)
 				retryAuthCancel()
 				if refreshErr == nil && newToken != "" {
-					retryHeaders := cloneHeaders(headers)
+					retryHeaders := cloneHeaders(baseHeaders)
 					retryHeaders["Authorization"] = "Bearer " + newToken
 					return c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, retryHeaders, rqBody, rsBody)
 				}
@@ -263,7 +343,7 @@ func (c *clientImpl) doRoomVoiceWithHeaders(timeout time.Duration, endpoint *res
 			return err
 		}
 	}
-	return c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, headers, rqBody, rsBody)
+	return c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, baseHeaders, rqBody, rsBody)
 }
 
 func (c *clientImpl) doWithContext(ctx context.Context, endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
