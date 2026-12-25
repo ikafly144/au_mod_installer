@@ -11,7 +11,6 @@ import (
 	imagedraw "image/draw"
 	"image/png"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -58,7 +57,6 @@ type Launcher struct {
 	launchButton            *widget.Button
 	shareRoomButton         *widget.Button
 	copyRoomLinkButton      *widget.Button
-	inviteFriendsButton     *widget.Button
 	roomVisibilitySelector  *widget.Select
 	unpublishRoomButton     *widget.Button
 	roomLinkEntry           *widget.Label
@@ -94,7 +92,6 @@ type Launcher struct {
 	recentJoinSessions   map[string]time.Time
 	lastDirectJoinKey    string
 	lastDirectJoinTime   time.Time
-	pendingAcceptVoice   map[string]pendingAcceptVoiceEntry
 	recentInviteMessages map[uint64]time.Time
 
 	modThumbMu             sync.Mutex
@@ -102,14 +99,13 @@ type Launcher struct {
 	modThumbnailFetched    map[string]bool
 	modThumbnailLoading    map[string]bool
 
-	friendAvatarMu      sync.Mutex
-	friendAvatarCache   map[uint64]image.Image
-	friendAvatarFetched map[uint64]bool
-	friendAvatarLoading map[uint64]bool
-
 	profileIconMu      sync.Mutex
 	profileIconCache   map[uuid.UUID]image.Image
 	profileIconFetched map[uuid.UUID]bool
+
+	onPendingInvite         func(invite *discordsdk.ActivityInvite, senderName string)
+	onPendingJoinRequest    func(invite *discordsdk.ActivityInvite, senderName string)
+	onRoomShareStateChanged func(hasActiveShare bool)
 
 	canLaunchListener binding.DataListener
 
@@ -157,7 +153,6 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 		launchButton:        widget.NewButtonWithIcon(lang.LocalizeKey("launcher.launch", "Launch"), theme.MediaPlayIcon(), l.runLaunch),
 		shareRoomButton:     widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.create", "Create Join Link"), theme.MailForwardIcon(), func() { l.shareCurrentRoom(true) }),
 		copyRoomLinkButton:  widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.copy", "Copy Link"), theme.ContentCopyIcon(), l.copyRoomLinkToClipboard),
-		inviteFriendsButton: widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.button", "Friend List"), theme.MailComposeIcon(), l.showDiscordFriendsDialog),
 		unpublishRoomButton: widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.unpublish", "Stop Sharing"), theme.MediaStopIcon(), l.unpublishCurrentRoom),
 		roomVisibilitySelector: widget.NewSelect([]string{publicVisibilityLabel, privateVisibilityLabel}, func(s string) {
 			public := s == publicVisibilityLabel
@@ -173,20 +168,15 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 		sortDescending:         sortDescending,
 		isGridView:             viewMode == viewModeGrid,
 		recentJoinSessions:     map[string]time.Time{},
-		pendingAcceptVoice:     map[string]pendingAcceptVoiceEntry{},
 		recentInviteMessages:   map[uint64]time.Time{},
 		modThumbnailImageCache: map[string]image.Image{},
 		modThumbnailFetched:    map[string]bool{},
 		modThumbnailLoading:    map[string]bool{},
-		friendAvatarCache:      map[uint64]image.Image{},
-		friendAvatarFetched:    map[uint64]bool{},
-		friendAvatarLoading:    map[uint64]bool{},
 		profileIconCache:       map[uuid.UUID]image.Image{},
 		profileIconFetched:     map[uuid.UUID]bool{},
 	}
 	l.createProfileButton.Importance = widget.HighImportance
 	l.shareRoomButton.Importance = widget.MediumImportance
-	l.inviteFriendsButton.Importance = widget.LowImportance
 	l.shareRoomButton.Disable()
 	l.copyRoomLinkButton.Importance = widget.LowImportance
 	l.copyRoomLinkButton.Disable()
@@ -264,68 +254,30 @@ func (l *Launcher) finishJoinSession(sessionID string) {
 	}
 }
 
-type pendingAcceptVoiceEntry struct {
-	decision proximity.RoomDecision
-	setAt    time.Time
-}
-
 const (
 	directJoinDebounceTTL = 5 * time.Second
-	pendingAcceptVoiceTTL = 30 * time.Second
 	recentInviteMsgTTL    = 60 * time.Second
 )
 
-func (l *Launcher) setPendingAcceptVoiceDecision(partyID string, decision proximity.RoomDecision) {
-	hash := discord.ExtractLobbyHashFromPartyID(partyID)
-	if hash == "" || decision == proximity.RoomDecisionUndecided {
-		return
-	}
-	l.joinMu.Lock()
-	defer l.joinMu.Unlock()
-	now := time.Now()
-	if l.pendingAcceptVoice == nil {
-		l.pendingAcceptVoice = make(map[string]pendingAcceptVoiceEntry)
-	}
-	for k, v := range l.pendingAcceptVoice {
-		if now.Sub(v.setAt) > pendingAcceptVoiceTTL {
-			delete(l.pendingAcceptVoice, k)
-		}
-	}
-	l.pendingAcceptVoice[hash] = pendingAcceptVoiceEntry{
-		decision: decision,
-		setAt:    now,
-	}
+// SetOnPendingInvite registers the handler that receives ownership of incoming room invites.
+func (l *Launcher) SetOnPendingInvite(fn func(invite *discordsdk.ActivityInvite, senderName string)) {
+	l.onPendingInvite = fn
 }
 
-func (l *Launcher) clearPendingAcceptVoiceDecision(partyID string) {
-	hash := discord.ExtractLobbyHashFromPartyID(partyID)
-	if hash == "" {
-		return
-	}
-	l.joinMu.Lock()
-	defer l.joinMu.Unlock()
-	delete(l.pendingAcceptVoice, hash)
+// SetOnPendingJoinRequest registers the handler that receives ownership of incoming join requests.
+func (l *Launcher) SetOnPendingJoinRequest(fn func(invite *discordsdk.ActivityInvite, senderName string)) {
+	l.onPendingJoinRequest = fn
 }
 
-func (l *Launcher) consumePendingAcceptVoiceDecision(lobbyHash string) proximity.RoomDecision {
-	hash := strings.ToLower(strings.TrimSpace(lobbyHash))
-	if hash == "" {
-		return proximity.RoomDecisionUndecided
+// SetOnRoomShareStateChanged registers a callback notified when active room sharing starts or stops.
+func (l *Launcher) SetOnRoomShareStateChanged(fn func(hasActiveShare bool)) {
+	l.onRoomShareStateChanged = fn
+}
+
+func (l *Launcher) notifyRoomShareStateChanged() {
+	if l.onRoomShareStateChanged != nil {
+		l.onRoomShareStateChanged(l.state != nil && l.state.Core != nil && l.state.Core.HasActiveJoinableShare())
 	}
-	l.joinMu.Lock()
-	defer l.joinMu.Unlock()
-	now := time.Now()
-	for k, v := range l.pendingAcceptVoice {
-		if now.Sub(v.setAt) > pendingAcceptVoiceTTL {
-			delete(l.pendingAcceptVoice, k)
-		}
-	}
-	entry, ok := l.pendingAcceptVoice[hash]
-	if !ok {
-		return proximity.RoomDecisionUndecided
-	}
-	delete(l.pendingAcceptVoice, hash)
-	return entry.decision
 }
 
 func sameAPIServerBase(a, b string) bool {
@@ -424,22 +376,17 @@ func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision prox
 }
 
 func (l *Launcher) getDiscordUserName(userID uint64) string {
-	senderName := fmt.Sprintf("User %d", userID)
-	if u, ok := l.state.Core.DiscordService.Client().GetUser(userID); ok {
-		if name := strings.TrimSpace(u.DisplayName()); name != "" {
-			senderName = name
-		} else if name := strings.TrimSpace(u.Username()); name != "" {
-			senderName = name
-		}
+	if l.state != nil && l.state.Core != nil && l.state.Core.DiscordService != nil {
+		return l.state.Core.DiscordService.GetUserDisplayName(userID)
 	}
-	return senderName
+	return fmt.Sprintf("User %d", userID)
 }
 
 func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 	if invite == nil {
 		return
 	}
-	var clonedInvite discordsdk.ActivityInvite
+	clonedInvite := new(discordsdk.ActivityInvite)
 	clonedInvite.Clone(invite)
 
 	switch clonedInvite.Type() {
@@ -448,7 +395,7 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 		senderName := l.getDiscordUserName(senderID)
 
 		if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
-			l.state.Core.DiscordService.SendActivityJoinRequestReply(&clonedInvite, func(err error) {
+			l.state.Core.DiscordService.SendActivityJoinRequestReply(clonedInvite, func(err error) {
 				defer clonedInvite.Drop()
 				if err != nil {
 					slog.Warn("Failed to auto-accept Discord join request", "error", err, "senderID", senderID)
@@ -467,140 +414,29 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 			lang.LocalizeKey("notification.join_request.message", "{{.Name}} has requested to join your game.", map[string]any{"Name": senderName}),
 		)
 
-		fyne.Do(func() {
-			if l.state.ShowWindow != nil {
-				l.state.ShowWindow()
-			} else if l.state.Window != nil {
-				l.state.Window.Show()
-				l.state.Window.RequestFocus()
-			}
-
-			title := lang.LocalizeKey("launcher.discord_friends.join_request_received_title", "Join Request Received")
-			msg := lang.LocalizeKey(
-				"launcher.discord_friends.join_request_received_message",
-				"{{.Name}} has requested to join your game. Accept?",
-				map[string]any{"Name": senderName},
-			)
-
-			d := dialog.NewConfirm(
-				title,
-				msg,
-				func(accept bool) {
-					if !accept {
-						clonedInvite.Drop()
-						return
-					}
-					l.state.Core.DiscordService.SendActivityJoinRequestReply(&clonedInvite, func(err error) {
-						defer clonedInvite.Drop()
-						if err != nil {
-							fyne.Do(func() {
-								l.state.ShowErrorDialog(err)
-							})
-						}
-					})
-				},
-				l.state.Window,
-			)
-			d.SetDismissText(lang.LocalizeKey("launcher.discord_friends.join_request_reject", "Decline"))
-			d.SetConfirmText(lang.LocalizeKey("launcher.discord_friends.join_request_accept", "Accept"))
-			d.Show()
-		})
+		if l.onPendingJoinRequest != nil {
+			l.onPendingJoinRequest(clonedInvite, senderName)
+		} else {
+			clonedInvite.Drop()
+		}
 
 	case discordsdk.ActivityActionTypesJoin:
 		if l.markInviteMessageHandled(clonedInvite.MessageId()) {
 			clonedInvite.Drop()
 			return
 		}
-		senderID := clonedInvite.SenderId()
-		senderName := l.getDiscordUserName(senderID)
-		partyID := strings.TrimSpace(clonedInvite.PartyId())
-
-		if found, joinVC := l.state.Core.DiscordService.ConsumeSentJoinRequestWithVoiceForInvite(senderID, partyID); found {
-			decision := proximity.RoomDecisionDeclined
-			if joinVC {
-				decision = proximity.RoomDecisionAccepted
-			}
-			uicommon.Notify(
-				lang.LocalizeKey("notification.invite.title", "Game Invite Received"),
-				lang.LocalizeKey("notification.invite.message", "Received game invite."),
-			)
-
-			client := l.state.Core.DiscordService.Client()
-			if client != nil {
-				l.setPendingAcceptVoiceDecision(partyID, decision)
-				client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
-					defer clonedInvite.Drop()
-					if !result.Successful() || secret == "" {
-						l.clearPendingAcceptVoiceDecision(partyID)
-						return
-					}
-					l.handleJoinLinkWithVoiceDecision(secret, decision, false)
-				})
-			} else {
-				clonedInvite.Drop()
-			}
-			return
-		}
+		senderName := l.getDiscordUserName(clonedInvite.SenderId())
 
 		uicommon.Notify(
 			lang.LocalizeKey("notification.invite.title", "Game Invite Received"),
 			lang.LocalizeKey("notification.invite.message_from_user", "{{.Name}} has invited you to join their game.", map[string]any{"Name": senderName}),
 		)
 
-		fyne.Do(func() {
-			if l.state.ShowWindow != nil {
-				l.state.ShowWindow()
-			} else if l.state.Window != nil {
-				l.state.Window.Show()
-				l.state.Window.RequestFocus()
-			}
-
-			title := lang.LocalizeKey("launcher.discord_friends.invite_received_title", "Game Invite Received")
-			msgLabel := widget.NewLabel(lang.LocalizeKey(
-				"launcher.discord_friends.invite_received_message",
-				"{{.Name}} has invited you to join their game. Join?",
-				map[string]any{"Name": senderName},
-			))
-			msgLabel.Wrapping = fyne.TextWrapWord
-			joinVCCheck := widget.NewCheck(
-				lang.LocalizeKey("voice.join_prompt.checkbox", "Join proximity voice chat if enabled in this room"),
-				nil,
-			)
-			content := container.NewVBox(msgLabel, joinVCCheck)
-
-			d := dialog.NewCustomConfirm(
-				title,
-				lang.LocalizeKey("launcher.discord_friends.invite_accept", "Join"),
-				lang.LocalizeKey("launcher.discord_friends.invite_reject", "Decline"),
-				content,
-				func(accept bool) {
-					if !accept {
-						clonedInvite.Drop()
-						return
-					}
-					decision := proximity.RoomDecisionDeclined
-					if joinVCCheck.Checked {
-						decision = proximity.RoomDecisionAccepted
-					}
-					client := l.state.Core.DiscordService.Client()
-					if client != nil {
-						l.setPendingAcceptVoiceDecision(partyID, decision)
-						client.AcceptActivityInvite(&clonedInvite, func(result *discordsdk.ClientResult, secret string) {
-							defer clonedInvite.Drop()
-							if !result.Successful() || secret == "" {
-								l.clearPendingAcceptVoiceDecision(partyID)
-								return
-							}
-							l.handleJoinLinkWithVoiceDecision(secret, decision, false)
-						})
-					} else {
-						clonedInvite.Drop()
-					}
-				},
-				l.state.Window,
-			)
-			d.Show()
-		})
+		if l.onPendingInvite != nil {
+			l.onPendingInvite(clonedInvite, senderName)
+		} else {
+			clonedInvite.Drop()
+		}
 	default:
 		clonedInvite.Drop()
 	}
@@ -658,6 +494,7 @@ func (l *Launcher) init() {
 	}
 	l.state.OnGameExited = func(profileID uuid.UUID) {
 		l.state.Core.InvalidateCachedRoomShareAsync()
+		l.notifyRoomShareStateChanged()
 		fyne.Do(func() {
 			l.refreshProfileHighlights()
 			l.refreshRoomLinkUI(nil, false)
@@ -958,6 +795,7 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
 		l.syncRoomLinkActionButtons(false)
 		l.updateRoomLinkTrayVisibility()
+		l.notifyRoomShareStateChanged()
 		return
 	}
 	room, ok := l.state.Core.CurrentRoomInfo(info)
@@ -972,6 +810,7 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 		if hadShare {
 			l.state.Core.RefreshRichPresence()
 		}
+		l.notifyRoomShareStateChanged()
 		return
 	}
 
@@ -1028,6 +867,7 @@ func (l *Launcher) unpublishCurrentRoom() {
 	}
 	l.state.Core.SetSharedRoom(core.SharedRoomLink{})
 	l.state.Core.RefreshRichPresence()
+	l.notifyRoomShareStateChanged()
 
 	if err := l.state.Rest.DeleteSharedGame(cache.SessionID, cache.HostKey); err != nil {
 		slog.Warn("Failed to unpublish room link", "error", err, "session_id", cache.SessionID)
@@ -1109,6 +949,7 @@ func (l *Launcher) shareCurrentRoom(copyToClipboard bool) {
 		ExpiresAt: rs.ExpiresAt,
 	})
 	l.state.Core.RefreshRichPresence()
+	l.notifyRoomShareStateChanged()
 	fyne.Do(func() {
 		l.hostHasRoomLinkInfo = true
 		l.roomLinkEntry.SetText(rs.URL)
@@ -1170,649 +1011,136 @@ func (l *Launcher) isFriendInSameSession(friendID uint64) bool {
 	return l.state.Core.DiscordService.IsUserInSameSession(friendID, myLobbyHash, myShareURL)
 }
 
-var (
-	discordStatusOnlineColor  = color.NRGBA{R: 0x23, G: 0xA5, B: 0x5A, A: 0xFF}
-	discordStatusIdleColor    = color.NRGBA{R: 0xF0, G: 0xB2, B: 0x32, A: 0xFF}
-	discordStatusDndColor     = color.NRGBA{R: 0xF2, G: 0x3F, B: 0x43, A: 0xFF}
-	discordStatusOfflineColor = color.NRGBA{R: 0x80, G: 0x84, B: 0x8E, A: 0xFF}
-)
-
-func discordStatusColor(status discordsdk.StatusType) color.Color {
-	switch status {
-	case discordsdk.StatusTypeOnline:
-		return discordStatusOnlineColor
-	case discordsdk.StatusTypeIdle, discordsdk.StatusTypeStreaming:
-		return discordStatusIdleColor
-	case discordsdk.StatusTypeDnd:
-		return discordStatusDndColor
-	case discordsdk.StatusTypeOffline, discordsdk.StatusTypeInvisible:
-		return discordStatusOfflineColor
-	default:
-		return discordStatusOfflineColor
-	}
+// CanSendDiscordInvite reports whether the user can currently send Discord room invites.
+func (l *Launcher) CanSendDiscordInvite() bool {
+	return l.canSendDiscordInvite()
 }
 
-func discordStatusPriority(status discordsdk.StatusType, isPlayingModOfUs bool, canJoin bool, inSameSession bool) int {
-	if isPlayingModOfUs {
-		if inSameSession {
-			return 0
-		}
-		if canJoin {
-			return 1
-		}
-		return 2
-	}
-	switch status {
-	case discordsdk.StatusTypeOnline:
-		return 3
-	case discordsdk.StatusTypeIdle, discordsdk.StatusTypeStreaming:
-		return 4
-	case discordsdk.StatusTypeDnd:
-		return 5
-	case discordsdk.StatusTypeOffline, discordsdk.StatusTypeInvisible:
-		return 6
-	default:
-		return 7
-	}
+// IsFriendInSameSession reports whether friendID is already in the current room.
+func (l *Launcher) IsFriendInSameSession(friendID uint64) bool {
+	return l.isFriendInSameSession(friendID)
 }
 
-func (l *Launcher) showDiscordFriendsDialog() {
+// InSameRoomProximityUserIDs returns Discord user IDs currently sharing the proximity VC room.
+func (l *Launcher) InSameRoomProximityUserIDs() map[uint64]bool {
+	return l.inSameRoomProximityUserIDs()
+}
+
+// GetMyLobbyContext returns the current lobby hash and room share URL for relationship matching.
+func (l *Launcher) GetMyLobbyContext() (lobbyHash string, shareURL string) {
+	if l.state == nil || l.state.Core == nil {
+		return "", ""
+	}
+	if myLobby := l.state.Core.GetLobbyInfo(); myLobby != nil && myLobby.IsConnected && myLobby.LobbyCode != "" {
+		lobbyHash = discord.ComputeLobbyHashHex(myLobby.MatchMakerIp, myLobby.MatchMakerPort, myLobby.ServerIP, myLobby.ServerPort, myLobby.LobbyCode)
+	}
+	shareURL = strings.TrimSpace(l.state.Core.GetSharedRoom().URL)
+	return lobbyHash, shareURL
+}
+
+// AcceptPendingActivityInvite takes ownership of invite, accepts it via Discord SDK,
+// and forwards the resolved join secret to the standard join/VC prompt flow.
+func (l *Launcher) AcceptPendingActivityInvite(invite *discordsdk.ActivityInvite) {
+	if invite == nil {
+		return
+	}
 	if l.state == nil || l.state.Core == nil || l.state.Core.DiscordService == nil {
-		l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("settings.discord_unavailable", "Discord is unavailable.")))
+		invite.Drop()
+		return
+	}
+	client := l.state.Core.DiscordService.Client()
+	if client == nil {
+		invite.Drop()
+		return
+	}
+	client.AcceptActivityInvite(invite, func(result *discordsdk.ClientResult, secret string) {
+		defer invite.Drop()
+		if result == nil || !result.Successful() || secret == "" {
+			return
+		}
+		l.handleJoinLinkWithVoiceDecision(secret, proximity.RoomDecisionUndecided, false)
+	})
+}
+
+// AcceptPendingJoinRequest takes ownership of invite and sends approval via Discord SDK.
+func (l *Launcher) AcceptPendingJoinRequest(invite *discordsdk.ActivityInvite) {
+	if invite == nil {
+		return
+	}
+	if l.state == nil || l.state.Core == nil || l.state.Core.DiscordService == nil {
+		invite.Drop()
+		return
+	}
+	l.state.Core.DiscordService.SendActivityJoinRequestReply(invite, func(err error) {
+		defer invite.Drop()
+		if err != nil {
+			fyne.Do(func() {
+				l.state.ShowErrorDialog(err)
+			})
+		}
+	})
+}
+
+// SendRoomInviteToFriend invites a friend to the currently shared room over Discord.
+func (l *Launcher) SendRoomInviteToFriend(userID uint64, displayName string, onDone func(error)) {
+	if !l.canSendDiscordInvite() {
+		l.state.ShowInfoDialog(
+			lang.LocalizeKey("launcher.discord_friends.invite_unavailable_title", "Invite Unavailable"),
+			lang.LocalizeKey("launcher.discord_friends.invite_unavailable_message", "Invites are available only while sharing a room."),
+		)
+		if onDone != nil {
+			onDone(errors.New("invite unavailable"))
+		}
+		return
+	}
+	if l.isFriendInSameSession(userID) {
+		if onDone != nil {
+			onDone(errors.New("already in same room"))
+		}
 		return
 	}
 	ds := l.state.Core.DiscordService
-	if ds.IsSigningIn() {
-		l.state.ShowInfoDialog(
-			lang.LocalizeKey("settings.discord_login_in_progress_title", "Login In Progress"),
-			lang.LocalizeKey("settings.discord_login_in_progress_message", "Discord login is already in progress."),
-		)
-		return
-	}
-	if !ds.IsLoggedIn() {
-		uicommon.StartDiscordAccountLinking(l.state, l.showDiscordFriendsDialog)
-		return
-	}
-
-	if !ds.IsReady() {
-		progress := widget.NewProgressBarInfinite()
-		d := dialog.NewCustomWithoutButtons(
-			lang.LocalizeKey("settings.discord_login_in_progress_title", "Login in progress"),
-			container.NewVBox(widget.NewLabel(lang.LocalizeKey("settings.discord_login_in_progress_message", "Login in progress...")), progress),
-			l.state.Window,
-		)
-		d.Show()
-		go func() {
-			ds.WaitReady()
-			fyne.Do(func() {
-				d.Hide()
-				l.showDiscordFriendsDialog()
-			})
-		}()
-		return
-	}
-
-	const friendAvatarSize = float32(44)
-	const friendStatusSize = float32(13)
-
-	var d *dialog.CustomDialog
-	var refreshSeq uint64
-	var dialogClosed bool
-
-	friendsBox := container.NewVBox()
-	friendsScroll := container.NewVScroll(friendsBox)
-	friendsEmpty := widget.NewLabel(lang.LocalizeKey("launcher.discord_friends.empty", "No friends found."))
-	friendsEmpty.Alignment = fyne.TextAlignCenter
-	friendsEmpty.Hide()
-	loading := widget.NewProgressBarInfinite()
-	loading.Hide()
-
-	requestsBox := container.NewVBox()
-	requestsScroll := container.NewVScroll(requestsBox)
-	requestsEmpty := widget.NewLabel(lang.LocalizeKey("launcher.discord_friends.requests_empty", "No pending friend requests."))
-	requestsEmpty.Alignment = fyne.TextAlignCenter
-	requestsEmpty.Hide()
-
-	blockedBox := container.NewVBox()
-	blockedScroll := container.NewVScroll(blockedBox)
-	blockedEmpty := widget.NewLabel(lang.LocalizeKey("launcher.discord_friends.blocked_empty", "No blocked users."))
-	blockedEmpty.Alignment = fyne.TextAlignCenter
-	blockedEmpty.Hide()
-
-	searchBar := widget.NewEntry()
-	searchBar.SetPlaceHolder(lang.LocalizeKey("launcher.discord_friends.search_placeholder", "Search by name..."))
-
-	buildAvatar := func(entry discord.RelationshipEntry) fyne.CanvasObject {
-		avatarBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-		avatarBg.CornerRadius = 6
-		avatarBg.SetMinSize(fyne.NewSquareSize(friendAvatarSize))
-		avatar := canvas.NewImageFromImage(placeholderProfileIcon(int(friendAvatarSize)))
-		avatar.CornerRadius = 8
-		avatar.SetMinSize(fyne.NewSquareSize(friendAvatarSize))
-		avatar.FillMode = canvas.ImageFillContain
-		status := canvas.NewCircle(discordStatusColor(entry.Status))
-		status.StrokeColor = theme.Color(theme.ColorNameBackground)
-		status.StrokeWidth = 2
-		l.refreshDiscordFriendAvatarCanvas(avatar, entry.UserID, int(friendAvatarSize))
-		l.ensureDiscordFriendAvatarLoaded(entry.UserID, entry.AvatarURL, func() {
-			l.refreshDiscordFriendAvatarCanvas(avatar, entry.UserID, int(friendAvatarSize))
-		})
-		return container.New(&discordFriendAvatarLayout{
-			statusSize: friendStatusSize,
-			inset:      2,
-		}, avatarBg, avatar, status)
-	}
-
-	buildSectionHeader := func(title string, count int) fyne.CanvasObject {
-		lbl := uitheme.NewSecondaryLabelWithStyle(fmt.Sprintf("%s (%d)", title, count), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-		return container.NewVBox(widget.NewSeparator(), lbl)
-	}
-
-	wrapCard := func(content fyne.CanvasObject) fyne.CanvasObject {
-		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
-		bg.StrokeWidth = 1
-		bg.CornerRadius = theme.InputRadiusSize()
-		return container.NewStack(bg, container.NewPadded(content))
-	}
-
-	var refreshAll func()
-	var inviteHint *widget.Label
-
-	buildFriendItem := func(entry discord.RelationshipEntry, showDiscordBadge bool) fyne.CanvasObject {
-		avatarContainer := buildAvatar(entry)
-		name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-		name.Wrapping = fyne.TextWrapOff
-		name.Truncation = fyne.TextTruncateEllipsis
-		var nameRow fyne.CanvasObject = name
-		if showDiscordBadge {
-			nameRow = container.NewBorder(nil, nil, nil, uicommon.NewDiscordBadgeIcon(16), name)
-		}
-		textItems := []fyne.CanvasObject{nameRow}
-		if entry.PlayingModOfUs && entry.ActivityDetails != "" {
-			details := uitheme.NewSecondaryLabel(entry.ActivityDetails)
-			details.Wrapping = fyne.TextWrapOff
-			details.Truncation = fyne.TextTruncateEllipsis
-			textItems = append(textItems, details)
-		}
-
-		var actionButtons []fyne.CanvasObject
-		if entry.InSameSession {
-			inSameSessionButton := widget.NewButtonWithIcon(
-				lang.LocalizeKey("launcher.discord_friends.in_same_session", "In Same Room"),
-				theme.ConfirmIcon(),
-				nil,
-			)
-			inSameSessionButton.Disable()
-			actionButtons = append(actionButtons, inSameSessionButton)
-		} else {
-			if entry.CanJoin {
-				joinButton := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.join", "Join"), theme.LoginIcon(), nil)
-				joinButton.Importance = widget.HighImportance
-				friendID := entry.UserID
-				friendName := entry.DisplayName
-				friendPartyID := entry.PartyID
-				joinButton.OnTapped = func() {
-					msgLabel := widget.NewLabel(lang.LocalizeKey(
-						"launcher.discord_friends.join_request_confirm_message",
-						"Send a request to join {{.Name}}'s room?",
-						map[string]any{"Name": friendName},
-					))
-					msgLabel.Wrapping = fyne.TextWrapWord
-					joinVCCheck := widget.NewCheck(
-						lang.LocalizeKey("voice.join_prompt.checkbox", "Join proximity voice chat if enabled in this room"),
-						nil,
-					)
-					content := container.NewVBox(msgLabel, joinVCCheck)
-					d := dialog.NewCustomConfirm(
-						lang.LocalizeKey("launcher.discord_friends.join_request_confirm_title", "Send Join Request"),
-						lang.LocalizeKey("launcher.discord_friends.join_request_send", "Send Request"),
-						lang.LocalizeKey("common.cancel", "Cancel"),
-						content,
-						func(send bool) {
-							if !send {
-								return
-							}
-							ds.SendActivityJoinRequestWithVoiceAndParty(friendID, friendPartyID, joinVCCheck.Checked, func(err error) {
-								fyne.Do(func() {
-									if err != nil {
-										l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.join_request_failed_title", "Failed to Send Join Request")))
-										if !dialogClosed {
-											refreshAll()
-										}
-									} else {
-										l.state.ShowInfoDialog(
-											lang.LocalizeKey("launcher.discord_friends.join_request_sent_title", "Join Request Sent"),
-											lang.LocalizeKey("launcher.discord_friends.join_request_sent_message", "Sent join request to {{.Name}}.", map[string]any{"Name": friendName}),
-										)
-									}
-								})
-							})
-						},
-						l.state.Window,
-					)
-					d.Show()
-				}
-				actionButtons = append(actionButtons, joinButton)
-			}
-
-			inviteButton := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.invite", "Invite"), theme.MailSendIcon(), nil)
-			inviteButton.Importance = widget.LowImportance
-			if l.canSendDiscordInvite() {
-				inviteButton.Enable()
-			} else {
-				inviteButton.Disable()
-			}
-			friendID := entry.UserID
-			friendName := entry.DisplayName
-			inviteButton.OnTapped = func() {
-				if !l.canSendDiscordInvite() {
-					l.state.ShowInfoDialog(
-						lang.LocalizeKey("launcher.discord_friends.invite_unavailable_title", "Invite Unavailable"),
-						lang.LocalizeKey("launcher.discord_friends.invite_unavailable_message", "Invites are available only while sharing a room."),
-					)
-					if !dialogClosed {
-						refreshAll()
-					}
-					return
-				}
-				if l.isFriendInSameSession(friendID) {
-					if !dialogClosed {
-						refreshAll()
-					}
-					return
-				}
-				ds.SendInviteWithCallback(friendID, l.state.Core.GetSharedRoom().URL, func(err error) {
-					fyne.Do(func() {
-						if err != nil {
-							l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.invite_failed", "Failed to send invite.")))
-						} else {
-							uicommon.Notify(
-								lang.LocalizeKey("launcher.discord_friends.invite_sent_title", "Invite Sent"),
-								lang.LocalizeKey("launcher.discord_friends.invite_sent_message", "Sent room invite to {{.Name}}.", map[string]any{"Name": friendName}),
-							)
-						}
-					})
-				})
-			}
-			actionButtons = append(actionButtons, inviteButton)
-		}
-
-		var moreBtn *widget.Button
-		moreBtn = widget.NewButtonWithIcon("", theme.MoreVerticalIcon(), func() {
-			friendID := entry.UserID
-			friendName := entry.DisplayName
-			removeItem := fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.remove", "Remove Friend"), func() {
-				dialog.ShowConfirm(
-					lang.LocalizeKey("launcher.discord_friends.remove_confirm_title", "Remove Friend"),
-					lang.LocalizeKey("launcher.discord_friends.remove_confirm_message", "Remove {{.Name}} from your friends list?", map[string]any{"Name": friendName}),
-					func(confirm bool) {
-						if !confirm {
-							return
-						}
-						ds.RemoveFriend(friendID, func(err error) {
-							fyne.Do(func() {
-								if err != nil {
-									l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.remove_failed", "Failed to remove friend.")))
-									return
-								}
-								refreshAll()
-							})
-						})
-					},
-					l.state.Window,
-				)
-			})
-			blockItem := fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.block", "Block"), func() {
-				dialog.ShowConfirm(
-					lang.LocalizeKey("launcher.discord_friends.block_confirm_title", "Block User"),
-					lang.LocalizeKey("launcher.discord_friends.block_confirm_message", "Block {{.Name}}? This removes any friendship and mutes each other in voice chat.", map[string]any{"Name": friendName}),
-					func(confirm bool) {
-						if !confirm {
-							return
-						}
-						ds.BlockUser(friendID, func(err error) {
-							fyne.Do(func() {
-								if err != nil {
-									l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.block_failed", "Failed to block user.")))
-									return
-								}
-								refreshAll()
-							})
-						})
-					},
-					l.state.Window,
-				)
-			})
-			menu := fyne.NewMenu("", removeItem, blockItem)
-			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(moreBtn)
-			pos.Y += moreBtn.Size().Height
-			widget.ShowPopUpMenuAtPosition(menu, l.state.Window.Canvas(), pos)
-		})
-		moreBtn.Importance = widget.LowImportance
-		actionButtons = append(actionButtons, moreBtn)
-
-		rightContainer := container.NewHBox(actionButtons...)
-		itemContent := container.NewBorder(nil, nil, avatarContainer, rightContainer, container.NewPadded(container.NewVBox(textItems...)))
-		return wrapCard(itemContent)
-	}
-
-	buildRequestItem := func(entry discord.RelationshipEntry, incoming bool) fyne.CanvasObject {
-		avatarContainer := buildAvatar(entry)
-		name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-		name.Wrapping = fyne.TextWrapOff
-		name.Truncation = fyne.TextTruncateEllipsis
-
-		var actions []fyne.CanvasObject
-		uid := entry.UserID
-		if incoming {
-			acceptBtn := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.action.accept", "Accept"), theme.ConfirmIcon(), func() {
-				ds.AcceptFriendRequest(uid, func(err error) {
-					fyne.Do(func() {
-						if err != nil {
-							l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
-							return
-						}
-						refreshAll()
-					})
-				})
-			})
-			acceptBtn.Importance = widget.HighImportance
-			rejectBtn := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.action.reject", "Reject"), theme.CancelIcon(), func() {
-				ds.RejectFriendRequest(uid, func(err error) {
-					fyne.Do(func() {
-						if err != nil {
-							l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
-							return
-						}
-						refreshAll()
-					})
-				})
-			})
-			actions = append(actions, acceptBtn, rejectBtn)
-		} else {
-			cancelBtn := widget.NewButton(lang.LocalizeKey("common.cancel", "Cancel"), func() {
-				ds.CancelFriendRequest(uid, func(err error) {
-					fyne.Do(func() {
-						if err != nil {
-							l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
-							return
-						}
-						refreshAll()
-					})
-				})
-			})
-			actions = append(actions, cancelBtn)
-		}
-		return wrapCard(container.NewBorder(nil, nil, avatarContainer, container.NewHBox(actions...), container.NewPadded(name)))
-	}
-
-	buildBlockedItem := func(entry discord.RelationshipEntry) fyne.CanvasObject {
-		avatarContainer := buildAvatar(entry)
-		name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-		name.Wrapping = fyne.TextWrapOff
-		name.Truncation = fyne.TextTruncateEllipsis
-		uid := entry.UserID
-		friendName := entry.DisplayName
-		unblockBtn := widget.NewButton(lang.LocalizeKey("launcher.discord_friends.action.unblock", "Unblock"), func() {
-			dialog.ShowConfirm(
-				lang.LocalizeKey("launcher.discord_friends.unblock_confirm_title", "Unblock User"),
-				lang.LocalizeKey("launcher.discord_friends.unblock_confirm_message", "Unblock {{.Name}}?", map[string]any{"Name": friendName}),
-				func(confirm bool) {
-					if !confirm {
-						return
-					}
-					ds.UnblockUser(uid, func(err error) {
-						fyne.Do(func() {
-							if err != nil {
-								l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.unblock_failed", "Failed to unblock user.")))
-								return
-							}
-							refreshAll()
-						})
-					})
-				},
-				l.state.Window,
-			)
-		})
-		return wrapCard(container.NewBorder(nil, nil, avatarContainer, unblockBtn, container.NewPadded(name)))
-	}
-
-	sortEntries := func(entries []discord.RelationshipEntry) {
-		sort.Slice(entries, func(i, j int) bool {
-			pI := discordStatusPriority(entries[i].Status, entries[i].PlayingModOfUs, entries[i].CanJoin, entries[i].InSameSession)
-			pJ := discordStatusPriority(entries[j].Status, entries[j].PlayingModOfUs, entries[j].CanJoin, entries[j].InSameSession)
-			if pI != pJ {
-				return pI < pJ
-			}
-			return strings.ToLower(entries[i].DisplayName) < strings.ToLower(entries[j].DisplayName)
-		})
-	}
-
-	refreshAll = func() {
-		if dialogClosed {
-			return
-		}
-		refreshSeq++
-		mySeq := refreshSeq
-		query := strings.ToLower(strings.TrimSpace(searchBar.Text))
-		loading.Show()
-		go func() {
-			myLobby := l.state.Core.GetLobbyInfo()
-			var myLobbyHash string
-			if myLobby != nil && myLobby.IsConnected && myLobby.LobbyCode != "" {
-				myLobbyHash = discord.ComputeLobbyHashHex(myLobby.MatchMakerIp, myLobby.MatchMakerPort, myLobby.ServerIP, myLobby.ServerPort, myLobby.LobbyCode)
-			}
-			myShareURL := strings.TrimSpace(l.state.Core.GetSharedRoom().URL)
-			proxUsers := l.inSameRoomProximityUserIDs()
-			snap, err := ds.GetRelationshipsSnapshot(myLobbyHash, myShareURL)
-			fyne.Do(func() {
-				if dialogClosed || mySeq != refreshSeq {
-					return
-				}
-				loading.Hide()
-				if err != nil {
-					if !errors.Is(err, discord.ErrNotLoggedIn) {
-						l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.load_failed", "Failed to load Discord friends.")))
-					}
-					return
-				}
-				if inviteHint != nil {
-					if l.canSendDiscordInvite() {
-						inviteHint.Hide()
-					} else {
-						inviteHint.Show()
-					}
-				}
-
-				// Tab 1: Friends (sectioned per Unified Friends List guidelines)
-				var playing, onlineElsewhere, offline []discord.RelationshipEntry
-				for _, f := range snap.Friends {
-					if proxUsers[f.UserID] {
-						f.InSameSession = true
-						f.CanJoin = false
-					}
-					if query != "" && !strings.Contains(strings.ToLower(f.DisplayName), query) && !strings.Contains(strings.ToLower(f.Username), query) {
-						continue
-					}
-					switch {
-					case f.PlayingModOfUs:
-						playing = append(playing, f)
-					case f.Status != discordsdk.StatusTypeOffline && f.Status != discordsdk.StatusTypeInvisible:
-						onlineElsewhere = append(onlineElsewhere, f)
-					default:
-						offline = append(offline, f)
-					}
-				}
-				sortEntries(playing)
-				sortEntries(onlineElsewhere)
-				sortEntries(offline)
-
-				friendsBox.Objects = nil
-				if len(playing) > 0 {
-					friendsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_playing", "Online — Mod of Us"), len(playing)))
-					for _, e := range playing {
-						friendsBox.Add(buildFriendItem(e, false))
-					}
-				}
-				if len(onlineElsewhere) > 0 {
-					friendsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_elsewhere", "Online — Elsewhere"), len(onlineElsewhere)))
-					for _, e := range onlineElsewhere {
-						friendsBox.Add(buildFriendItem(e, e.IsDiscordFriend))
-					}
-				}
-				if len(offline) > 0 {
-					friendsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_offline", "Offline"), len(offline)))
-					for _, e := range offline {
-						friendsBox.Add(buildFriendItem(e, false))
-					}
-				}
-				if len(friendsBox.Objects) == 0 {
-					friendsEmpty.Show()
-				} else {
-					friendsEmpty.Hide()
-				}
-				friendsBox.Refresh()
-				friendsScroll.Refresh()
-
-				// Tab 2: Friend Requests
-				requestsBox.Objects = nil
-				if len(snap.Incoming) > 0 {
-					requestsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_incoming", "Incoming Requests"), len(snap.Incoming)))
-					for _, e := range snap.Incoming {
-						requestsBox.Add(buildRequestItem(e, true))
-					}
-				}
-				if len(snap.Outgoing) > 0 {
-					requestsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_outgoing", "Outgoing Requests"), len(snap.Outgoing)))
-					for _, e := range snap.Outgoing {
-						requestsBox.Add(buildRequestItem(e, false))
-					}
-				}
-				if len(requestsBox.Objects) == 0 {
-					requestsEmpty.Show()
-				} else {
-					requestsEmpty.Hide()
-				}
-				requestsBox.Refresh()
-				requestsScroll.Refresh()
-
-				// Tab 3: Blocked Users
-				blockedBox.Objects = nil
-				for _, e := range snap.Blocked {
-					blockedBox.Add(buildBlockedItem(e))
-				}
-				if len(blockedBox.Objects) == 0 {
-					blockedEmpty.Show()
-				} else {
-					blockedEmpty.Hide()
-				}
-				blockedBox.Refresh()
-				blockedScroll.Refresh()
-			})
-		}()
-	}
-
-	searchBar.OnChanged = func(_ string) {
-		refreshAll()
-	}
-
-	canInvite := l.canSendDiscordInvite()
-	inviteHint = widget.NewLabelWithStyle(
-		lang.LocalizeKey("launcher.discord_friends.invite_unavailable_message", "Invites are available only while sharing a room."),
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
-	inviteHint.Wrapping = fyne.TextWrapWord
-	if canInvite {
-		inviteHint.Hide()
-	}
-
-	addFriendEntry := widget.NewEntry()
-	addFriendEntry.SetPlaceHolder(lang.LocalizeKey("launcher.discord_friends.add_placeholder", "Enter Discord username..."))
-	addFriendBtn := widget.NewButtonWithIcon(lang.LocalizeKey("launcher.discord_friends.action.add", "Send Request"), theme.ContentAddIcon(), func() {
-		username := strings.TrimSpace(addFriendEntry.Text)
-		if username == "" {
-			return
-		}
-		ds.SendFriendRequest(username, func(code int32, err error) {
-			fyne.Do(func() {
-				if err != nil {
-					var msg string
-					switch code {
-					case 80004:
-						msg = lang.LocalizeKey("launcher.discord_friends.error.user_not_found", "No Discord user found with that username.")
-					case 80003:
-						msg = lang.LocalizeKey("launcher.discord_friends.error.self_request", "You cannot send a friend request to yourself.")
-					case 80007:
-						msg = lang.LocalizeKey("launcher.discord_friends.error.already_friends", "You are already friends with this user.")
-					case 30002:
-						msg = lang.LocalizeKey("launcher.discord_friends.error.limit_reached", "Maximum number of friends reached.")
-					case 80002:
-						msg = lang.LocalizeKey("launcher.discord_friends.error.cannot_add", "Cannot send a friend request to this account.")
-					default:
-						// Intentionally generic (covers code 80001 without revealing block status).
-						msg = lang.LocalizeKey("launcher.discord_friends.error.request_failed", "Failed to send friend request.")
-					}
-					l.state.ShowErrorDialog(errors.New(msg))
-					return
-				}
-				addFriendEntry.SetText("")
-				l.state.ShowInfoDialog(
-					lang.LocalizeKey("launcher.discord_friends.request_sent_title", "Friend Request Sent"),
-					lang.LocalizeKey("launcher.discord_friends.request_sent_message", "Sent a friend request to {{.Name}}.", map[string]any{"Name": username}),
-				)
-				refreshAll()
-			})
-		})
-	})
-	addFriendRow := container.NewBorder(nil, nil, nil, addFriendBtn, addFriendEntry)
-
-	friendsTab := container.NewBorder(
-		container.NewVBox(inviteHint, searchBar, loading),
-		nil, nil, nil,
-		container.NewStack(friendsScroll, container.NewCenter(friendsEmpty)),
-	)
-	requestsTab := container.NewBorder(
-		container.NewPadded(addFriendRow),
-		nil, nil, nil,
-		container.NewStack(requestsScroll, container.NewCenter(requestsEmpty)),
-	)
-	blockedTab := container.NewStack(blockedScroll, container.NewCenter(blockedEmpty))
-
-	tabs := container.NewAppTabs(
-		container.NewTabItem(lang.LocalizeKey("launcher.discord_friends.tab_friends", "Friends"), friendsTab),
-		container.NewTabItem(lang.LocalizeKey("launcher.discord_friends.tab_requests", "Requests"), requestsTab),
-		container.NewTabItem(lang.LocalizeKey("launcher.discord_friends.tab_blocked", "Blocked"), blockedTab),
-	)
-
-	d = dialog.NewCustom(
-		lang.LocalizeKey("launcher.discord_friends.title", "Discord Friends"),
-		lang.LocalizeKey("common.close", "Close"),
-		tabs,
-		l.state.Window,
-	)
-
-	callbackID := ds.AddRelationshipChangedCallback(func(_ []discordsdk.UserHandle) {
-		fyne.Do(refreshAll)
-	})
-	logoutCbID := ds.AddLogoutCallback(func() {
+	ds.SendInviteWithCallback(userID, l.state.Core.GetSharedRoom().URL, func(err error) {
 		fyne.Do(func() {
-			if !dialogClosed {
-				dialogClosed = true
-				d.Hide()
+			if err != nil {
+				l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.invite_failed", "Failed to send invite.")))
+			} else {
+				uicommon.Notify(
+					lang.LocalizeKey("launcher.discord_friends.invite_sent_title", "Invite Sent"),
+					lang.LocalizeKey("launcher.discord_friends.invite_sent_message", "Sent room invite to {{.Name}}.", map[string]any{"Name": displayName}),
+				)
+			}
+			if onDone != nil {
+				onDone(err)
 			}
 		})
 	})
-	d.SetOnClosed(func() {
-		dialogClosed = true
-		ds.RemoveRelationshipChangedCallback(callbackID)
-		ds.RemoveLogoutCallback(logoutCbID)
-	})
+}
 
-	refreshAll()
-	d.Resize(fyne.NewSize(520, 600))
-	d.Show()
+// SendJoinRequestToFriend sends a Discord activity join request to a friend.
+func (l *Launcher) SendJoinRequestToFriend(userID uint64, displayName string, onDone func(error)) {
+	if l.state == nil || l.state.Core == nil || l.state.Core.DiscordService == nil {
+		if onDone != nil {
+			onDone(discord.ErrNotLoggedIn)
+		}
+		return
+	}
+	ds := l.state.Core.DiscordService
+	ds.SendActivityJoinRequest(userID, func(err error) {
+		fyne.Do(func() {
+			if err != nil {
+				l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.join_request_failed_title", "Failed to Send Join Request")))
+			} else {
+				uicommon.Notify(
+					lang.LocalizeKey("launcher.discord_friends.join_request_sent_title", "Join Request Sent"),
+					lang.LocalizeKey("launcher.discord_friends.join_request_sent_message", "Sent join request to {{.Name}}.", map[string]any{"Name": displayName}),
+				)
+			}
+			if onDone != nil {
+				onDone(err)
+			}
+		})
+	})
 }
 
 func (l *Launcher) shareProfile(prof profile.Profile) {
@@ -2279,24 +1607,6 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 				}
 			}
 
-			if joinInfo != nil {
-				lobbyHash := discord.ComputeLobbyHashHex(joinInfo.MatchMakerIp, int(joinInfo.MatchMakerPort), joinInfo.ServerIP, int(joinInfo.ServerPort), joinInfo.LobbyCode)
-				if presetDecision != proximity.RoomDecisionUndecided {
-					_ = l.consumePendingAcceptVoiceDecision(lobbyHash)
-				} else if allowDiscordFallback {
-					presetDecision = l.consumePendingAcceptVoiceDecision(lobbyHash)
-					if presetDecision == proximity.RoomDecisionUndecided && l.state != nil && l.state.Core != nil && l.state.Core.DiscordService != nil {
-						if found, joinVC := l.state.Core.DiscordService.ConsumeSentJoinRequestWithVoiceByLobbyHash(lobbyHash); found {
-							if joinVC {
-								presetDecision = proximity.RoomDecisionAccepted
-							} else {
-								presetDecision = proximity.RoomDecisionDeclined
-							}
-						}
-					}
-				}
-			}
-
 			if presetDecision != proximity.RoomDecisionUndecided {
 				proceedJoin(presetDecision)
 				return
@@ -2655,48 +1965,6 @@ func (l *launcherListItemLayout) MinSize(objects []fyne.CanvasObject) fyne.Size 
 	return fyne.NewSize(width, height)
 }
 
-type discordFriendAvatarLayout struct {
-	statusSize float32
-	inset      float32
-}
-
-func (l *discordFriendAvatarLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
-	if len(objects) < 3 {
-		return
-	}
-	bg := objects[0]
-	avatar := objects[1]
-	status := objects[2]
-
-	bg.Resize(size)
-	bg.Move(fyne.NewPos(0, 0))
-	avatar.Resize(size)
-	avatar.Move(fyne.NewPos(0, 0))
-
-	statusSize := l.statusSize
-	if statusSize <= 0 {
-		statusSize = min(size.Width, size.Height)
-	}
-	if statusSize > size.Width {
-		statusSize = size.Width
-	}
-	if statusSize > size.Height {
-		statusSize = size.Height
-	}
-	status.Resize(fyne.NewSquareSize(statusSize))
-	status.Move(fyne.NewPos(
-		size.Width-statusSize-l.inset,
-		size.Height-statusSize-l.inset,
-	))
-}
-
-func (l *discordFriendAvatarLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
-	if len(objects) == 0 {
-		return fyne.NewSize(0, 0)
-	}
-	return objects[0].MinSize()
-}
-
 func (l *Launcher) setupProfileGrid() {
 	l.profileGrid = container.New(&launcherProfileGridLayout{
 		cardSize: fyne.NewSize(launcherGridCardWidth, launcherGridCardHeight),
@@ -2907,7 +2175,7 @@ func (l *Launcher) Tab() (*container.TabItem, error) {
 			nil,
 			nil,
 			container.NewHBox(l.toggleViewButton, l.sortOrderButton, l.sortSelect),
-			container.NewHBox(l.createProfileButton, l.importProfileButton, l.inviteFriendsButton),
+			container.NewHBox(l.createProfileButton, l.importProfileButton),
 		)),
 	)
 
@@ -4304,73 +3572,6 @@ func (l *Launcher) ensureModThumbnailLoaded(modID string, onLoaded func()) {
 			fyne.Do(onLoaded)
 		}
 	}(modID)
-}
-
-func (l *Launcher) discordFriendAvatarImage(userID uint64, fallbackSize int) image.Image {
-	l.friendAvatarMu.Lock()
-	img := l.friendAvatarCache[userID]
-	l.friendAvatarMu.Unlock()
-	if img == nil {
-		return placeholderProfileIcon(fallbackSize)
-	}
-	return img
-}
-
-func (l *Launcher) refreshDiscordFriendAvatarCanvas(target *canvas.Image, userID uint64, fallbackSize int) {
-	target.Image = l.discordFriendAvatarImage(userID, fallbackSize)
-	target.SetMinSize(fyne.NewSquareSize(float32(fallbackSize)))
-	target.Refresh()
-}
-
-func (l *Launcher) ensureDiscordFriendAvatarLoaded(userID uint64, avatarURL string, onLoaded func()) {
-	if userID == 0 {
-		return
-	}
-	if strings.TrimSpace(avatarURL) == "" {
-		l.friendAvatarMu.Lock()
-		l.friendAvatarFetched[userID] = true
-		l.friendAvatarMu.Unlock()
-		return
-	}
-	l.friendAvatarMu.Lock()
-	if l.friendAvatarFetched[userID] || l.friendAvatarLoading[userID] {
-		l.friendAvatarMu.Unlock()
-		return
-	}
-	l.friendAvatarLoading[userID] = true
-	l.friendAvatarMu.Unlock()
-
-	go func(targetUserID uint64, targetURL string) {
-		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Get(targetURL)
-		var decoded image.Image
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				err = fmt.Errorf("unexpected status %d", resp.StatusCode)
-			} else {
-				decoded, _, err = image.Decode(resp.Body)
-				if err == nil {
-					decoded = centerCropSquare(decoded)
-				}
-			}
-		}
-		if err != nil {
-			slog.Debug("Failed to load Discord avatar", "userID", targetUserID, "error", err)
-		}
-
-		l.friendAvatarMu.Lock()
-		delete(l.friendAvatarLoading, targetUserID)
-		l.friendAvatarFetched[targetUserID] = true
-		if decoded != nil {
-			l.friendAvatarCache[targetUserID] = decoded
-		}
-		l.friendAvatarMu.Unlock()
-
-		if onLoaded != nil {
-			fyne.Do(onLoaded)
-		}
-	}(userID, avatarURL)
 }
 
 func (l *Launcher) newModDetailsDialog(mod *modmgr.Mod, onSelect func(modmgr.ModVersion)) *dialog.CustomDialog {

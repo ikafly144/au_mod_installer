@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"time"
 
 	"fyne.io/fyne/v2/lang"
 	discord "github.com/ikafly144/discord_social_sdk"
@@ -205,131 +204,19 @@ func (s *DiscordService) SendInviteWithCallback(userId uint64, inviteUrl string,
 	})
 }
 
-const joinRequestTTL = 10 * time.Minute
-
-func (s *DiscordService) RecordSentJoinRequest(userId uint64) {
-	s.RecordSentJoinRequestWithVoice(userId, false)
-}
-
-func (s *DiscordService) RecordSentJoinRequestWithVoice(userId uint64, joinVC bool) {
-	s.RecordSentJoinRequestWithVoiceAndParty(userId, "", joinVC)
-}
-
-func (s *DiscordService) RecordSentJoinRequestWithVoiceAndParty(userId uint64, partyID string, joinVC bool) {
-	s.sentJoinRequestsMu.Lock()
-	defer s.sentJoinRequestsMu.Unlock()
-	if s.sentJoinRequests == nil {
-		s.sentJoinRequests = make(map[uint64]sentJoinRequestRecord)
-	}
-	s.sentJoinRequests[userId] = sentJoinRequestRecord{
-		sentAt:  time.Now(),
-		joinVC:  joinVC,
-		partyID: strings.TrimSpace(partyID),
-	}
-}
-
-func (s *DiscordService) RemoveSentJoinRequest(userId uint64) {
-	s.sentJoinRequestsMu.Lock()
-	defer s.sentJoinRequestsMu.Unlock()
-	delete(s.sentJoinRequests, userId)
-}
-
-func (s *DiscordService) ConsumeSentJoinRequest(userId uint64) bool {
-	ok, _ := s.ConsumeSentJoinRequestWithVoice(userId)
-	return ok
-}
-
-func (s *DiscordService) ConsumeSentJoinRequestWithVoice(userId uint64) (bool, bool) {
-	return s.ConsumeSentJoinRequestWithVoiceForInvite(userId, "")
-}
-
-func (s *DiscordService) ConsumeSentJoinRequestWithVoiceForInvite(senderID uint64, partyID string) (bool, bool) {
-	s.sentJoinRequestsMu.Lock()
-	defer s.sentJoinRequestsMu.Unlock()
-	if s.sentJoinRequests == nil {
-		return false, false
-	}
-	now := time.Now()
-	for id, rec := range s.sentJoinRequests {
-		if now.Sub(rec.sentAt) > joinRequestTTL {
-			delete(s.sentJoinRequests, id)
-		}
-	}
-	trimmedParty := strings.TrimSpace(partyID)
-	if rec, ok := s.sentJoinRequests[senderID]; ok {
-		if rec.partyID == "" || trimmedParty == "" || rec.partyID == trimmedParty {
-			delete(s.sentJoinRequests, senderID)
-			return true, rec.joinVC
-		}
-	}
-	if trimmedParty == "" {
-		return false, false
-	}
-	var matchedID uint64
-	var matchedRec sentJoinRequestRecord
-	matched := false
-	for id, rec := range s.sentJoinRequests {
-		if rec.partyID == trimmedParty && (!matched || rec.sentAt.After(matchedRec.sentAt)) {
-			matchedID = id
-			matchedRec = rec
-			matched = true
-		}
-	}
-	if !matched {
-		return false, false
-	}
-	delete(s.sentJoinRequests, matchedID)
-	return true, matchedRec.joinVC
-}
-
-func (s *DiscordService) ConsumeSentJoinRequestWithVoiceByLobbyHash(lobbyHash string) (bool, bool) {
-	targetHash := strings.ToLower(strings.TrimSpace(lobbyHash))
-	if targetHash == "" {
-		return false, false
-	}
-	s.sentJoinRequestsMu.Lock()
-	defer s.sentJoinRequestsMu.Unlock()
-	if s.sentJoinRequests == nil {
-		return false, false
-	}
-	now := time.Now()
-	var matchedID uint64
-	var matchedRec sentJoinRequestRecord
-	found := false
-	for id, rec := range s.sentJoinRequests {
-		if now.Sub(rec.sentAt) > joinRequestTTL {
-			delete(s.sentJoinRequests, id)
-			continue
-		}
-		if ExtractLobbyHashFromPartyID(rec.partyID) == targetHash && (!found || rec.sentAt.After(matchedRec.sentAt)) {
-			matchedID = id
-			matchedRec = rec
-			found = true
-		}
-	}
-	if !found {
-		return false, false
-	}
-	delete(s.sentJoinRequests, matchedID)
-	return true, matchedRec.joinVC
-}
-
 func (s *DiscordService) SendActivityJoinRequest(userId uint64, callback func(error)) {
-	s.SendActivityJoinRequestWithVoice(userId, false, callback)
-}
-
-func (s *DiscordService) SendActivityJoinRequestWithVoice(userId uint64, joinVC bool, callback func(error)) {
-	s.SendActivityJoinRequestWithVoiceAndParty(userId, "", joinVC, callback)
-}
-
-func (s *DiscordService) SendActivityJoinRequestWithVoiceAndParty(userId uint64, partyID string, joinVC bool, callback func(error)) {
-	s.RecordSentJoinRequestWithVoiceAndParty(userId, partyID, joinVC)
+	if !s.IsLoggedIn() || s.client == nil {
+		if callback != nil {
+			callback(ErrNotLoggedIn)
+		}
+		return
+	}
 	s.client.SendActivityJoinRequest(userId, func(result *discord.ClientResult) {
-		if !result.Successful() {
-			s.RemoveSentJoinRequest(userId)
-			slog.Warn("Failed to send Discord activity join request", "error", result.ErrorCode(), "userId", userId)
+		if result == nil || !result.Successful() {
+			err := clientResultError("send activity join request", result)
+			slog.Warn("Failed to send Discord activity join request", "error", err, "userId", userId)
 			if callback != nil {
-				callback(fmt.Errorf("failed with error code: %d", result.ErrorCode()))
+				callback(err)
 			}
 		} else {
 			slog.Info("Successfully sent Discord activity join request", "userId", userId)

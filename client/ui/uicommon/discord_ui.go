@@ -29,6 +29,24 @@ var (
 	discordBlurpleDisabledColor = color.NRGBA{R: 0x58, G: 0x65, B: 0xF2, A: 0x80}
 )
 
+// DiscordClydeWhiteResource returns the unaltered white Discord Clyde SVG resource.
+func DiscordClydeWhiteResource() fyne.Resource {
+	return discordClydeWhiteResource
+}
+
+// DiscordClydeBlurpleResource returns the unaltered Blurple Discord Clyde SVG resource.
+func DiscordClydeBlurpleResource() fyne.Resource {
+	return discordClydeBlurpleResource
+}
+
+// ShortAccountID returns a compact display form for UUID-like account IDs.
+func ShortAccountID(id string) string {
+	if len(id) > 16 {
+		return id[:8] + "..." + id[len(id)-4:]
+	}
+	return id
+}
+
 // NewDiscordBadgeIcon returns an unaltered Blurple Discord Clyde badge icon.
 func NewDiscordBadgeIcon(size float32) fyne.CanvasObject {
 	img := canvas.NewImageFromResource(discordClydeBlurpleResource)

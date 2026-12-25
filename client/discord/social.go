@@ -15,6 +15,51 @@ import (
 
 var _ proximity.BlockListProvider = (*DiscordService)(nil)
 
+// UserProfileSnapshot is a leak-free Go snapshot of a Discord user profile.
+type UserProfileSnapshot struct {
+	UserID      uint64
+	DisplayName string
+	Username    string
+	AvatarURL   string
+	Status      discord.StatusType
+}
+
+// CurrentUserProfile returns the signed-in Discord user's profile snapshot without leaking UserHandle.
+func (s *DiscordService) CurrentUserProfile() (UserProfileSnapshot, bool) {
+	if s == nil || !s.IsLoggedIn() || !s.IsClientReady() || s.client == nil {
+		return UserProfileSnapshot{}, false
+	}
+	user, ok := s.client.GetCurrentUserV2()
+	if !ok {
+		return UserProfileSnapshot{}, false
+	}
+	defer user.Drop()
+	return UserProfileSnapshot{
+		UserID:      user.Id(),
+		DisplayName: displayNameForUser(&user),
+		Username:    strings.TrimSpace(user.Username()),
+		AvatarURL:   avatarURLForUser(&user),
+		Status:      user.Status(),
+	}, true
+}
+
+// GetUserDisplayName resolves a Discord user's display name while releasing the underlying UserHandle.
+func (s *DiscordService) GetUserDisplayName(userID uint64) string {
+	fallback := fmt.Sprintf("User %d", userID)
+	if s == nil || s.client == nil || userID == 0 {
+		return fallback
+	}
+	u, ok := s.client.GetUser(userID)
+	if !ok {
+		return fallback
+	}
+	defer u.Drop()
+	if name := displayNameForUser(&u); name != "" {
+		return name
+	}
+	return fallback
+}
+
 // RelationshipEntry is a leak-free Go snapshot of a Discord relationship and its user profile.
 type RelationshipEntry struct {
 	UserID          uint64
@@ -477,11 +522,18 @@ func (s *DiscordService) runRelationshipOp(op string, invoke func(discord.Client
 
 func (s *DiscordService) notifyRelationshipsChanged() {
 	s.relationshipsMu.Lock()
+	updatedCbs := make([]func(), 0, len(s.relationshipsUpdatedCallbacks))
+	for _, cb := range s.relationshipsUpdatedCallbacks {
+		updatedCbs = append(updatedCbs, cb)
+	}
 	cbs := make([]func([]discord.UserHandle), 0, len(s.relationShipChangedCallbacks))
 	for _, cb := range s.relationShipChangedCallbacks {
 		cbs = append(cbs, cb)
 	}
 	s.relationshipsMu.Unlock()
+	for _, cb := range updatedCbs {
+		cb()
+	}
 	if len(cbs) == 0 {
 		return
 	}
@@ -499,11 +551,18 @@ func (s *DiscordService) notifyRelationshipsChanged() {
 
 func (s *DiscordService) clearRelationshipsUI() {
 	s.relationshipsMu.Lock()
+	updatedCbs := make([]func(), 0, len(s.relationshipsUpdatedCallbacks))
+	for _, cb := range s.relationshipsUpdatedCallbacks {
+		updatedCbs = append(updatedCbs, cb)
+	}
 	cbs := make([]func([]discord.UserHandle), 0, len(s.relationShipChangedCallbacks))
 	for _, cb := range s.relationShipChangedCallbacks {
 		cbs = append(cbs, cb)
 	}
 	s.relationshipsMu.Unlock()
+	for _, cb := range updatedCbs {
+		cb()
+	}
 	for _, cb := range cbs {
 		cb(nil)
 	}
@@ -540,6 +599,29 @@ func (s *DiscordService) RemoveBlockListChangedCallback(id int) {
 	s.blockListMu.Lock()
 	defer s.blockListMu.Unlock()
 	delete(s.blockListChangedCallbacks, id)
+}
+
+// AddRelationshipsUpdatedCallback registers a leak-free callback invoked when relationships change.
+func (s *DiscordService) AddRelationshipsUpdatedCallback(cb func()) int {
+	if cb == nil {
+		return 0
+	}
+	s.relationshipsMu.Lock()
+	defer s.relationshipsMu.Unlock()
+	s.nextRelationshipsUpdatedCbID++
+	id := s.nextRelationshipsUpdatedCbID
+	s.relationshipsUpdatedCallbacks[id] = cb
+	return id
+}
+
+// RemoveRelationshipsUpdatedCallback removes a previously registered relationship update callback.
+func (s *DiscordService) RemoveRelationshipsUpdatedCallback(id int) {
+	if id == 0 {
+		return
+	}
+	s.relationshipsMu.Lock()
+	defer s.relationshipsMu.Unlock()
+	delete(s.relationshipsUpdatedCallbacks, id)
 }
 
 func (s *DiscordService) AddRelationshipChangedCallback(callback func([]discord.UserHandle)) int {

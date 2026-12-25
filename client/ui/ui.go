@@ -10,17 +10,22 @@ import (
 	"sync"
 	"time"
 
+	"image/color"
+
 	"uuid"
 
 	"github.com/zzl/go-win32api/v2/win32"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/sidebar"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/launcher"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/repo"
 	servertab "github.com/ikafly144/au_mod_installer/v2/client/ui/tab/server"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/settings"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/topbar"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver"
@@ -71,9 +76,15 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	}
 
 	var (
-		initOnce        sync.Once
-		textDropCleanup func()
-		launcherTabInst *launcher.Launcher
+		initOnce            sync.Once
+		textDropCleanup     func()
+		launcherTabInst     *launcher.Launcher
+		friendsSidebar      *sidebar.FriendsSidebar
+		topBar              *topbar.TopBar
+		settingsInst        *settings.Settings
+		settingsContent     fyne.CanvasObject
+		settingsModalOpen   bool
+		activeSettingsModal *dialog.CustomDialog
 	)
 
 	// Set fallback handlers for IPC before full UI is built
@@ -110,30 +121,41 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			return
 		}
 
+		avatarCache := uicommon.NewDiscordAvatarCache()
+
+		friendsSidebar = sidebar.NewFriendsSidebar(state, avatarCache, sidebar.Callbacks{
+			CanSendInvite:       l.CanSendDiscordInvite,
+			IsFriendInSameRoom:  l.IsFriendInSameSession,
+			InSameRoomUserIDs:   l.InSameRoomProximityUserIDs,
+			GetMyLobbyContext:   l.GetMyLobbyContext,
+			OnAcceptInvite:      l.AcceptPendingActivityInvite,
+			OnAcceptJoinRequest: l.AcceptPendingJoinRequest,
+			OnSendInvite:        l.SendRoomInviteToFriend,
+			OnSendJoinRequest:   l.SendJoinRequestToFriend,
+		})
+
+		l.SetOnPendingInvite(friendsSidebar.EnqueueInvite)
+		l.SetOnPendingJoinRequest(friendsSidebar.EnqueueJoinRequest)
+		l.SetOnRoomShareStateChanged(func(hasActiveShare bool) {
+			if !hasActiveShare {
+				friendsSidebar.ClearPendingJoinRequests()
+			}
+			fyne.Do(friendsSidebar.RefreshInviteAvailability)
+		})
+
 		repoPlaceholder := container.NewStack()
-		repoItem := container.NewTabItem(lang.LocalizeKey("repository.tab_name", "Repository"), repoPlaceholder)
 		var loadRepoOnce sync.Once
 
 		serverPlaceholder := container.NewStack()
-		serverItem := container.NewTabItem(lang.LocalizeKey("server.tab_name", "Servers"), serverPlaceholder)
 		var loadServerOnce sync.Once
 
-		settingsPlaceholder := container.NewStack()
-		settingsItem := container.NewTabItem(lang.LocalizeKey("settings.title", "Settings"), settingsPlaceholder)
-		var loadSettingsOnce sync.Once
+		mainContentStack := container.NewStack(launcherTab.Content)
 
-		tabs := container.NewAppTabs(
-			launcherTab,
-			repoItem,
-			serverItem,
-			settingsItem,
-		)
-		tabs.OnSelected = func(item *container.TabItem) {
-			if item != settingsItem {
-				state.StopVoiceTests()
-			}
-			switch item {
-			case repoItem:
+		onSelectTab := func(tabID topbar.TabID) {
+			switch tabID {
+			case topbar.TabLauncher:
+				mainContentStack.Objects = []fyne.CanvasObject{launcherTab.Content}
+			case topbar.TabRepository:
 				loadRepoOnce.Do(func() {
 					r := repo.NewRepository(state)
 					t, err := r.Tab()
@@ -144,7 +166,8 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 						slog.Error("Failed to create repo tab", "error", err)
 					}
 				})
-			case serverItem:
+				mainContentStack.Objects = []fyne.CanvasObject{repoPlaceholder}
+			case topbar.TabServer:
 				loadServerOnce.Do(func() {
 					st := servertab.NewServerTab(state)
 					t, err := st.Tab()
@@ -155,26 +178,65 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 						slog.Error("Failed to create server tab", "error", err)
 					}
 				})
-			case settingsItem:
-				loadSettingsOnce.Do(func() {
-					s := settings.NewSettings(state)
-					t, err := s.Tab()
-					if err == nil {
-						settingsPlaceholder.Objects = []fyne.CanvasObject{t.Content}
-						settingsPlaceholder.Refresh()
-					} else {
-						slog.Error("Failed to create settings tab", "error", err)
-					}
-				})
+				mainContentStack.Objects = []fyne.CanvasObject{serverPlaceholder}
 			}
+			mainContentStack.Refresh()
 		}
+
+		openSettingsModal := func() {
+			if settingsModalOpen {
+				return
+			}
+			if settingsInst == nil {
+				settingsInst = settings.NewSettings(state)
+				settingsInst.SetOnDisplayScaleApplied(func(scale float32) {
+					uicommon.ApplyScaledMainWindowSize(w, scale)
+					fyne.Do(func() {
+						if activeSettingsModal != nil && w.Canvas() != nil {
+							activeSettingsModal.Resize(uicommon.SettingsModalSize(w.Canvas().Size()))
+						}
+					})
+				})
+				content, err := settingsInst.Content()
+				if err != nil {
+					slog.Error("Failed to create settings content", "error", err)
+					return
+				}
+				settingsContent = content
+			}
+			settingsInst.RefreshAccountInfo()
+
+			settingsModalOpen = true
+			d := dialog.NewCustom(
+				lang.LocalizeKey("settings.title", "Settings"),
+				lang.LocalizeKey("common.close", "Close"),
+				settingsContent,
+				w,
+			)
+			activeSettingsModal = d
+			d.SetOnClosed(func() {
+				settingsModalOpen = false
+				activeSettingsModal = nil
+				state.StopVoiceTests()
+			})
+			if w.Canvas() != nil {
+				d.Resize(uicommon.SettingsModalSize(w.Canvas().Size()))
+			}
+			d.Show()
+		}
+
+		topBar = topbar.NewTopBar(state, avatarCache, onSelectTab, openSettingsModal)
 
 		w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 			if state.OnDroppedURIs != nil {
 				state.OnDroppedURIs(uris)
 			}
 		})
-		w.SetContent(tabs)
+
+		minSizeSpacer := canvas.NewRectangle(color.Transparent)
+		minSizeSpacer.SetMinSize(fyne.NewSize(uicommon.MinWindowWidth, uicommon.MinWindowHeight))
+		layoutRoot := container.NewBorder(topBar.Object(), nil, nil, friendsSidebar.Object(), mainContentStack)
+		w.SetContent(container.NewStack(minSizeSpacer, layoutRoot))
 		w.SetFixedSize(false)
 
 		for s, ok := state.Core.DiscordService.PopQueue(); ok; s, ok = state.Core.DiscordService.PopQueue() {
@@ -225,6 +287,12 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	onClosed := func() {
 		state.SetWindowVisible(false)
 		state.ShutdownVoiceSubsystem()
+		if friendsSidebar != nil {
+			friendsSidebar.Close()
+		}
+		if topBar != nil {
+			topBar.Close()
+		}
 		if state.CloseIPC != nil {
 			state.CloseIPC()
 		}

@@ -15,19 +15,19 @@ const ApplicationID uint64 = 1472154358291501171
 
 func NewDiscordService(client *discord.Client) *DiscordService {
 	ds := &DiscordService{
-		client:                       client,
-		relationShipChangedCallbacks: make(map[int]func([]discord.UserHandle)),
-		activityInviteCallbacks:      make(map[int]func(*discord.ActivityInvite)),
-		sentJoinRequests:             make(map[uint64]sentJoinRequestRecord),
-		pendingCleanupLobbies:        make(map[uint64]pendingOrphanLobbyCleanup),
-		joiningSecrets:               make(map[joiningSecretKey]int),
-		lobbyChangedCallbacks:        make(map[int]func(uint64)),
-		lobbyDeletedCallbacks:        make(map[int]func(uint64)),
-		deviceChangeCallbacks:        make(map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)),
-		noAudioInputCallbacks:        make(map[int]func(bool)),
-		clientReadyCallbacks:         make(map[int]func()),
-		logoutCallbacks:              make(map[int]func()),
-		blockListChangedCallbacks:    make(map[int]func()),
+		client:                        client,
+		relationShipChangedCallbacks:  make(map[int]func([]discord.UserHandle)),
+		relationshipsUpdatedCallbacks: make(map[int]func()),
+		activityInviteCallbacks:       make(map[int]func(*discord.ActivityInvite)),
+		pendingCleanupLobbies:         make(map[uint64]pendingOrphanLobbyCleanup),
+		joiningSecrets:                make(map[joiningSecretKey]int),
+		lobbyChangedCallbacks:         make(map[int]func(uint64)),
+		lobbyDeletedCallbacks:         make(map[int]func(uint64)),
+		deviceChangeCallbacks:         make(map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)),
+		noAudioInputCallbacks:         make(map[int]func(bool)),
+		clientReadyCallbacks:          make(map[int]func()),
+		logoutCallbacks:               make(map[int]func()),
+		blockListChangedCallbacks:     make(map[int]func()),
 	}
 	ds.voice = newVoiceManager(client)
 	ds.resetReady()
@@ -162,9 +162,11 @@ type DiscordService struct {
 	logoutCallbacks      map[int]func()
 	nextLogoutCbID       int
 
-	relationShipChangedCallbacks map[int]func([]discord.UserHandle)
-	nextRelationshipCallbackID   int
-	relationshipsMu              sync.Mutex
+	relationShipChangedCallbacks  map[int]func([]discord.UserHandle)
+	nextRelationshipCallbackID    int
+	relationshipsUpdatedCallbacks map[int]func()
+	nextRelationshipsUpdatedCbID  int
+	relationshipsMu               sync.Mutex
 
 	blockListMu               sync.RWMutex
 	blockListChangedCallbacks map[int]func()
@@ -173,9 +175,6 @@ type DiscordService struct {
 	activityInviteCallbacks      map[int]func(*discord.ActivityInvite)
 	nextActivityInviteCallbackID int
 	activityInviteMu             sync.Mutex
-
-	sentJoinRequestsMu sync.Mutex
-	sentJoinRequests   map[uint64]sentJoinRequestRecord
 
 	// Lock order: lobbyOpMu -> lobbyMu. Async SDK callbacks must never acquire lobbyOpMu.
 	lobbyOpMu                  sync.Mutex
@@ -204,12 +203,6 @@ type DiscordService struct {
 
 	voiceLogsMu sync.Mutex
 	voiceLogs   []string
-}
-
-type sentJoinRequestRecord struct {
-	sentAt  time.Time
-	joinVC  bool
-	partyID string
 }
 
 type joiningSecretKey struct {
