@@ -14,24 +14,26 @@ func (f *commandFactory) newVersionListCommand() *cli.Command {
 		ArgsUsage:     "<mod-id>",
 		ShellComplete: f.makeShellComplete(f.modIDCompleter()),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if err := requireDB(cmd); err != nil {
+			if err := requireAPI(cmd); err != nil {
 				return err
 			}
 			if cmd.NArg() < 1 {
 				return fmt.Errorf("mod-id required")
 			}
-
-			repo, err := f.newRepository()
+			client, err := f.newClient()
 			if err != nil {
 				return err
 			}
-
-			ids, err := repo.GetModVersionIds(cmd.Args().First())
+			resp, err := client.listVersions(ctx, cmd.Args().First())
 			if err != nil {
 				return err
 			}
-			for _, id := range ids {
-				fmt.Println(id)
+			for _, v := range resp.Versions {
+				if v.Status == "yanked" {
+					fmt.Printf("%s (yanked)\n", v.VersionID)
+					continue
+				}
+				fmt.Println(v.VersionID)
 			}
 			return nil
 		},

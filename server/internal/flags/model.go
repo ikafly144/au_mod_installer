@@ -12,6 +12,8 @@ const (
 
 var (
 	ErrFlagNotFound      = errors.New("feature flag not found")
+	ErrOverrideNotFound  = errors.New("feature flag override not found")
+	ErrInvalidFlag       = errors.New("invalid feature flag")
 	ErrVCCapacityReached = errors.New("active vc room capacity reached")
 )
 

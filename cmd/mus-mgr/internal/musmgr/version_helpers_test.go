@@ -5,7 +5,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/ikafly144/au_mod_installer/v2/server/model"
+	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 )
 
 func TestNextVersionID(t *testing.T) {
@@ -55,37 +55,39 @@ func TestParseDependencies(t *testing.T) {
 
 	assert.Equal(t, "mod1", deps[0].ModID)
 	assert.Equal(t, "^1.0.0", deps[0].VersionID)
-	assert.Equal(t, model.DependencyTypeRequired, deps[0].DependencyType)
+	assert.Equal(t, restmodel.DependencyTypeRequired, deps[0].DependencyType)
 
 	assert.Equal(t, "mod2", deps[1].ModID)
 	assert.Equal(t, ">=2.0.0", deps[1].VersionID)
-	assert.Equal(t, model.DependencyTypeOptional, deps[1].DependencyType)
+	assert.Equal(t, restmodel.DependencyTypeOptional, deps[1].DependencyType)
 
 	assert.Equal(t, "mod3", deps[2].ModID)
 	assert.Equal(t, "1.5.0", deps[2].VersionID)
-	assert.Equal(t, model.DependencyTypeRequired, deps[2].DependencyType)
+	assert.Equal(t, restmodel.DependencyTypeRequired, deps[2].DependencyType)
 }
 
 func TestParseFileFlag(t *testing.T) {
 	t.Run("direct URL", func(t *testing.T) {
-		pf := parseFileFlag("https://example.com/mod.zip")
-		assert.Equal(t, []string{"https://example.com/mod.zip"}, pf.URLs)
-		assert.Equal(t, string(model.FileTypeArchive), pf.Type)
-		assert.Equal(t, string(model.TargetPlatformAny), pf.TargetPlatform)
+		pf := parseFileFlag("https://github.com/org/repo/releases/download/v1/mod.zip")
+		assert.Equal(t, []string{"https://github.com/org/repo/releases/download/v1/mod.zip"}, pf.URLs)
+		assert.Equal(t, string(restmodel.ContentTypeArchive), pf.Type)
+		assert.Equal(t, string(restmodel.TargetPlatformAny), pf.TargetPlatform)
 	})
 
-	t.Run("direct path", func(t *testing.T) {
-		pf := parseFileFlag("C:/test/mod.dll")
-		assert.Equal(t, "C:/test/mod.dll", pf.Path)
-		assert.Equal(t, string(model.FileTypeArchive), pf.Type)
+	t.Run("direct URL with query parameters", func(t *testing.T) {
+		u := "https://github.com/org/repo/releases/download/v1/mod.zip?sha256=abcd&type=raw"
+		pf := parseFileFlag(u)
+		assert.Equal(t, []string{u}, pf.URLs)
+		assert.Equal(t, string(restmodel.ContentTypeArchive), pf.Type)
 	})
 
-	t.Run("structured key-value", func(t *testing.T) {
-		pf := parseFileFlag("path=C:/test/mod.dll;type=plugin_dll;target_platform=x64;extract_path=plugins/mod.dll")
-		assert.Equal(t, "C:/test/mod.dll", pf.Path)
+	t.Run("structured key-value with mirrors and sha256", func(t *testing.T) {
+		pf := parseFileFlag("url=https://github.com/a.zip|https://objects.githubusercontent.com/a.zip;type=plugin_dll;target_platform=x64;extract_path=plugins/mod.dll;sha256=abcd")
+		assert.Equal(t, []string{"https://github.com/a.zip", "https://objects.githubusercontent.com/a.zip"}, pf.URLs)
 		assert.Equal(t, "plugin_dll", pf.Type)
 		assert.Equal(t, "x64", pf.TargetPlatform)
 		assert.NotNil(t, pf.ExtractPath)
 		assert.Equal(t, "plugins/mod.dll", *pf.ExtractPath)
+		assert.Equal(t, "abcd", pf.ExpectedSHA256)
 	})
 }

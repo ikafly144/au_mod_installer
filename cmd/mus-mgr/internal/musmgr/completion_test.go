@@ -10,7 +10,7 @@ import (
 )
 
 func TestShellCompletionFeatures(t *testing.T) {
-	factory := newCommandFactory(nil)
+	factory := newCommandFactory(nil, nil)
 	app := NewApp()
 
 	fish, _ := app.ToFishCompletion()

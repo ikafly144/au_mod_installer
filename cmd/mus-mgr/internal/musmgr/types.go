@@ -1,9 +1,10 @@
 package musmgr
 
 type parsedFile struct {
-	Path           string
+	Filename       string
 	URLs           []string
 	Type           string
 	ExtractPath    *string
 	TargetPlatform string
+	ExpectedSHA256 string
 }

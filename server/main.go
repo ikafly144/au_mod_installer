@@ -17,6 +17,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
@@ -184,6 +185,7 @@ func runBootstrapAdminCommand(ctx context.Context, args []string) error {
 func runServer(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	addrFlag := fs.String("addr", config.DefaultAddr, "Address to listen on")
+	adminAddrFlag := fs.String("admin-addr", "", "Optional internal address for the Admin Plane API (e.g. :8181); disabled when empty")
 	metricsAddrFlag := fs.String("metrics-addr", "", "Optional internal address for /internal/ready and /internal/health (e.g. :9090)")
 	pathPrefixFlag := fs.String("path-prefix", config.DefaultPathPrefix, "Path prefix for API endpoints")
 	apiSchemasFlag := fs.String("api-schemas", DefaultAPISchemasSpec, "Comma-separated API schema mounts (e.g. v1,v2 or v1:deprecated,v2,staging:latest)")
@@ -199,6 +201,7 @@ func runServer(ctx context.Context, args []string) error {
 
 	cfg, warnings, err := config.Load(config.Overrides{
 		Addr:        *addrFlag,
+		AdminAddr:   *adminAddrFlag,
 		MetricsAddr: *metricsAddrFlag,
 		PathPrefix:  *pathPrefixFlag,
 		APISchemas:  *apiSchemasFlag,
@@ -267,6 +270,7 @@ func runServer(ctx context.Context, args []string) error {
 		return fmt.Errorf("failed to initialize auth service: %w", err)
 	}
 	flagsSvc := flags.NewService(flags.NewSQLStore(pg.SQL), vkStore)
+	auditStore := audit.NewSQLStore(pg.SQL)
 	roomsSvc.SetVoicePolicy(flags.NewRoomVoicePolicy(authSvc, flagsSvc))
 
 	versionSvc := catalog.NewVersionInfoService(catalog.VersionInfoOptions{
@@ -304,6 +308,35 @@ func runServer(ctx context.Context, args []string) error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	errCh := make(chan error, 2)
+	var adminSrv *http.Server
+	if cfg.AdminAddr != "" {
+		verifier := catalog.NewExternalFileVerifier(cfg.AllowedModHosts, cfg.MaxModFileBytes)
+		adminHandler := newAdminRouter(AdminRouterDeps{
+			Auth:       authSvc,
+			Catalog:    catalogSvc,
+			Verifier:   verifier,
+			Flags:      flagsSvc,
+			Audit:      auditStore,
+			IPHashSalt: cfg.IPHashSalt,
+		}, AdminRouterConfig{
+			PathPrefix:     cfg.PathPrefix,
+			TrustedProxies: cfg.TrustedProxies,
+		})
+		adminSrv = &http.Server{
+			Addr:              cfg.AdminAddr,
+			Handler:           adminHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		go func() {
+			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("admin server listen failed (%s): %w", cfg.AdminAddr, err)
+			}
+		}()
+		slog.InfoContext(ctx, "Admin Plane server started", "addr", cfg.AdminAddr)
+	}
+
 	var internalSrv *http.Server
 	if cfg.MetricsAddr != "" {
 		internalHandler := newInternalRouter(func(c *gin.Context) error {
@@ -331,10 +364,9 @@ func runServer(ctx context.Context, args []string) error {
 		slog.InfoContext(ctx, "Internal readiness server started", "addr", cfg.MetricsAddr)
 	}
 
-	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+			errCh <- fmt.Errorf("server listen failed: %w", err)
 		}
 	}()
 
@@ -343,7 +375,7 @@ func runServer(ctx context.Context, args []string) error {
 	select {
 	case <-ctx.Done():
 	case listenErr := <-errCh:
-		return fmt.Errorf("server listen failed: %w", listenErr)
+		return listenErr
 	}
 
 	slog.InfoContext(ctx, "Server shutting down")
@@ -353,6 +385,11 @@ func runServer(ctx context.Context, args []string) error {
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.ErrorContext(ctx, "Server forced to shutdown", "err", err)
+	}
+	if adminSrv != nil {
+		if err := adminSrv.Shutdown(shutdownCtx); err != nil {
+			slog.ErrorContext(ctx, "Admin server forced to shutdown", "err", err)
+		}
 	}
 	if internalSrv != nil {
 		if err := internalSrv.Shutdown(shutdownCtx); err != nil {

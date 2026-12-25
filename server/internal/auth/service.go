@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"uuid"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 )
@@ -307,4 +309,95 @@ func (s *Service) AuthenticateBearer(ctx context.Context, rawToken string) (*Pri
 		Scopes:    scopes,
 		AuthType:  AuthTypeJWT,
 	}, nil
+}
+
+// ListAPIKeys returns all API key metadata records (never plaintext tokens).
+func (s *Service) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
+	return s.store.ListAPIKeys(ctx)
+}
+
+// CreateAPIKey validates the target account and scopes, persists a hashed PAT, and returns
+// the record alongside the one-time plaintext token.
+func (s *Service) CreateAPIKey(ctx context.Context, accountID, name string, scopes []string, modIDScope *string, expiresAt *time.Time) (*APIKey, string, error) {
+	return s.CreateAPIKeyWithAudit(ctx, accountID, name, scopes, modIDScope, expiresAt, nil)
+}
+
+// CreateAPIKeyWithAudit validates, atomically persists a hashed PAT and auditEntry (never storing plaintext),
+// and returns the record alongside the one-time plaintext token.
+func (s *Service) CreateAPIKeyWithAudit(ctx context.Context, accountID, name string, scopes []string, modIDScope *string, expiresAt *time.Time, auditEntry *audit.Entry) (*APIKey, string, error) {
+	accountID = strings.TrimSpace(accountID)
+	name = strings.TrimSpace(name)
+	if accountID == "" || name == "" || len(scopes) == 0 {
+		return nil, "", fmt.Errorf("%w: account_id, name, and scopes are required", ErrInvalidAPIKey)
+	}
+	cleanScopes := make([]string, 0, len(scopes))
+	for _, sc := range scopes {
+		trimmed := strings.TrimSpace(sc)
+		if !slices.Contains(KnownAPIKeyScopes, trimmed) {
+			return nil, "", fmt.Errorf("%w: unknown scope %q", ErrInvalidAPIKey, trimmed)
+		}
+		if !slices.Contains(cleanScopes, trimmed) {
+			cleanScopes = append(cleanScopes, trimmed)
+		}
+	}
+	acc, err := s.store.GetAccountByID(ctx, accountID)
+	if err != nil {
+		return nil, "", err
+	}
+	if acc.Status != StatusActive {
+		return nil, "", ErrAccountSuspended
+	}
+	now := s.now().UTC()
+	if expiresAt != nil && !expiresAt.After(now) {
+		return nil, "", fmt.Errorf("%w: expires_at must be in the future", ErrInvalidAPIKey)
+	}
+	var cleanModScope *string
+	if modIDScope != nil && strings.TrimSpace(*modIDScope) != "" {
+		v := strings.TrimSpace(*modIDScope)
+		cleanModScope = &v
+	}
+
+	plain, prefix, hash, err := GeneratePAT()
+	if err != nil {
+		return nil, "", err
+	}
+	key := APIKey{
+		ID:         uuid.NewV7().String(),
+		AccountID:  accountID,
+		Name:       name,
+		KeyPrefix:  prefix,
+		KeyHash:    hash,
+		Scopes:     cleanScopes,
+		ModIDScope: cleanModScope,
+		ExpiresAt:  expiresAt,
+		CreatedAt:  now,
+	}
+	var entry *audit.Entry
+	if auditEntry != nil {
+		e := *auditEntry
+		e.TargetID = key.ID
+		diff := map[string]any{
+			"account_id": key.AccountID,
+			"name":       key.Name,
+			"key_prefix": key.KeyPrefix,
+			"scopes":     key.Scopes,
+		}
+		e.Diff = diff
+		entry = &e
+	}
+	if err := s.store.CreateAPIKeyWithAudit(ctx, key, entry); err != nil {
+		return nil, "", err
+	}
+	key.KeyHash = nil
+	return &key, plain, nil
+}
+
+// RevokeAPIKey marks an API key revoked immediately.
+func (s *Service) RevokeAPIKey(ctx context.Context, keyID string) error {
+	return s.RevokeAPIKeyWithAudit(ctx, keyID, nil)
+}
+
+// RevokeAPIKeyWithAudit atomically revokes an API key alongside auditEntry.
+func (s *Service) RevokeAPIKeyWithAudit(ctx context.Context, keyID string, auditEntry *audit.Entry) error {
+	return s.store.RevokeAPIKeyWithAudit(ctx, strings.TrimSpace(keyID), s.now().UTC(), auditEntry)
 }

@@ -317,3 +317,57 @@ func TestSplitEntityTagsAndMatch(t *testing.T) {
 	assert.True(t, etagMatches(`"abc"`, `W/"abc"`))
 	assert.False(t, etagMatches(`""`, `W/"abc"`))
 }
+
+func TestService_UpsertFlagValidation(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	store.SeedDefaults()
+	svc := NewService(store, valkey.NewMemoryStore())
+
+	// Overflowing variant_weights must be rejected without integer overflow.
+	_, err := svc.UpsertFlag(ctx, FeatureFlag{
+		Key:            "exp.overflow",
+		Enabled:        true,
+		DefaultVariant: "off",
+		Variants: map[string]VariantDefinition{
+			"off": {Enabled: false},
+			"on":  {Enabled: true},
+		},
+		Rules: []FlagRule{{
+			VariantWeights: map[string]int{
+				"off": 9223372036854775807,
+				"on":  1,
+			},
+		}},
+	})
+	assert.ErrorIs(t, err, ErrInvalidFlag)
+
+	// Removing a variant referenced by an existing override must be rejected.
+	_, err = svc.UpsertFlag(ctx, FeatureFlag{
+		Key:            "exp.ov",
+		Enabled:        true,
+		DefaultVariant: "off",
+		Variants: map[string]VariantDefinition{
+			"off":  {Enabled: false},
+			"beta": {Enabled: true},
+		},
+	})
+	require.NoError(t, err)
+	_, err = svc.UpsertOverride(ctx, Override{
+		FlagKey:    "exp.ov",
+		TargetType: TargetTypeAccountID,
+		TargetID:   "acc-1",
+		Variant:    "beta",
+	})
+	require.NoError(t, err)
+
+	_, err = svc.UpsertFlag(ctx, FeatureFlag{
+		Key:            "exp.ov",
+		Enabled:        true,
+		DefaultVariant: "off",
+		Variants: map[string]VariantDefinition{
+			"off": {Enabled: false},
+		},
+	})
+	assert.ErrorIs(t, err, ErrInvalidFlag)
+}

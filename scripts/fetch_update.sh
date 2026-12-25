@@ -1,12 +1,12 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-# fetch_update.sh - Manage mod updates based on GitHub repository rules
+# fetch_update.sh - Manage mod updates based on GitHub repository rules via the HTTPS Admin API
 
-# Default settings
 COMMAND=""
 TARGET_RULE=""
-DB_URL="${DATABASE_URL:-}"
+API_URL="${MUS_API_URL:-}"
+API_TOKEN="${MUS_API_TOKEN:-}"
 DRY_RUN=false
 VERBOSE=false
 BUILD=true
@@ -23,15 +23,16 @@ usage() {
     echo "  list       List configured rules"
     echo ""
     echo "Options:"
-    echo "  --rule <file>   Target a specific rule file"
-    echo "  --db <url>      Database connection string (or set DATABASE_URL)"
-    echo "  --dry-run       Show what would happen without making changes"
-    echo "  --no-build      Skip building tools (if already built)"
+    echo "  --rule <file>           Target a specific rule file"
+    echo "  --api-url <url>         Admin API base URL (or set MUS_API_URL)"
+    echo "  --token <token>         Admin API PAT (or set MUS_API_TOKEN)"
+    echo "  --dry-run               Show what would happen without making changes"
+    echo "  --no-build              Skip building tools (if already built)"
     echo "  --build-source <source> Set build source: 'local' or 'module' (default: module)"
-    echo "  --build-version <ver> Set build version for module source (default: latest)"
-    echo "  --interactive   Enable interactive selection of releases"
-    echo "  --verbose       Enable verbose output"
-    echo "  --help          Show this help message"
+    echo "  --build-version <ver>   Set build version for module source (default: latest)"
+    echo "  --interactive           Enable interactive selection of releases"
+    echo "  --verbose               Enable verbose output"
+    echo "  --help                  Show this help message"
     exit 1
 }
 
@@ -45,7 +46,6 @@ debug() {
     fi
 }
 
-# Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
         check)
@@ -64,8 +64,12 @@ while [[ $# -gt 0 ]]; do
             TARGET_RULE="$2"
             shift 2
             ;;
-        --db)
-            DB_URL="$2"
+        --api-url)
+            API_URL="$2"
+            shift 2
+            ;;
+        --token)
+            API_TOKEN="$2"
             shift 2
             ;;
         --dry-run)
@@ -96,7 +100,6 @@ while [[ $# -gt 0 ]]; do
             usage
             ;;
         *)
-            # Handle unknown options or positional args as command if not set
             if [[ "$1" == -* ]]; then
                 echo "Unknown option: $1"
                 usage
@@ -108,40 +111,42 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Validate environment
-if [ "$COMMAND" != "list" ] && [ -z "$DB_URL" ] && [ "$DRY_RUN" = false ]; then
-    echo "Error: Database URL is required for '$COMMAND' (unless --dry-run is used)."
-    echo "Set DATABASE_URL environment variable or use --db option."
-    exit 1
+if [ -z "$COMMAND" ]; then
+    COMMAND="update"
 fi
 
-# Export DB_URL for subprocesses
-if [ -n "$DB_URL" ]; then
-    export DATABASE_URL="$DB_URL"
+if [ "$COMMAND" != "list" ] && [ "$DRY_RUN" = false ]; then
+    if [ -z "$API_URL" ] || [ -z "$API_TOKEN" ]; then
+        echo "Error: MUS_API_URL and MUS_API_TOKEN are required for '$COMMAND' (unless --dry-run is used)."
+        echo "Set MUS_API_URL / MUS_API_TOKEN environment variables or use --api-url / --token."
+        exit 1
+    fi
 fi
 
-# Move to project root
+if [ -n "$API_URL" ]; then
+    export MUS_API_URL="$API_URL"
+fi
+if [ -n "$API_TOKEN" ]; then
+    export MUS_API_TOKEN="$API_TOKEN"
+fi
+
 cd "$(dirname "$0")/.." || exit 1
 
-# Ensure jq is installed
 if ! command -v jq &> /dev/null; then
     echo "Error: jq is required but not installed."
     exit 1
 fi
 
-# Build tools
 if [ "$BUILD" = true ] && [ "$COMMAND" != "list" ]; then
     log "Building tools (Source: $BUILD_SOURCE)..."
     mkdir -p bin
-    
-    if [ "$BUILD_SOURCE" == "module" ]; then
-        # Use go install with GOBIN for module source
+
+    if [ "$BUILD_SOURCE" = "module" ]; then
         # shellcheck disable=SC2155
         export GOBIN="$(pwd)/bin"
-        go install "github.com/ikafly144/au_mod_installer/cmd/fetch-gh-release@$BUILD_VERSION"
-        go install "github.com/ikafly144/au_mod_installer/cmd/mus-mgr@$BUILD_VERSION"
+        go install "github.com/ikafly144/au_mod_installer/v2/cmd/fetch-gh-release@$BUILD_VERSION"
+        go install "github.com/ikafly144/au_mod_installer/v2/cmd/mus-mgr@$BUILD_VERSION"
     else
-        # Use go build with local path
         go build -o bin/fetch-gh-release ./cmd/fetch-gh-release
         go build -o bin/mus-mgr ./cmd/mus-mgr
     fi
@@ -153,45 +158,43 @@ process_rule() {
 
     if [ ! -f "$rule_file" ]; then
         log "Warning: Rule file '$rule_file' not found."
-        return
+        return 1
     fi
 
     log "Processing $rule_file..."
 
-    # Interactive Release Selection (only for update/check modes when specific rule is targeted or interactive mode)
     local target_tag=""
     if [ "$INTERACTIVE" = true ]; then
         log "Fetching available releases..."
         local releases_json
         if ! releases_json=$(./bin/fetch-gh-release -rule "$rule_file" -list); then
-             log "Error: Failed to fetch releases list"
-             return
+            log "Error: Failed to fetch releases list"
+            return 1
         fi
-        
-        # Parse releases
+
         local tags=()
         local names=()
         while IFS= read -r line; do
             tags+=("$line")
         done < <(echo "$releases_json" | jq -r '.[].tag_name')
-        
+
         while IFS= read -r line; do
             names+=("$line")
         done < <(echo "$releases_json" | jq -r '.[].name')
 
         if [ ${#tags[@]} -eq 0 ]; then
             log "No releases found."
-            return
+            return 0
         fi
 
         echo "Available Releases:"
         for i in "${!tags[@]}"; do
             echo "$((i+1)). ${tags[$i]} (${names[$i]})"
         done
-        
-        read -p "Select release (default: 1): " selection
+
+        read -r -p "Select release (default: 1): " selection
         selection=${selection:-1}
-        
+
         if [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -ge 1 ] && [ "$selection" -le "${#tags[@]}" ]; then
             target_tag="${tags[$((selection-1))]}"
             log "Selected release: $target_tag"
@@ -201,106 +204,96 @@ process_rule() {
         fi
     fi
 
-    # 1. Fetch release info
     debug "Fetching release info for $rule_file (tag: ${target_tag:-latest})..."
     local output
     local fetch_args=(-rule "$rule_file")
     if [ -n "$target_tag" ]; then
         fetch_args+=(-tag "$target_tag")
     fi
-    
+
     if ! output=$(./bin/fetch-gh-release "${fetch_args[@]}"); then
         log "Error: Failed to fetch release info for $rule_file"
-        return
-    fi
-    
-    if [ -z "$output" ]; then
-        log "Error: No output from fetch-gh-release"
-        return
+        return 1
     fi
 
-    # 2. Parse fetched info
+    if [ -z "$output" ]; then
+        log "Error: No output from fetch-gh-release"
+        return 1
+    fi
+
     local mod_id
     local version_id
     mod_id=$(echo "$output" | jq -r '.mod_id')
     version_id=$(echo "$output" | jq -r '.version_id')
 
-    if [ "$mod_id" == "null" ] || [ -z "$mod_id" ]; then
+    if [ "$mod_id" = "null" ] || [ -z "$mod_id" ]; then
         log "Error: Invalid mod_id in output for $rule_file"
-        return
+        return 1
     fi
 
     debug "Latest version for $mod_id is $version_id"
 
-    # 3. Check if version exists in DB
     local version_exists=false
-    if [ -n "$DB_URL" ]; then
-        if ./bin/mus-mgr version list "$mod_id" 2>/dev/null | grep -q "^$version_id$"; then
+    if [ -n "$API_URL" ] && [ -n "$API_TOKEN" ]; then
+        local versions_out
+        if ! versions_out=$(./bin/mus-mgr version list "$mod_id"); then
+            log "Error: Failed to list existing versions for $mod_id via Admin API"
+            return 1
+        fi
+        if grep -Fxq "$version_id" <<< "$versions_out"; then
             version_exists=true
+        elif grep -Fxq "$version_id (yanked)" <<< "$versions_out"; then
+            log "  $mod_id: Version $version_id is already registered (yanked); skipping."
+            return 0
         fi
     fi
 
     if [ "$version_exists" = true ]; then
         log "  $mod_id: Version $version_id is already registered."
-        return
-    else
-        log "  $mod_id: New version available: $version_id"
+        return 0
     fi
+    log "  $mod_id: New version available: $version_id"
 
-    # 4. Perform Action
-    if [ "$mode" == "check" ] || [ "$DRY_RUN" = true ]; then
+    if [ "$mode" = "check" ] || [ "$DRY_RUN" = true ]; then
         log "  [Dry Run] Would register version $version_id"
-        return
+        return 0
     fi
 
-    if [ "$mode" == "update" ]; then
-        log "  Registering version $version_id..."
-        
-        # Construct arguments
-        local args=("--mod-id" "$mod_id" "--version-id" "$version_id" "--set-latest")
-        
-        # Add files
-        # Use a temporary file to handle while loop input safely
-        echo "$output" | jq -r '.files[]? // empty' > /tmp/mus-mgr-files.tmp
-        while IFS= read -r file; do
-            if [ -n "$file" ] && [ "$file" != "null" ]; then
-                args+=("--file" "$file")
-            fi
-        done < /tmp/mus-mgr-files.tmp
-        rm /tmp/mus-mgr-files.tmp
+    log "  Registering version $version_id..."
+    local args=("--mod-id" "$mod_id" "--version-id" "$version_id" "--set-latest")
 
-        # Add dependencies
-        echo "$output" | jq -r '.dependencies[]? // empty' > /tmp/mus-mgr-deps.tmp
-        while IFS= read -r dep; do
-            if [ -n "$dep" ] && [ "$dep" != "null" ]; then
-                args+=("--dependency" "$dep")
-            fi
-        done < /tmp/mus-mgr-deps.tmp
-        rm /tmp/mus-mgr-deps.tmp
-
-        # Add features
-        echo "$output" | jq -r '.features[]? // empty' > /tmp/mus-mgr-features.tmp
-        while IFS= read -r feature; do
-            if [ -n "$feature" ] && [ "$feature" != "null" ]; then
-                args+=("--feature" "$feature")
-            fi
-        done < /tmp/mus-mgr-features.tmp
-        rm /tmp/mus-mgr-features.tmp
-        
-        # Execute
-        if ./bin/mus-mgr version add "${args[@]}"; then
-            log "  Successfully registered $mod_id version $version_id"
-        else
-            log "  Error: Failed to register version"
+    local item
+    while IFS= read -r item; do
+        if [ -n "$item" ] && [ "$item" != "null" ]; then
+            args+=("--file" "$item")
         fi
+    done < <(echo "$output" | jq -r '.files[]? // empty')
+
+    while IFS= read -r item; do
+        if [ -n "$item" ] && [ "$item" != "null" ]; then
+            args+=("--dependency" "$item")
+        fi
+    done < <(echo "$output" | jq -r '.dependencies[]? // empty')
+
+    while IFS= read -r item; do
+        if [ -n "$item" ] && [ "$item" != "null" ]; then
+            args+=("--feature" "$item")
+        fi
+    done < <(echo "$output" | jq -r '.features[]? // empty')
+
+    if ./bin/mus-mgr version add "${args[@]}"; then
+        log "  Successfully registered $mod_id version $version_id"
+        return 0
     fi
+    log "  Error: Failed to register version $version_id for $mod_id"
+    return 1
 }
 
 list_rules() {
     echo "Configured Rules:"
     echo "-----------------"
     printf "%-30s %-20s %s\n" "Rule File" "Mod ID" "GitHub Repo"
-    
+
     for rule_file in rules/*.rule.json; do
         if [ -f "$rule_file" ]; then
             local mod_id
@@ -312,7 +305,6 @@ list_rules() {
     done
 }
 
-# Main Execution Logic
 case $COMMAND in
     list)
         list_rules
@@ -321,43 +313,46 @@ case $COMMAND in
         if [ -n "$TARGET_RULE" ]; then
             process_rule "$TARGET_RULE" "$COMMAND"
         else
-            # If interactive and no rule specified, ask user to select a rule
             if [ "$INTERACTIVE" = true ]; then
-                # Gather available rules
                 rules=(rules/*.rule.json)
                 if [ ${#rules[@]} -eq 0 ] || [ ! -e "${rules[0]}" ]; then
                     echo "No rules found in rules/ directory."
                     exit 1
                 fi
-                
+
                 echo "Available Rules:"
                 for i in "${!rules[@]}"; do
-                    # Nice display name
                     mod_id=$(jq -r '.mod_id // "unknown"' "${rules[$i]}")
                     filename=$(basename "${rules[$i]}")
                     echo "$((i+1)). $filename ($mod_id)"
                 done
-                
-                read -p "Select rule (0 for all): " selection
+
+                read -r -p "Select rule (0 for all): " selection
                 if [ "$selection" = "0" ]; then
                     for rule_file in "${rules[@]}"; do
                         process_rule "$rule_file" "$COMMAND"
                         echo "----------------------------------------"
                     done
                 elif [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -ge 1 ] && [ "$selection" -le "${#rules[@]}" ]; then
-                     process_rule "${rules[$((selection-1))]}" "$COMMAND"
+                    process_rule "${rules[$((selection-1))]}" "$COMMAND"
                 else
                     echo "Invalid selection."
                     exit 1
                 fi
             else
-                # Process all rules
+                failed=0
                 for rule_file in rules/*.rule.json; do
                     if [ -f "$rule_file" ]; then
-                        process_rule "$rule_file" "$COMMAND"
+                        if ! process_rule "$rule_file" "$COMMAND"; then
+                            failed=1
+                        fi
                         echo "----------------------------------------"
                     fi
                 done
+                if [ "$failed" -ne 0 ]; then
+                    log "One or more rules failed to process."
+                    exit 1
+                fi
             fi
         fi
         ;;

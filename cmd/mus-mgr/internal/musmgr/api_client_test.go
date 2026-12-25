@@ -1,0 +1,137 @@
+package musmgr
+
+import (
+	"context"
+	"encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+)
+
+func TestValidateAdminAPIURL(t *testing.T) {
+	okURLs := []string{
+		"https://admin.example.com/api",
+		"https://admin.example.com/api/v2/admin",
+		"http://localhost:8181/api",
+		"http://127.0.0.1:8181/api",
+		"http://[::1]:8181/api",
+	}
+	for _, u := range okURLs {
+		got, err := validateAdminAPIURL(u)
+		assert.NoError(t, err, u)
+		assert.NotContains(t, got, adminBasePath, u)
+	}
+
+	badURLs := []string{
+		"",
+		"http://admin.example.com/api",
+		"ftp://admin.example.com/api",
+		"https://user:pass@admin.example.com/api",
+	}
+	for _, u := range badURLs {
+		_, err := validateAdminAPIURL(u)
+		assert.ErrorIs(t, err, ErrInsecureAPIURL, u)
+	}
+}
+
+func TestAPIClient_RejectsRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example/steal", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	client, err := newAPIClient(srv.URL, "mus_pat_test")
+	require.NoError(t, err)
+	_, err = client.listFlags(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "redirect")
+}
+
+func TestCLI_ModVersionFlagAPIKeyAuditCommands(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	var seenAuth string
+	var seenPaths []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/admin/mods":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.MarshalWrite(w, rest.AdminMod{ID: "mod-1", Name: "Mod One", Author: "Alice", Status: "published", CreatedAt: now, UpdatedAt: now})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/admin/mods/mod-1/versions":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.MarshalWrite(w, rest.AdminModVersion{ID: "v-1", VersionID: "1.0.0", ModID: "mod-1", Status: "published", CreatedAt: now, UpdatedAt: now})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/admin/mods/mod-1/versions/1.0.0/yank":
+			_ = json.MarshalWrite(w, rest.AdminModVersion{ID: "v-1", VersionID: "1.0.0", ModID: "mod-1", Status: "yanked", CreatedAt: now, UpdatedAt: now})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v2/admin/flags/test.flag":
+			_ = json.MarshalWrite(w, rest.AdminFeatureFlag{Key: "test.flag", Enabled: true, DefaultVariant: "on", UpdatedAt: now})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/admin/flags/test.flag/overrides":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.MarshalWrite(w, rest.AdminFlagOverride{ID: "ov-1", FlagKey: "test.flag", TargetType: "account_id", TargetID: "acc-1", Variant: "on", CreatedAt: now})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/admin/api-keys":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.MarshalWrite(w, rest.AdminCreateAPIKeyResponse{
+				APIKey: rest.AdminAPIKey{ID: "k-1", AccountID: "acc-1", Name: "ci", KeyPrefix: "mus_pat_1234", Scopes: []string{"mods:write"}, CreatedAt: now},
+				Token:  "mus_pat_1234567890",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/admin/audit-logs":
+			_ = json.MarshalWrite(w, rest.AdminAuditLogsResponse{
+				Entries: []rest.AdminAuditEntry{{ID: "a-1", ActorType: "api_key", Action: "mod.create", TargetType: "mod", TargetID: "mod-1", CreatedAt: now}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.MarshalWrite(w, rest.APIErrorResponse{Error: "not found", Code: "not_found"})
+		}
+	}))
+	defer srv.Close()
+
+	baseArgs := []string{"mus-mgr", "--api-url", srv.URL + "/api", "--token", "mus_pat_secret"}
+
+	run := func(args ...string) {
+		t.Helper()
+		app := NewApp()
+		require.NoError(t, app.Run(context.Background(), append(baseArgs, args...)))
+	}
+
+	run("mod", "add", "--id", "mod-1", "--name", "Mod One", "--author", "Alice")
+	run("version", "add", "--mod-id", "mod-1", "--version-id", "1.0.0", "--set-latest", "--file", "https://github.com/org/repo/releases/download/v1/mod.zip")
+	run("version", "yank", "mod-1", "1.0.0")
+
+	flagFile := filepath.Join(t.TempDir(), "flag.json")
+	require.NoError(t, os.WriteFile(flagFile, []byte(`{"enabled":true,"salt":"s","default_variant":"on","variants":{"on":{"enabled":true}},"rules":[]}`), 0o600))
+	run("flag", "set", "test.flag", "--file", flagFile)
+	run("flag", "override-add", "test.flag", "--target-id", "acc-1", "--variant", "on")
+	run("api-key", "create", "--name", "ci", "--scope", "mods:write")
+	run("audit", "list", "--limit", "10", "--before", "2026-12-25T10:00:00.123456789Z", "--before-id", "01950000-0000-7000-8000-000000000001")
+
+	// Unknown JSON field in flag set must be rejected rather than silently dropped.
+	badFlagFile := filepath.Join(t.TempDir(), "bad_flag.json")
+	require.NoError(t, os.WriteFile(badFlagFile, []byte(`{"enabled":true,"salt":"s","default_variant":"on","variants":{"on":{"enabled":true}},"rules":[{"min_client_verison":"v2.0.0"}]}`), 0o600))
+	require.Error(t, NewApp().Run(context.Background(), append(baseArgs, "flag", "set", "test.flag", "--file", badFlagFile)))
+
+	// Expired API key status must be reported as expired rather than active.
+	past := now.Add(-time.Hour)
+	assert.Equal(t, "expired", apiKeyStatus(rest.AdminAPIKey{ExpiresAt: &past}, now))
+	assert.Equal(t, "active", apiKeyStatus(rest.AdminAPIKey{}, now))
+	assert.Equal(t, "revoked", apiKeyStatus(rest.AdminAPIKey{RevokedAt: &past}, now))
+
+	assert.Equal(t, "Bearer mus_pat_secret", seenAuth)
+	assert.Contains(t, seenPaths, "POST /api/v2/admin/mods")
+	assert.Contains(t, seenPaths, "POST /api/v2/admin/mods/mod-1/versions")
+	assert.Contains(t, seenPaths, "POST /api/v2/admin/mods/mod-1/versions/1.0.0/yank")
+	assert.Contains(t, seenPaths, "PUT /api/v2/admin/flags/test.flag")
+	assert.Contains(t, seenPaths, "POST /api/v2/admin/flags/test.flag/overrides")
+	assert.Contains(t, seenPaths, "POST /api/v2/admin/api-keys")
+	assert.Contains(t, seenPaths, "GET /api/v2/admin/audit-logs")
+}

@@ -60,6 +60,7 @@ services:
     environment:
       - TZ=Asia/Tokyo
       - ADDR=:8180
+      - ADMIN_ADDR=${ADMIN_ADDR:-}
       - METRICS_ADDR=${METRICS_ADDR:-:9090}
       - API_SCHEMAS=${API_SCHEMAS:-v1,v2}
       - DATABASE_URL=${DATABASE_URL:-}
@@ -74,6 +75,8 @@ services:
       - JWT_SIGNING_KEY=${JWT_SIGNING_KEY:-}
       - JWT_ACCESS_TTL=${JWT_ACCESS_TTL:-20m}
       - REFRESH_TOKEN_TTL=${REFRESH_TOKEN_TTL:-2160h}
+      - ALLOWED_MOD_HOSTS=${ALLOWED_MOD_HOSTS:-}
+      - MAX_MOD_FILE_BYTES=${MAX_MOD_FILE_BYTES:-268435456}
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
     depends_on:
       postgres:

@@ -29,11 +29,12 @@ func TestEmbeddedMigrations_DiscoverAndDirectives(t *testing.T) {
 	require.NoError(t, err)
 
 	sources := provider.ListSources()
-	require.Len(t, sources, 4)
+	require.Len(t, sources, 5)
 	assert.Equal(t, int64(1), sources[0].Version)
 	assert.Equal(t, int64(2), sources[1].Version)
 	assert.Equal(t, int64(3), sources[2].Version)
 	assert.Equal(t, int64(4), sources[3].Version)
+	assert.Equal(t, int64(5), sources[4].Version)
 
 	// Explicitly inspect each embedded SQL file because goose.NewProvider does not
 	// parse SQL bodies until execution time.
@@ -82,14 +83,14 @@ func TestMigrations_PostgresUpDownRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, res)
 
-	// Roll back all 4 migrations, then re-apply.
-	for range 4 {
+	// Roll back all 5 migrations, then re-apply.
+	for range 5 {
 		_, err = Down(ctx, db)
 		require.NoError(t, err)
 	}
 	res, err = Up(ctx, db)
 	require.NoError(t, err)
-	assert.Len(t, res, 4)
+	assert.Len(t, res, 5)
 }
 
 type captureDeadlineLocker struct {

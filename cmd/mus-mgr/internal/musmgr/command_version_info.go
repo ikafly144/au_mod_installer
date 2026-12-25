@@ -16,23 +16,21 @@ func (f *commandFactory) newVersionInfoCommand() *cli.Command {
 		ArgsUsage:     "<mod-id> <version-id>",
 		ShellComplete: f.makeShellComplete(f.modIDCompleter(), f.versionIDCompleter()),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if err := requireDB(cmd); err != nil {
+			if err := requireAPI(cmd); err != nil {
 				return err
 			}
 			if cmd.NArg() < 2 {
 				return fmt.Errorf("mod-id and version-id required")
 			}
-
-			repo, err := f.newRepository()
+			client, err := f.newClient()
 			if err != nil {
 				return err
 			}
-
-			modVersion, err := repo.GetModVersionDetails(cmd.Args().Get(0), cmd.Args().Get(1))
+			ver, err := client.getVersion(ctx, cmd.Args().Get(0), cmd.Args().Get(1))
 			if err != nil {
 				return err
 			}
-			b, err := json.Marshal(modVersion, jsontext.WithIndent("  "))
+			b, err := json.Marshal(ver, jsontext.WithIndent("  "))
 			if err != nil {
 				return err
 			}

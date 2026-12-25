@@ -21,6 +21,8 @@ const (
 	DefaultVersionInfoTT   = time.Duration(0)
 	DefaultJWTAccessTTL    = 20 * time.Minute
 	DefaultRefreshTokenTTL = 90 * 24 * time.Hour
+	DefaultMaxModFileBytes = int64(256 << 20)
+	maxAllowedModFileBytes = int64(2 << 30)
 	minJWTSigningKeyBytes  = 32
 	ipHashSaltDomain       = "modofus:ip-hash-salt:v1"
 )
@@ -28,6 +30,7 @@ const (
 // Config holds runtime configuration for the Mod of Us server.
 type Config struct {
 	Addr            string
+	AdminAddr       string
 	MetricsAddr     string
 	PathPrefix      string
 	APISchemas      string
@@ -41,6 +44,8 @@ type Config struct {
 	JWTSigningKey   []byte
 	JWTAccessTTL    time.Duration
 	RefreshTokenTTL time.Duration
+	AllowedModHosts []string
+	MaxModFileBytes int64
 }
 
 // ResolveDatabaseURL returns the PostgreSQL connection string.
@@ -99,6 +104,7 @@ func ResolveDatabaseURL() string {
 // Overrides allows CLI flags to override defaults before environment variables are applied.
 type Overrides struct {
 	Addr        string
+	AdminAddr   string
 	MetricsAddr string
 	PathPrefix  string
 	APISchemas  string
@@ -117,10 +123,14 @@ func Load(ov Overrides) (Config, []string, error) {
 		AutoMigrate:     ov.AutoMigrate,
 		JWTAccessTTL:    DefaultJWTAccessTTL,
 		RefreshTokenTTL: DefaultRefreshTokenTTL,
+		MaxModFileBytes: DefaultMaxModFileBytes,
 	}
 
 	if strings.TrimSpace(ov.Addr) != "" {
 		cfg.Addr = strings.TrimSpace(ov.Addr)
+	}
+	if strings.TrimSpace(ov.AdminAddr) != "" {
+		cfg.AdminAddr = strings.TrimSpace(ov.AdminAddr)
 	}
 	if strings.TrimSpace(ov.MetricsAddr) != "" {
 		cfg.MetricsAddr = strings.TrimSpace(ov.MetricsAddr)
@@ -134,6 +144,9 @@ func Load(ov Overrides) (Config, []string, error) {
 
 	if v := strings.TrimSpace(os.Getenv("ADDR")); v != "" {
 		cfg.Addr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("ADMIN_ADDR")); v != "" {
+		cfg.AdminAddr = v
 	}
 	if v := strings.TrimSpace(os.Getenv("METRICS_ADDR")); v != "" {
 		cfg.MetricsAddr = v
@@ -214,6 +227,25 @@ func Load(ov Overrides) (Config, []string, error) {
 				cfg.TrustedProxies = append(cfg.TrustedProxies, trimmed)
 			}
 		}
+	}
+
+	if rawHosts := os.Getenv("ALLOWED_MOD_HOSTS"); rawHosts != "" {
+		for h := range strings.SplitSeq(rawHosts, ",") {
+			if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" {
+				cfg.AllowedModHosts = append(cfg.AllowedModHosts, trimmed)
+			}
+		}
+	}
+
+	if rawMaxBytes := strings.TrimSpace(os.Getenv("MAX_MOD_FILE_BYTES")); rawMaxBytes != "" {
+		parsed, err := strconv.ParseInt(rawMaxBytes, 10, 64)
+		if err != nil {
+			return Config{}, warnings, fmt.Errorf("invalid MAX_MOD_FILE_BYTES value %q: %w", rawMaxBytes, err)
+		}
+		if parsed < 1 || parsed > maxAllowedModFileBytes {
+			return Config{}, warnings, fmt.Errorf("invalid MAX_MOD_FILE_BYTES value %d: must be between 1 and %d", parsed, maxAllowedModFileBytes)
+		}
+		cfg.MaxModFileBytes = parsed
 	}
 
 	return cfg, warnings, nil
