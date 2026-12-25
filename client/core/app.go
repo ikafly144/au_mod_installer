@@ -623,7 +623,24 @@ func (a *App) DetectGamePath() (string, error) {
 	return aumgr.GetAmongUsDir()
 }
 
-func (a *App) DetectLauncherType(path string) aumgr.LauncherType {
+type (
+	LauncherType         = aumgr.LauncherType
+	DetectedInstallation = aumgr.DetectedInstallation
+)
+
+const (
+	LauncherUnknown   = aumgr.LauncherUnknown
+	LauncherSteam     = aumgr.LauncherSteam
+	LauncherEpicGames = aumgr.LauncherEpicGames
+	LauncherMicrosoft = aumgr.LauncherMicrosoft
+	LauncherItch      = aumgr.LauncherItch
+)
+
+func (a *App) DetectGameInstallations() []DetectedInstallation {
+	return aumgr.DetectAmongUsInstallations()
+}
+
+func (a *App) DetectLauncherType(path string) LauncherType {
 	return aumgr.DetectLauncherType(path)
 }
 
