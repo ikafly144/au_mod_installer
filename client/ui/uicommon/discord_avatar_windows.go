@@ -94,8 +94,9 @@ type DiscordAvatarCache struct {
 	images     map[uint64]image.Image
 	fetchedURL map[uint64]string
 	retryAfter map[uint64]time.Time
-	loading    map[uint64]bool
+	waiters    map[uint64][]func()
 	client     *http.Client
+	dispatch   func(func())
 }
 
 // NewDiscordAvatarCache constructs a thread-safe avatar cache with bounded HTTP fetches.
@@ -104,7 +105,8 @@ func NewDiscordAvatarCache() *DiscordAvatarCache {
 		images:     make(map[uint64]image.Image),
 		fetchedURL: make(map[uint64]string),
 		retryAfter: make(map[uint64]time.Time),
-		loading:    make(map[uint64]bool),
+		waiters:    make(map[uint64][]func()),
+		dispatch:   fyne.Do,
 		client: &http.Client{
 			Timeout: 10 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -174,6 +176,7 @@ func (c *DiscordAvatarCache) RefreshCanvas(target *canvas.Image, userID uint64, 
 }
 
 // EnsureLoaded asynchronously fetches and decodes a Discord avatar if not already cached or in flight.
+// Callers arriving while a download is already in flight are queued and all notified on completion.
 func (c *DiscordAvatarCache) EnsureLoaded(userID uint64, avatarURL string, onLoaded func()) {
 	if c == nil || userID == 0 {
 		return
@@ -185,9 +188,20 @@ func (c *DiscordAvatarCache) EnsureLoaded(userID uint64, avatarURL string, onLoa
 		}
 		return
 	}
+	c.ensureLoadedURL(userID, safeURL, onLoaded)
+}
+
+func (c *DiscordAvatarCache) ensureLoadedURL(userID uint64, safeURL string, onLoaded func()) {
 	now := time.Now()
 	c.mu.Lock()
-	if c.fetchedURL[userID] == safeURL || c.loading[userID] {
+	if c.fetchedURL[userID] == safeURL {
+		c.mu.Unlock()
+		return
+	}
+	if existing, inFlight := c.waiters[userID]; inFlight {
+		if onLoaded != nil {
+			c.waiters[userID] = append(existing, onLoaded)
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -195,7 +209,11 @@ func (c *DiscordAvatarCache) EnsureLoaded(userID uint64, avatarURL string, onLoa
 		c.mu.Unlock()
 		return
 	}
-	c.loading[userID] = true
+	var list []func()
+	if onLoaded != nil {
+		list = []func(){onLoaded}
+	}
+	c.waiters[userID] = list
 	c.mu.Unlock()
 
 	go func(targetUserID uint64, targetURL string) {
@@ -225,7 +243,8 @@ func (c *DiscordAvatarCache) EnsureLoaded(userID uint64, avatarURL string, onLoa
 		}
 
 		c.mu.Lock()
-		delete(c.loading, targetUserID)
+		callbacks := c.waiters[targetUserID]
+		delete(c.waiters, targetUserID)
 		if decoded != nil {
 			c.images[targetUserID] = decoded
 			c.fetchedURL[targetUserID] = targetURL
@@ -233,10 +252,18 @@ func (c *DiscordAvatarCache) EnsureLoaded(userID uint64, avatarURL string, onLoa
 		} else {
 			c.retryAfter[targetUserID] = time.Now().Add(avatarRetryBackoff)
 		}
+		dispatch := c.dispatch
 		c.mu.Unlock()
 
-		if decoded != nil && onLoaded != nil {
-			fyne.Do(onLoaded)
+		if decoded != nil && len(callbacks) > 0 {
+			if dispatch == nil {
+				dispatch = fyne.Do
+			}
+			dispatch(func() {
+				for _, cb := range callbacks {
+					cb()
+				}
+			})
 		}
 	}(userID, safeURL)
 }

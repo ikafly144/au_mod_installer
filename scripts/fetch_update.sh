@@ -7,6 +7,7 @@ COMMAND=""
 TARGET_RULE=""
 API_URL="${MUS_API_URL:-}"
 API_TOKEN="${MUS_API_TOKEN:-}"
+API_TOKEN_FILE="${MUS_API_TOKEN_FILE:-}"
 DRY_RUN=false
 VERBOSE=false
 BUILD=true
@@ -26,6 +27,7 @@ usage() {
     echo "  --rule <file>           Target a specific rule file"
     echo "  --api-url <url>         Admin API base URL (or set MUS_API_URL)"
     echo "  --token <token>         Admin API PAT (or set MUS_API_TOKEN)"
+    echo "  --token-file <path>     Path to Admin API PAT file ('-' for stdin; or set MUS_API_TOKEN_FILE)"
     echo "  --dry-run               Show what would happen without making changes"
     echo "  --no-build              Skip building tools (if already built)"
     echo "  --build-source <source> Set build source: 'local' or 'module' (default: module)"
@@ -72,6 +74,10 @@ while [[ $# -gt 0 ]]; do
             API_TOKEN="$2"
             shift 2
             ;;
+        --token-file)
+            API_TOKEN_FILE="$2"
+            shift 2
+            ;;
         --dry-run)
             DRY_RUN=true
             shift
@@ -116,9 +122,9 @@ if [ -z "$COMMAND" ]; then
 fi
 
 if [ "$COMMAND" != "list" ] && [ "$DRY_RUN" = false ]; then
-    if [ -z "$API_URL" ] || [ -z "$API_TOKEN" ]; then
-        echo "Error: MUS_API_URL and MUS_API_TOKEN are required for '$COMMAND' (unless --dry-run is used)."
-        echo "Set MUS_API_URL / MUS_API_TOKEN environment variables or use --api-url / --token."
+    if [ -z "$API_URL" ] || { [ -z "$API_TOKEN" ] && [ -z "$API_TOKEN_FILE" ]; }; then
+        echo "Error: MUS_API_URL and MUS_API_TOKEN (or MUS_API_TOKEN_FILE) are required for '$COMMAND' (unless --dry-run is used)."
+        echo "Set MUS_API_URL / MUS_API_TOKEN / MUS_API_TOKEN_FILE environment variables or use --api-url / --token / --token-file."
         exit 1
     fi
 fi
@@ -129,6 +135,9 @@ fi
 if [ -n "$API_TOKEN" ]; then
     export MUS_API_TOKEN="$API_TOKEN"
 fi
+if [ -n "$API_TOKEN_FILE" ]; then
+    export MUS_API_TOKEN_FILE="$API_TOKEN_FILE"
+fi
 
 cd "$(dirname "$0")/.." || exit 1
 
@@ -136,6 +145,9 @@ if ! command -v jq &> /dev/null; then
     echo "Error: jq is required but not installed."
     exit 1
 fi
+
+MUS_MGR_BIN="./bin/mus-mgr"
+FETCH_GH_RELEASE_BIN="./bin/fetch-gh-release"
 
 if [ "$BUILD" = true ] && [ "$COMMAND" != "list" ]; then
     log "Building tools (Source: $BUILD_SOURCE)..."
@@ -149,6 +161,19 @@ if [ "$BUILD" = true ] && [ "$COMMAND" != "list" ]; then
     else
         go build -o bin/fetch-gh-release ./cmd/fetch-gh-release
         go build -o bin/mus-mgr ./cmd/mus-mgr
+    fi
+elif [ "$COMMAND" != "list" ]; then
+    if command -v mus-mgr &> /dev/null; then
+        MUS_MGR_BIN="$(command -v mus-mgr)"
+    elif [ ! -x "$MUS_MGR_BIN" ]; then
+        echo "Error: mus-mgr binary not found in PATH or ./bin/mus-mgr"
+        exit 1
+    fi
+    if command -v fetch-gh-release &> /dev/null; then
+        FETCH_GH_RELEASE_BIN="$(command -v fetch-gh-release)"
+    elif [ ! -x "$FETCH_GH_RELEASE_BIN" ]; then
+        echo "Error: fetch-gh-release binary not found in PATH or ./bin/fetch-gh-release"
+        exit 1
     fi
 fi
 
@@ -167,7 +192,7 @@ process_rule() {
     if [ "$INTERACTIVE" = true ]; then
         log "Fetching available releases..."
         local releases_json
-        if ! releases_json=$(./bin/fetch-gh-release -rule "$rule_file" -list); then
+        if ! releases_json=$("$FETCH_GH_RELEASE_BIN" -rule "$rule_file" -list); then
             log "Error: Failed to fetch releases list"
             return 1
         fi
@@ -211,7 +236,7 @@ process_rule() {
         fetch_args+=(-tag "$target_tag")
     fi
 
-    if ! output=$(./bin/fetch-gh-release "${fetch_args[@]}"); then
+    if ! output=$("$FETCH_GH_RELEASE_BIN" "${fetch_args[@]}"); then
         log "Error: Failed to fetch release info for $rule_file"
         return 1
     fi
@@ -234,9 +259,9 @@ process_rule() {
     debug "Latest version for $mod_id is $version_id"
 
     local version_exists=false
-    if [ -n "$API_URL" ] && [ -n "$API_TOKEN" ]; then
+    if [ -n "$API_URL" ] && { [ -n "$API_TOKEN" ] || [ -n "$API_TOKEN_FILE" ]; }; then
         local versions_out
-        if ! versions_out=$(./bin/mus-mgr version list "$mod_id"); then
+        if ! versions_out=$("$MUS_MGR_BIN" version list "$mod_id"); then
             log "Error: Failed to list existing versions for $mod_id via Admin API"
             return 1
         fi
@@ -281,7 +306,7 @@ process_rule() {
         fi
     done < <(echo "$output" | jq -r '.features[]? // empty')
 
-    if ./bin/mus-mgr version add "${args[@]}"; then
+    if "$MUS_MGR_BIN" version add "${args[@]}"; then
         log "  Successfully registered $mod_id version $version_id"
         return 0
     fi

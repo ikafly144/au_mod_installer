@@ -5,11 +5,13 @@ set -euo pipefail
 
 API_URL="${MUS_API_URL:-}"
 API_TOKEN="${MUS_API_TOKEN:-}"
+API_TOKEN_FILE="${MUS_API_TOKEN_FILE:-}"
 RULE_FILE=""
 MOD_NAME=""
 MOD_AUTHOR=""
 MOD_DESC=""
 MOD_THUMBNAIL=""
+BUILD=true
 BUILD_SOURCE="module"
 BUILD_VERSION="latest"
 DRY_RUN=false
@@ -25,7 +27,9 @@ usage() {
     echo "  --thumbnail <url>       Mod thumbnail URL (https)"
     echo "  --api-url <url>         Admin API base URL (or set MUS_API_URL)"
     echo "  --token <token>         Admin API PAT (or set MUS_API_TOKEN)"
+    echo "  --token-file <path>     Path to Admin API PAT file ('-' for stdin; or set MUS_API_TOKEN_FILE)"
     echo "  --dry-run               Print command without executing"
+    echo "  --no-build              Skip building mus-mgr (prefer PATH, fallback ./bin/mus-mgr)"
     echo "  --build-source <source> Set build source: 'local' or 'module' (default: module)"
     echo "  --build-version <ver>   Set build version for module source (default: latest)"
     echo "  --help                  Show this help message"
@@ -61,6 +65,14 @@ while [[ $# -gt 0 ]]; do
         --token)
             API_TOKEN="$2"
             shift 2
+            ;;
+        --token-file)
+            API_TOKEN_FILE="$2"
+            shift 2
+            ;;
+        --no-build)
+            BUILD=false
+            shift 1
             ;;
         --build-source)
             BUILD_SOURCE="$2"
@@ -99,14 +111,22 @@ if ! command -v jq &> /dev/null; then
     exit 1
 fi
 
-if [ "$DRY_RUN" = false ] && { [ -z "$API_URL" ] || [ -z "$API_TOKEN" ]; }; then
-    echo "Error: MUS_API_URL and MUS_API_TOKEN are required (unless --dry-run is used)."
+if [ "$DRY_RUN" = false ] && { [ -z "$API_URL" ] || { [ -z "$API_TOKEN" ] && [ -z "$API_TOKEN_FILE" ]; }; }; then
+    echo "Error: MUS_API_URL and MUS_API_TOKEN (or MUS_API_TOKEN_FILE) are required (unless --dry-run is used)."
     exit 1
 fi
 
 cd "$(dirname "$0")/.." || exit 1
 
-if [ ! -f "bin/mus-mgr" ]; then
+MUS_MGR_BIN="./bin/mus-mgr"
+if [ "$BUILD" = false ]; then
+    if command -v mus-mgr &> /dev/null; then
+        MUS_MGR_BIN="$(command -v mus-mgr)"
+    elif [ ! -x "$MUS_MGR_BIN" ]; then
+        echo "Error: mus-mgr binary not found in PATH or ./bin/mus-mgr"
+        exit 1
+    fi
+elif [ ! -f "bin/mus-mgr" ]; then
     echo "Building mus-mgr (Source: $BUILD_SOURCE)..."
     mkdir -p bin
 
@@ -168,8 +188,11 @@ fi
 if [ -n "$API_TOKEN" ]; then
     export MUS_API_TOKEN="$API_TOKEN"
 fi
+if [ -n "$API_TOKEN_FILE" ]; then
+    export MUS_API_TOKEN_FILE="$API_TOKEN_FILE"
+fi
 
-CMD=(./bin/mus-mgr mod add --id "$MOD_ID" --name "$MOD_NAME" --author "$MOD_AUTHOR")
+CMD=("$MUS_MGR_BIN" mod add --id "$MOD_ID" --name "$MOD_NAME" --author "$MOD_AUTHOR")
 
 if [ -n "$MOD_DESC" ]; then
     CMD+=(--desc "$MOD_DESC")

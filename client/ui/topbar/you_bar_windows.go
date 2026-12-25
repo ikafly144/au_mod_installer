@@ -40,11 +40,18 @@ type YouBar struct {
 
 	activePopup *widget.PopUp
 
-	mu           sync.Mutex
-	closed       bool
-	waitingReady bool
-	readyCbID    int
-	logoutCbID   int
+	mu              sync.Mutex
+	closed          bool
+	waitingReady    bool
+	readyCbID       int
+	logoutCbID      int
+	lastRendered    bool
+	lastConnecting  bool
+	lastConnected   bool
+	lastUserID      uint64
+	lastAvatarURL   string
+	lastStatus      discordsdk.StatusType
+	lastDisplayName string
 }
 
 // NewYouBar creates the right-aligned user profile and settings control bar.
@@ -190,10 +197,17 @@ func (y *YouBar) Refresh() {
 	}
 
 	if ds := y.discordService(); ds != nil && ds.IsConnecting() {
-		avatarObj := uicommon.NewDiscordAvatarWidget(y.avatars, 0, "", discordsdk.StatusTypeOffline, youBarAvatarSize, youBarStatusDotSize)
-		y.avatarSlot.Objects = []fyne.CanvasObject{avatarObj}
-		y.avatarSlot.Refresh()
-		y.nameLabel.SetText(lang.LocalizeKey("topbar.you.connecting", "Connecting..."))
+		y.mu.Lock()
+		unchanged := y.lastRendered && y.lastConnecting
+		y.lastRendered = true
+		y.lastConnecting = true
+		y.mu.Unlock()
+		if !unchanged {
+			avatarObj := uicommon.NewDiscordAvatarWidget(y.avatars, 0, "", discordsdk.StatusTypeOffline, youBarAvatarSize, youBarStatusDotSize)
+			y.avatarSlot.Objects = []fyne.CanvasObject{avatarObj}
+			y.avatarSlot.Refresh()
+			y.nameLabel.SetText(lang.LocalizeKey("topbar.you.connecting", "Connecting..."))
+		}
 		y.watchDiscordReady(ds)
 		return
 	}
@@ -202,6 +216,25 @@ func (y *YouBar) Refresh() {
 	status := prof.Status
 	if !connected {
 		status = discordsdk.StatusTypeOffline
+	}
+	y.mu.Lock()
+	unchanged := y.lastRendered &&
+		!y.lastConnecting &&
+		y.lastConnected == connected &&
+		y.lastUserID == prof.UserID &&
+		y.lastAvatarURL == prof.AvatarURL &&
+		y.lastStatus == status &&
+		y.lastDisplayName == prof.DisplayName
+	y.lastRendered = true
+	y.lastConnecting = false
+	y.lastConnected = connected
+	y.lastUserID = prof.UserID
+	y.lastAvatarURL = prof.AvatarURL
+	y.lastStatus = status
+	y.lastDisplayName = prof.DisplayName
+	y.mu.Unlock()
+	if unchanged {
+		return
 	}
 	avatarObj := uicommon.NewDiscordAvatarWidget(y.avatars, prof.UserID, prof.AvatarURL, status, youBarAvatarSize, youBarStatusDotSize)
 	y.avatarSlot.Objects = []fyne.CanvasObject{avatarObj}

@@ -3,12 +3,20 @@
 package uicommon
 
 import (
+	"bytes"
+	"image"
 	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDiscordAvatarLayoutStaysSquare(t *testing.T) {
@@ -92,4 +100,51 @@ func TestDiscordAvatarLayoutStaysSquare(t *testing.T) {
 			assert.Equal(t, tt.wantDotSz, dot.Size())
 		})
 	}
+}
+
+func TestDiscordAvatarCacheNotifiesAllWaiters(t *testing.T) {
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	require.NoError(t, png.Encode(&pngBuf, img))
+	pngBytes := pngBuf.Bytes()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	done := make(chan struct{})
+	cache := NewDiscordAvatarCache()
+	cache.client = srv.Client()
+	cache.dispatch = func(fn func()) {
+		fn()
+		close(done)
+	}
+
+	var mu sync.Mutex
+	calls := 0
+	cb1 := func() { mu.Lock(); calls++; mu.Unlock() }
+	cb2 := func() { mu.Lock(); calls++; mu.Unlock() }
+
+	cache.ensureLoadedURL(42, srv.URL+"/avatar.png", cb1)
+	<-started
+	cache.ensureLoadedURL(42, srv.URL+"/avatar.png", cb2)
+	close(release)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for avatar callbacks")
+	}
+
+	mu.Lock()
+	assert.Equal(t, 2, calls)
+	mu.Unlock()
+	assert.Equal(t, image.Pt(2, 2), cache.Image(42, 32).Bounds().Size())
 }
