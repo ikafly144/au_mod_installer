@@ -37,19 +37,44 @@ func LauncherFromString(s string) LauncherType {
 }
 
 func DetectLauncherType(amongUsDir string) LauncherType {
-	if filepath.Base(amongUsDir) == "Among Us.exe" {
+	amongUsDir = strings.TrimSpace(amongUsDir)
+	if amongUsDir == "" {
+		return LauncherUnknown
+	}
+	if strings.EqualFold(filepath.Base(amongUsDir), "Among Us.exe") {
 		amongUsDir = filepath.Dir(amongUsDir)
 	}
-	if filepath.Base(amongUsDir) == "Among Us" && (strings.Contains(amongUsDir, "Steam") || strings.Contains(amongUsDir, "steamapps")) {
+	amongUsDir = filepath.Clean(amongUsDir)
+
+	// 1. Inspect files/folders inside the installation directory (works in custom locations).
+	if lt := detectLauncherFromFiles(amongUsDir); lt != LauncherUnknown {
+		return lt
+	}
+
+	// 2. Match against launcher metadata (Steam libraryfolders.vdf, Epic manifests, AppModel).
+	if lt := detectLauncherFromMetadata(amongUsDir); lt != LauncherUnknown {
+		return lt
+	}
+
+	// 3. Fallback to case-insensitive path heuristics.
+	return detectLauncherFromPath(amongUsDir)
+}
+
+func detectLauncherFromPath(amongUsDir string) LauncherType {
+	lowerPath := strings.ToLower(amongUsDir)
+	lowerBase := strings.ToLower(filepath.Base(amongUsDir))
+
+	if lowerBase == "among us" && (strings.Contains(lowerPath, "steam") || strings.Contains(lowerPath, "steamapps")) {
 		return LauncherSteam
 	}
-	if filepath.Base(amongUsDir) == "AmongUs" && strings.Contains(amongUsDir, "Epic Games") {
+	if lowerBase == "amongus" && strings.Contains(lowerPath, "epic games") {
 		return LauncherEpicGames
 	}
-	if strings.Contains(amongUsDir, "Innersloth.AmongUs") && strings.Contains(amongUsDir, "WindowsApps") {
+	if (strings.Contains(lowerPath, "innersloth.amongus") && strings.Contains(lowerPath, "windowsapps")) ||
+		strings.Contains(lowerPath, "xboxgames") {
 		return LauncherMicrosoft
 	}
-	if strings.Contains(amongUsDir, "among-us") && strings.Contains(amongUsDir, "AmongUsItch") {
+	if strings.Contains(lowerPath, "among-us") && (strings.Contains(lowerPath, "amongusitch") || strings.Contains(lowerPath, "itch")) {
 		return LauncherItch
 	}
 	return LauncherUnknown
