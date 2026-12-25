@@ -227,17 +227,54 @@ func (s *DiscordService) SendActivityJoinRequest(userId uint64, callback func(er
 }
 
 func (s *DiscordService) SendActivityJoinRequestReply(invite *discord.ActivityInvite, callback func(error)) {
+	if s == nil || s.client == nil || invite == nil {
+		if callback != nil {
+			callback(ErrNotLoggedIn)
+		}
+		return
+	}
 	s.client.SendActivityJoinRequestReply(invite, func(result *discord.ClientResult) {
-		if !result.Successful() {
-			slog.Warn("Failed to send Discord activity join request reply", "error", result.ErrorCode())
+		if result == nil || !result.Successful() {
+			err := clientResultError("send activity join request reply", result)
+			slog.Warn("Failed to send Discord activity join request reply", "error", err)
 			if callback != nil {
-				callback(fmt.Errorf("failed with error code: %d", result.ErrorCode()))
+				callback(err)
 			}
 		} else {
 			slog.Info("Successfully replied to Discord activity join request")
 			if callback != nil {
 				callback(nil)
 			}
+		}
+	})
+}
+
+// SetActivityJoinCallback registers a handler invoked when Discord delivers a game join secret.
+func (s *DiscordService) SetActivityJoinCallback(callback func(secret string)) {
+	if s == nil || s.client == nil {
+		return
+	}
+	s.client.SetActivityJoinCallback(callback)
+}
+
+// AcceptActivityInvite accepts an incoming Discord activity invite and returns the resolved join secret.
+func (s *DiscordService) AcceptActivityInvite(invite *discord.ActivityInvite, callback func(secret string, err error)) {
+	if s == nil || s.client == nil || invite == nil {
+		if callback != nil {
+			callback("", ErrNotLoggedIn)
+		}
+		return
+	}
+	s.client.AcceptActivityInvite(invite, func(result *discord.ClientResult, secret string) {
+		if result == nil || !result.Successful() {
+			err := clientResultError("accept activity invite", result)
+			if callback != nil {
+				callback("", err)
+			}
+			return
+		}
+		if callback != nil {
+			callback(secret, nil)
 		}
 	})
 }

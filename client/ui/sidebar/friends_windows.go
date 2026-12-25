@@ -18,8 +18,7 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
-	discordsdk "github.com/ikafly144/discord_social_sdk"
-
+	"github.com/ikafly144/au_mod_installer/v2/client/core/invites"
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
@@ -37,8 +36,8 @@ type Callbacks struct {
 	IsFriendInSameRoom  func(userID uint64) bool
 	InSameRoomUserIDs   func() map[uint64]bool
 	GetMyLobbyContext   func() (lobbyHash string, shareURL string)
-	OnAcceptInvite      func(invite *discordsdk.ActivityInvite)
-	OnAcceptJoinRequest func(invite *discordsdk.ActivityInvite)
+	OnAcceptInvite      func(inviteID string)
+	OnAcceptJoinRequest func(inviteID string)
 	OnSendInvite        func(userID uint64, displayName string, onDone func(error))
 	OnSendJoinRequest   func(userID uint64, displayName string, onDone func(error))
 }
@@ -49,7 +48,7 @@ type FriendsSidebar struct {
 	avatars *uicommon.DiscordAvatarCache
 	cb      Callbacks
 
-	pendingStore *PendingStore[*discordsdk.ActivityInvite]
+	pendingSubID int
 
 	root             fyne.CanvasObject
 	connectingView   fyne.CanvasObject
@@ -84,15 +83,11 @@ func NewFriendsSidebar(state *uicommon.State, avatars *uicommon.DiscordAvatarCac
 		avatars:      avatars,
 		cb:           cb,
 		stopTickerCh: make(chan struct{}),
-		pendingStore: NewPendingStore(DefaultPendingInviteTTL, time.Now, func(inv *discordsdk.ActivityInvite) {
-			if inv != nil {
-				inv.Drop()
-			}
-		}),
 	}
 
 	s.buildUI()
 	s.registerDiscordCallbacks()
+	s.registerInviteCallbacks()
 	s.startExpiryTicker()
 	s.Refresh()
 
@@ -220,13 +215,24 @@ func (s *FriendsSidebar) registerDiscordCallbacks() {
 		fyne.Do(s.Refresh)
 	})
 	s.logoutCbID = ds.AddLogoutCallback(func() {
-		s.pendingStore.ClearAll()
 		fyne.Do(func() {
 			s.dismissActivePopup()
 			s.renderPending()
 			s.Refresh()
 		})
 	})
+}
+
+func (s *FriendsSidebar) registerInviteCallbacks() {
+	if s.state == nil || s.state.Core == nil || s.state.Core.Invites == nil {
+		return
+	}
+	s.pendingSubID = s.state.Core.Invites.Subscribe(func(_ []invites.PendingInvite) {
+		if !s.isClosed() {
+			fyne.Do(s.renderPending)
+		}
+	})
+	fyne.Do(s.renderPending)
 }
 
 func (s *FriendsSidebar) startExpiryTicker() {
@@ -238,8 +244,8 @@ func (s *FriendsSidebar) startExpiryTicker() {
 			case <-s.stopTickerCh:
 				return
 			case <-ticker.C:
-				if s.pendingStore.PruneExpired() > 0 {
-					fyne.Do(s.renderPending)
+				if s.state != nil && s.state.Core != nil && s.state.Core.Invites != nil {
+					s.state.Core.Invites.PruneExpired()
 				}
 			}
 		}
@@ -251,7 +257,7 @@ func (s *FriendsSidebar) DismissPopups() {
 	s.dismissActivePopup()
 }
 
-// Close unregisters Discord callbacks, stops the expiry ticker, and drops all pending ActivityInvite handles.
+// Close unregisters Discord/invite callbacks and stops the expiry ticker.
 func (s *FriendsSidebar) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -262,9 +268,11 @@ func (s *FriendsSidebar) Close() {
 	relCbID := s.relCbID
 	readyCbID := s.readyCbID
 	logoutCbID := s.logoutCbID
+	pendingSubID := s.pendingSubID
 	s.relCbID = 0
 	s.readyCbID = 0
 	s.logoutCbID = 0
+	s.pendingSubID = 0
 	s.mu.Unlock()
 
 	s.stopTickerOnce.Do(func() {
@@ -277,9 +285,11 @@ func (s *FriendsSidebar) Close() {
 		ds.RemoveClientReadyCallback(readyCbID)
 		ds.RemoveLogoutCallback(logoutCbID)
 	}
+	if s.state != nil && s.state.Core != nil && s.state.Core.Invites != nil {
+		s.state.Core.Invites.Unsubscribe(pendingSubID)
+	}
 
 	s.dismissActivePopup()
-	s.pendingStore.Close()
 }
 
 func (s *FriendsSidebar) isClosed() bool {
@@ -403,7 +413,7 @@ func (s *FriendsSidebar) renderSnapshot(snap discord.RelationshipsSnapshot, prox
 		switch {
 		case f.PlayingModOfUs:
 			playing = append(playing, f)
-		case f.Status != discordsdk.StatusTypeOffline && f.Status != discordsdk.StatusTypeInvisible:
+		case f.Status.IsOnline():
 			onlineElsewhere = append(onlineElsewhere, f)
 		default:
 			offline = append(offline, f)
@@ -938,11 +948,11 @@ func statusSubtitleForEntry(entry discord.RelationshipEntry) string {
 		return lang.LocalizeKey("sidebar.status.playing_modofus", "Playing Mod of Us")
 	}
 	switch entry.Status {
-	case discordsdk.StatusTypeOnline:
+	case discord.PresenceOnline:
 		return lang.LocalizeKey("sidebar.status.online", "Online")
-	case discordsdk.StatusTypeIdle, discordsdk.StatusTypeStreaming:
+	case discord.PresenceIdle, discord.PresenceStreaming:
 		return lang.LocalizeKey("sidebar.status.idle", "Idle")
-	case discordsdk.StatusTypeDnd:
+	case discord.PresenceDnd:
 		return lang.LocalizeKey("sidebar.status.dnd", "Do Not Disturb")
 	default:
 		return lang.LocalizeKey("sidebar.status.offline", "Offline")

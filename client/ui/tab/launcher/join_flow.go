@@ -4,7 +4,6 @@ package launcher
 
 import (
 	"errors"
-	"fmt"
 	_ "image/gif"
 	_ "image/jpeg"
 	"log/slog"
@@ -21,8 +20,6 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
-	discordsdk "github.com/ikafly144/discord_social_sdk"
-
 	"github.com/ikafly144/au_mod_installer/v2/client/core"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/profiles"
 	"github.com/ikafly144/au_mod_installer/v2/client/platform/clipboard"
@@ -33,19 +30,6 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 	"github.com/ikafly144/au_mod_installer/v2/pkg/profile"
 )
-
-func (l *Launcher) SetOnPendingInvite(fn func(invite *discordsdk.ActivityInvite, senderName string)) {
-	l.callbackMu.Lock()
-	l.onPendingInvite = fn
-	l.callbackMu.Unlock()
-}
-
-// SetOnPendingJoinRequest registers the handler that receives ownership of incoming join requests.
-func (l *Launcher) SetOnPendingJoinRequest(fn func(invite *discordsdk.ActivityInvite, senderName string)) {
-	l.callbackMu.Lock()
-	l.onPendingJoinRequest = fn
-	l.callbackMu.Unlock()
-}
 
 // SetOnRoomShareStateChanged registers a callback notified when active room sharing starts or stops.
 func (l *Launcher) SetOnRoomShareStateChanged(fn func(hasActiveShare bool)) {
@@ -108,79 +92,6 @@ func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision prox
 		ServerBase: l.state.Rest.ServerBaseURL(),
 	}
 	l.handleGameLinkWithVoiceDecision(gameLink, presetDecision, allowDiscordFallback)
-}
-
-func (l *Launcher) getDiscordUserName(userID uint64) string {
-	if l.state != nil && l.state.Core != nil && l.state.Core.DiscordService != nil {
-		return l.state.Core.DiscordService.GetUserDisplayName(userID)
-	}
-	return fmt.Sprintf("User %d", userID)
-}
-
-func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
-	if invite == nil {
-		return
-	}
-	clonedInvite := new(discordsdk.ActivityInvite)
-	clonedInvite.Clone(invite)
-
-	switch clonedInvite.Type() {
-	case discordsdk.ActivityActionTypesJoinRequest:
-		senderID := clonedInvite.SenderId()
-		senderName := l.getDiscordUserName(senderID)
-
-		if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
-			l.state.Core.DiscordService.SendActivityJoinRequestReply(clonedInvite, func(err error) {
-				defer clonedInvite.Drop()
-				if err != nil {
-					slog.Warn("Failed to auto-accept Discord join request", "error", err, "senderID", senderID)
-					return
-				}
-				notify.Notify(
-					lang.LocalizeKey("notification.join_request_auto_accepted.title", "Join Request Auto-Accepted"),
-					lang.LocalizeKey("notification.join_request_auto_accepted.message", "Automatically accepted {{.Name}}'s join request.", map[string]any{"Name": senderName}),
-				)
-			})
-			return
-		}
-
-		notify.Notify(
-			lang.LocalizeKey("notification.join_request.title", "Join Request Received"),
-			lang.LocalizeKey("notification.join_request.message", "{{.Name}} has requested to join your game.", map[string]any{"Name": senderName}),
-		)
-
-		l.callbackMu.RLock()
-		onJoinReq := l.onPendingJoinRequest
-		l.callbackMu.RUnlock()
-		if onJoinReq != nil {
-			onJoinReq(clonedInvite, senderName)
-		} else {
-			clonedInvite.Drop()
-		}
-
-	case discordsdk.ActivityActionTypesJoin:
-		if l.joinGuard.MarkInviteMessageHandled(clonedInvite.MessageId()) {
-			clonedInvite.Drop()
-			return
-		}
-		senderName := l.getDiscordUserName(clonedInvite.SenderId())
-
-		notify.Notify(
-			lang.LocalizeKey("notification.invite.title", "Game Invite Received"),
-			lang.LocalizeKey("notification.invite.message_from_user", "{{.Name}} has invited you to join their game.", map[string]any{"Name": senderName}),
-		)
-
-		l.callbackMu.RLock()
-		onInv := l.onPendingInvite
-		l.callbackMu.RUnlock()
-		if onInv != nil {
-			onInv(clonedInvite, senderName)
-		} else {
-			clonedInvite.Drop()
-		}
-	default:
-		clonedInvite.Drop()
-	}
 }
 
 func (l *Launcher) shareProfile(prof profile.Profile) {

@@ -3,6 +3,7 @@ package discord
 import (
 	"testing"
 
+	discord "github.com/ikafly144/discord_social_sdk"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -56,4 +57,21 @@ func TestCanJoinFriendActivity(t *testing.T) {
 	assert.True(t, canJoinFriendActivity(false, true, joinable, "", 1, 15))
 	assert.True(t, canJoinFriendActivity(false, true, joinable, "", 1, 0))
 	assert.True(t, canJoinFriendActivity(false, false, "", "https://example.com/j", 1, 15))
+}
+
+func TestPresenceStatusMappingAndIsOnline(t *testing.T) {
+	assert.Equal(t, PresenceOnline, presenceStatusFromSDK(discord.StatusTypeOnline))
+	assert.Equal(t, PresenceIdle, presenceStatusFromSDK(discord.StatusTypeIdle))
+	assert.Equal(t, PresenceStreaming, presenceStatusFromSDK(discord.StatusTypeStreaming))
+	assert.Equal(t, PresenceDnd, presenceStatusFromSDK(discord.StatusTypeDnd))
+	assert.Equal(t, PresenceInvisible, presenceStatusFromSDK(discord.StatusTypeInvisible))
+	assert.Equal(t, PresenceOffline, presenceStatusFromSDK(discord.StatusTypeOffline))
+	assert.Equal(t, PresenceOffline, presenceStatusFromSDK(discord.StatusType(999)))
+
+	assert.True(t, PresenceOnline.IsOnline())
+	assert.True(t, PresenceIdle.IsOnline())
+	assert.True(t, PresenceStreaming.IsOnline())
+	assert.True(t, PresenceDnd.IsOnline())
+	assert.False(t, PresenceOffline.IsOnline())
+	assert.False(t, PresenceInvisible.IsOnline())
 }

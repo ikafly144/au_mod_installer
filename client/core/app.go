@@ -22,6 +22,7 @@ import (
 	sdk "github.com/ikafly144/discord_social_sdk"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/core/epic"
+	"github.com/ikafly144/au_mod_installer/v2/client/core/invites"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/ports"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/updater"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/voice"
@@ -58,6 +59,7 @@ type App struct {
 	Updater        *updater.Service
 	Voice          *voice.Manager
 	Epic           *epic.Service
+	Invites        *invites.Manager
 
 	// Running profile state
 	ipcDispatchMu      sync.Mutex
@@ -467,6 +469,7 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 	a.initFlagsState()
 	a.Updater = updater.New(restClient, a.Preferences(), version, a.IsAnyProfileBusy)
 	a.Epic = epic.New(a.EpicApi, a.EpicSessionManager)
+	a.Invites = invites.NewManager(discordInviteTransport{ds: activityService}, invites.DefaultTTL, nil)
 
 	if activityService != nil {
 		a.Proximity = proximity.NewController(activityService, activityService.Voice())
@@ -480,6 +483,9 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 			}
 		})
 		activityService.AddLogoutCallback(func() {
+			if a.Invites != nil {
+				a.Invites.ClearAll()
+			}
 			if a.Proximity != nil {
 				a.Proximity.OnDiscordLoggedOut()
 			}
@@ -611,6 +617,9 @@ func (b restRoomVoiceBackend) SubscribeRoomVoiceEvents(ctx context.Context, room
 func (a *App) Close() {
 	a.StopLobbyPolling()
 	a.StopProximityIPC()
+	if a.Invites != nil {
+		a.Invites.Close()
+	}
 	if a.Proximity != nil {
 		a.Proximity.Close()
 	}

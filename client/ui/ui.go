@@ -135,11 +135,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			OnSendJoinRequest:   l.SendJoinRequestToFriend,
 		})
 
-		l.SetOnPendingInvite(friendsSidebar.EnqueueInvite)
-		l.SetOnPendingJoinRequest(friendsSidebar.EnqueueJoinRequest)
 		l.SetOnRoomShareStateChanged(func(hasActiveShare bool) {
-			if !hasActiveShare {
-				friendsSidebar.ClearPendingJoinRequests()
+			if !hasActiveShare && state.Core != nil && state.Core.Invites != nil {
+				state.Core.Invites.ClearJoinRequests()
 			}
 			fyne.Do(friendsSidebar.RefreshInviteAvailability)
 		})
@@ -300,6 +298,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		state.SetWindowVisible(false)
 		if state.Core != nil && state.Core.Voice != nil {
 			state.Core.Voice.ShutdownSubsystem()
+		}
+		if state.Core != nil && state.Core.Invites != nil {
+			state.Core.Invites.Close()
 		}
 		if friendsSidebar != nil {
 			friendsSidebar.Close()

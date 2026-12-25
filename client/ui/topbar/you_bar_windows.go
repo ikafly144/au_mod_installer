@@ -13,8 +13,6 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
-	discordsdk "github.com/ikafly144/discord_social_sdk"
-
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
@@ -50,7 +48,7 @@ type YouBar struct {
 	lastConnected   bool
 	lastUserID      uint64
 	lastAvatarURL   string
-	lastStatus      discordsdk.StatusType
+	lastStatus      discord.PresenceStatus
 	lastDisplayName string
 }
 
@@ -147,7 +145,7 @@ func (y *YouBar) currentProfile() (profile discord.UserProfileSnapshot, discordC
 	}
 	return discord.UserProfileSnapshot{
 		DisplayName: lang.LocalizeKey("topbar.you.guest", "Guest"),
-		Status:      discordsdk.StatusTypeOffline,
+		Status:      discord.PresenceOffline,
 	}, false
 }
 
@@ -203,7 +201,7 @@ func (y *YouBar) Refresh() {
 		y.lastConnecting = true
 		y.mu.Unlock()
 		if !unchanged {
-			avatarObj := uicommon.NewDiscordAvatarWidget(y.avatars, 0, "", discordsdk.StatusTypeOffline, youBarAvatarSize, youBarStatusDotSize)
+			avatarObj := uicommon.NewDiscordAvatarWidget(y.avatars, 0, "", discord.PresenceOffline, youBarAvatarSize, youBarStatusDotSize)
 			y.avatarSlot.Objects = []fyne.CanvasObject{avatarObj}
 			y.avatarSlot.Refresh()
 			y.nameLabel.SetText(lang.LocalizeKey("topbar.you.connecting", "Connecting..."))
@@ -215,7 +213,7 @@ func (y *YouBar) Refresh() {
 	prof, connected := y.currentProfile()
 	status := prof.Status
 	if !connected {
-		status = discordsdk.StatusTypeOffline
+		status = discord.PresenceOffline
 	}
 	y.mu.Lock()
 	unchanged := y.lastRendered &&
@@ -258,7 +256,7 @@ func (y *YouBar) showMiniProfilePopup() {
 	prof, connected := y.currentProfile()
 	status := prof.Status
 	if !connected {
-		status = discordsdk.StatusTypeOffline
+		status = discord.PresenceOffline
 	}
 	avatarObj := uicommon.NewDiscordAvatarWidget(y.avatars, prof.UserID, prof.AvatarURL, status, 44, 13)
 
