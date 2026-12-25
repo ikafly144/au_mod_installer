@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -19,8 +21,10 @@ import (
 
 const (
 	adminBasePath        = "/v2/admin"
+	defaultPathPrefix    = "/api"
 	defaultAPITimeout    = 90 * time.Second
 	maxVersionAPITimeout = 15 * time.Minute
+	maxTokenFileBytes    = 64 << 10
 )
 
 var ErrInsecureAPIURL = errors.New("admin API URL must use https:// (or http://localhost / loopback for local development)")
@@ -29,6 +33,92 @@ type apiClient struct {
 	baseURL    string
 	token      string
 	httpClient *http.Client
+}
+
+// deriveLocalAdminAPIURL builds a loopback Admin API base URL from a server
+// listen address (ADMIN_ADDR) and path prefix (PATH_PREFIX). Non-loopback
+// explicit hosts are rejected so plaintext HTTP is never auto-targeted outside loopback.
+func deriveLocalAdminAPIURL(adminAddr, pathPrefix string) (string, bool) {
+	addr := strings.TrimSpace(adminAddr)
+	if addr == "" {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || strings.TrimSpace(port) == "" {
+		return "", false
+	}
+	portNum, err := strconv.Atoi(port)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return "", false
+	}
+
+	var targetHost string
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "", "0.0.0.0", "127.0.0.1", "localhost":
+		targetHost = "127.0.0.1"
+	case "::", "::1":
+		targetHost = "::1"
+	default:
+		parsed, err := netip.ParseAddr(host)
+		if err != nil || !parsed.IsLoopback() {
+			return "", false
+		}
+		targetHost = parsed.String()
+	}
+
+	prefix := strings.TrimSpace(pathPrefix)
+	switch prefix {
+	case "":
+		prefix = defaultPathPrefix
+	case "/":
+		prefix = ""
+	default:
+		if !strings.HasPrefix(prefix, "/") {
+			prefix = "/" + prefix
+		}
+		prefix = strings.TrimRight(prefix, "/")
+	}
+
+	return "http://" + net.JoinHostPort(targetHost, port) + prefix, true
+}
+
+// readTokenFile reads a single-line Admin PAT from a file path or stdin ("-").
+func readTokenFile(filePath string, stdin io.Reader) (string, error) {
+	cleanPath := strings.TrimSpace(filePath)
+	if cleanPath == "" {
+		return "", fmt.Errorf("token file path is empty")
+	}
+
+	var r io.Reader
+	if cleanPath == "-" {
+		if stdin == nil {
+			stdin = os.Stdin
+		}
+		r = stdin
+	} else {
+		f, err := os.Open(cleanPath)
+		if err != nil {
+			return "", fmt.Errorf("open token file: %w", err)
+		}
+		defer f.Close()
+		r = f
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(r, maxTokenFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read token file: %w", err)
+	}
+	if len(raw) > maxTokenFileBytes {
+		return "", fmt.Errorf("token file exceeds maximum size (%d bytes)", maxTokenFileBytes)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return "", fmt.Errorf("token file is empty")
+	}
+	if strings.ContainsAny(token, "\r\n") {
+		return "", fmt.Errorf("token file must contain a single-line token")
+	}
+	return token, nil
 }
 
 func validateAdminAPIURL(raw string) (string, error) {

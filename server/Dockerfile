@@ -15,8 +15,9 @@ RUN go mod download
 # Copy source code
 COPY . .
 
-# Build the server binary
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -trimpath -o /server ./server
+# Build the server and mus-mgr binaries
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -trimpath -o /server ./server \
+ && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -trimpath -o /mus-mgr ./cmd/mus-mgr
 
 # Runtime stage
 FROM alpine:latest
@@ -29,8 +30,9 @@ RUN apk add --no-cache ca-certificates tzdata
 # Create non-root user
 RUN adduser -D -g '' appuser
 
-# Copy binary from builder
+# Copy binaries from builder
 COPY --from=builder /server /app/server
+COPY --from=builder --chmod=755 /mus-mgr /usr/local/bin/mus-mgr
 
 # Change ownership
 RUN chown -R appuser:appuser /app

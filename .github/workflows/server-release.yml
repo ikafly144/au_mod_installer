@@ -6,9 +6,12 @@ on:
       - master
     paths:
       - server/**
-      - .dockerignore
+      - cmd/mus-mgr/**
       - common/**
       - pkg/**
+      - go.mod
+      - go.sum
+      - .dockerignore
     tags:
       - "v*"
   workflow_dispatch:

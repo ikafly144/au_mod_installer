@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,4 +135,116 @@ func TestCLI_ModVersionFlagAPIKeyAuditCommands(t *testing.T) {
 	assert.Contains(t, seenPaths, "POST /api/v2/admin/flags/test.flag/overrides")
 	assert.Contains(t, seenPaths, "POST /api/v2/admin/api-keys")
 	assert.Contains(t, seenPaths, "GET /api/v2/admin/audit-logs")
+}
+
+func TestDeriveLocalAdminAPIURL(t *testing.T) {
+	tests := []struct {
+		name       string
+		adminAddr  string
+		pathPrefix string
+		wantURL    string
+		wantOK     bool
+	}{
+		{name: "loopback default prefix", adminAddr: "127.0.0.1:8181", pathPrefix: "", wantURL: "http://127.0.0.1:8181/api", wantOK: true},
+		{name: "wildcard port only", adminAddr: ":8181", pathPrefix: "/api", wantURL: "http://127.0.0.1:8181/api", wantOK: true},
+		{name: "wildcard ipv4", adminAddr: "0.0.0.0:8181", pathPrefix: "/custom/", wantURL: "http://127.0.0.1:8181/custom", wantOK: true},
+		{name: "localhost", adminAddr: "localhost:8181", pathPrefix: "custom", wantURL: "http://127.0.0.1:8181/custom", wantOK: true},
+		{name: "root slash prefix", adminAddr: "127.0.0.1:8181", pathPrefix: "/", wantURL: "http://127.0.0.1:8181", wantOK: true},
+		{name: "ipv6 loopback", adminAddr: "[::1]:8181", pathPrefix: "/api", wantURL: "http://[::1]:8181/api", wantOK: true},
+		{name: "ipv6 wildcard", adminAddr: "[::]:8181", pathPrefix: "/api", wantURL: "http://[::1]:8181/api", wantOK: true},
+		{name: "alternate loopback ip", adminAddr: "127.0.0.2:8181", pathPrefix: "/api", wantURL: "http://127.0.0.2:8181/api", wantOK: true},
+		{name: "empty addr", adminAddr: "", pathPrefix: "/api", wantOK: false},
+		{name: "missing port", adminAddr: "127.0.0.1", pathPrefix: "/api", wantOK: false},
+		{name: "empty port", adminAddr: "127.0.0.1:", pathPrefix: "/api", wantOK: false},
+		{name: "invalid port", adminAddr: "127.0.0.1:99999", pathPrefix: "/api", wantOK: false},
+		{name: "non-loopback ip rejected", adminAddr: "10.0.0.5:8181", pathPrefix: "/api", wantOK: false},
+		{name: "non-loopback hostname rejected", adminAddr: "admin.example.com:8181", pathPrefix: "/api", wantOK: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := deriveLocalAdminAPIURL(tt.adminAddr, tt.pathPrefix)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantURL, got)
+			if ok {
+				_, err := validateAdminAPIURL(got)
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestReadTokenFile(t *testing.T) {
+	dir := t.TempDir()
+
+	validFile := filepath.Join(dir, "pat.txt")
+	require.NoError(t, os.WriteFile(validFile, []byte("  mus_pat_from_file \n"), 0o600))
+	tok, err := readTokenFile(validFile, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "mus_pat_from_file", tok)
+
+	// Stdin "-"
+	tok, err = readTokenFile("-", strings.NewReader("mus_pat_from_stdin\r\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "mus_pat_from_stdin", tok)
+
+	// Empty file rejected
+	emptyFile := filepath.Join(dir, "empty.txt")
+	require.NoError(t, os.WriteFile(emptyFile, []byte("  \n\t "), 0o600))
+	_, err = readTokenFile(emptyFile, nil)
+	require.Error(t, err)
+
+	// Multi-line file rejected
+	multiFile := filepath.Join(dir, "multi.txt")
+	require.NoError(t, os.WriteFile(multiFile, []byte("mus_pat_one\nmus_pat_two\n"), 0o600))
+	_, err = readTokenFile(multiFile, nil)
+	require.Error(t, err)
+
+	// Oversized input rejected
+	_, err = readTokenFile("-", strings.NewReader(strings.Repeat("a", maxTokenFileBytes+1)))
+	require.Error(t, err)
+
+	// Missing file rejected
+	_, err = readTokenFile(filepath.Join(dir, "missing.txt"), nil)
+	require.Error(t, err)
+}
+
+func TestCLI_AutoLocalAdminAddrAndTokenFile(t *testing.T) {
+	var gotAuth, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.MarshalWrite(w, rest.AdminFlagsListResponse{})
+	}))
+	defer srv.Close()
+
+	t.Setenv("MUS_API_URL", "")
+	t.Setenv("MUS_API_TOKEN", "")
+	t.Setenv("MUS_API_TOKEN_FILE", "")
+	t.Setenv("ADMIN_ADDR", srv.Listener.Addr().String())
+	t.Setenv("PATH_PREFIX", "/custom")
+
+	// 1. Token from file, API URL auto-derived from ADMIN_ADDR + PATH_PREFIX.
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("mus_pat_local_file\n"), 0o600))
+
+	app := NewApp()
+	require.NoError(t, app.Run(context.Background(), []string{"mus-mgr", "--token-file", tokenFile, "flag", "list"}))
+	assert.Equal(t, "Bearer mus_pat_local_file", gotAuth)
+	assert.Equal(t, "/custom/v2/admin/flags", gotPath)
+
+	// 2. Token from stdin ("-"), API URL still auto-derived.
+	gotAuth, gotPath = "", ""
+	appStdin := NewApp()
+	appStdin.Reader = strings.NewReader("mus_pat_local_stdin\n")
+	require.NoError(t, appStdin.Run(context.Background(), []string{"mus-mgr", "--token-file", "-", "flag", "list"}))
+	assert.Equal(t, "Bearer mus_pat_local_stdin", gotAuth)
+	assert.Equal(t, "/custom/v2/admin/flags", gotPath)
+
+	// 3. Explicit --api-url fails when ADMIN_ADDR is disabled and --api-url omitted.
+	t.Setenv("ADMIN_ADDR", "")
+	err := NewApp().Run(context.Background(), []string{"mus-mgr", "--token-file", tokenFile, "flag", "list"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "api-url required")
 }
