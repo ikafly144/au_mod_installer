@@ -95,7 +95,7 @@ func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision prox
 }
 
 func (l *Launcher) shareProfile(prof profile.Profile) {
-	var d *dialog.CustomDialog
+	var d *uicommon.ClosableDialog
 	shareCodeBtn := widget.NewButtonWithIcon(
 		lang.LocalizeKey("profile.share.action.copy_code", "Copy Share Code"),
 		theme.ContentCopyIcon(),
@@ -133,9 +133,8 @@ func (l *Launcher) shareProfile(prof profile.Profile) {
 		shareArchiveSaveBtn,
 	)
 
-	d = dialog.NewCustom(
+	d = uicommon.NewClosableDialog(
 		lang.LocalizeKey("profile.share.options_title", "Share Profile"),
-		lang.LocalizeKey("common.cancel", "Cancel"),
 		content,
 		l.state.Window,
 	)
@@ -228,7 +227,7 @@ func profileShareFileBaseName(prof profile.Profile) string {
 }
 
 func (l *Launcher) showImportDialog() {
-	var d *dialog.CustomDialog
+	var d *uicommon.ClosableDialog
 	importCodeBtn := widget.NewButtonWithIcon(
 		lang.LocalizeKey("profile.import_clipboard", "Import from Clipboard"),
 		theme.ContentPasteIcon(),
@@ -256,9 +255,8 @@ func (l *Launcher) showImportDialog() {
 		widget.NewSeparator(),
 		widget.NewLabel(lang.LocalizeKey("profile.import_drop_hint", "Or drop an archive (.aupack) onto this window to import.")),
 	)
-	d = dialog.NewCustom(
+	d = uicommon.NewClosableDialog(
 		lang.LocalizeKey("profile.import_source_title", "Import Profile"),
-		lang.LocalizeKey("common.cancel", "Cancel"),
 		content,
 		l.state.Window,
 	)

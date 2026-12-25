@@ -469,7 +469,7 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 }
 
 func (l *Launcher) showProfileIconSelectionDialog(prof profile.Profile, onSelect func([]byte)) {
-	var d *dialog.CustomDialog
+	var d *uicommon.ClosableDialog
 	selectFromExplorerBtn := widget.NewButtonWithIcon(
 		lang.LocalizeKey("profile.icon.select_from_explorer", "Choose from Explorer"),
 		theme.FolderOpenIcon(),
@@ -560,9 +560,8 @@ func (l *Launcher) showProfileIconSelectionDialog(prof profile.Profile, onSelect
 		modArea,
 	)
 
-	d = dialog.NewCustom(
+	d = uicommon.NewClosableDialog(
 		lang.LocalizeKey("profile.icon.select_source_title", "Select Profile Icon"),
-		lang.LocalizeKey("common.cancel", "Cancel"),
 		content,
 		l.state.Window,
 	)
@@ -575,7 +574,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 	scroll := container.NewVScroll(contentBox)
 
 	// Create dialog first
-	var d *dialog.CustomDialog
+	var d *uicommon.ClosableDialog
 
 	buildItem := func(modID, title, subtitle string, onTap func()) fyne.CanvasObject {
 		thumb := l.newModThumbnailCanvas(modID, 80, uitheme.IconCornerRadius)
@@ -664,9 +663,8 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 		}
 	}()
 
-	d = dialog.NewCustom(
+	d = uicommon.NewClosableDialog(
 		lang.LocalizeKey("profile.add_mod_title", "Add Mods"),
-		lang.LocalizeKey("common.cancel", "Cancel"),
 		scroll,
 		l.state.Window,
 	)
@@ -674,7 +672,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 	d.Show()
 }
 
-func (l *Launcher) newModDetailsDialog(mod *modmgr.Mod, onSelect func(modmgr.ModVersion)) *dialog.CustomDialog {
+func (l *Launcher) newModDetailsDialog(mod *modmgr.Mod, onSelect func(modmgr.ModVersion)) *uicommon.ClosableDialog {
 	loading := widget.NewProgressBarInfinite()
 	loading.Start()
 
@@ -686,7 +684,7 @@ func (l *Launcher) newModDetailsDialog(mod *modmgr.Mod, onSelect func(modmgr.Mod
 	}
 
 	var rows []versionRow
-	var d *dialog.CustomDialog
+	var d *uicommon.ClosableDialog
 
 	versionList := widget.NewList(
 		func() int { return len(rows) },
@@ -730,7 +728,7 @@ func (l *Launcher) newModDetailsDialog(mod *modmgr.Mod, onSelect func(modmgr.Mod
 		versionList,
 	)
 
-	d = dialog.NewCustom(mod.Name, lang.LocalizeKey("common.cancel", "Cancel"), content, l.state.Window)
+	d = uicommon.NewClosableDialog(mod.Name, content, l.state.Window)
 	d.Resize(fyne.NewSize(400, 300))
 
 	go func() {
