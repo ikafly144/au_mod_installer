@@ -74,11 +74,15 @@ func NewState(w fyne.Window, version string, options ...Option) (*State, error) 
 		return nil, err
 	}
 
-	detectedPath, err := app.DetectGamePath()
-	if err != nil {
+	installations := app.DetectGameInstallations()
+	detectedPath := ""
+	if len(installations) > 0 {
+		detectedPath = installations[0].Path
+	} else if path, err := app.DetectGamePath(); err != nil {
 		// TODO: インストールが正常に選択されていない状態でバグらないことを検証する
 		slog.Warn("Failed to detect game path", "error", err)
-		detectedPath = ""
+	} else {
+		detectedPath = path
 	}
 
 	var s State
@@ -110,9 +114,7 @@ func NewState(w fyne.Window, version string, options ...Option) (*State, error) 
 	s.ErrorText.Wrapping = fyne.TextWrapWord
 	s.ErrorText.Hide()
 	s.InstallSelect.PlaceHolder = lang.LocalizeKey("installer.select_install", "(Select Among Us)")
-	detectedLauncher := app.DetectLauncherType(detectedPath)
-	s.InstallSelect.Options = []string{detectedLauncher.String(), lang.LocalizeKey("installer.manual_select", "Manual Selection")}
-	s.InstallSelect.Selected = detectedLauncher.String()
+	s.configureInstallOptions(installations, detectedPath)
 	if err := s.SelectedGamePath.Set(detectedPath); err != nil {
 		return nil, err
 	}
@@ -178,6 +180,7 @@ type State struct {
 
 	ModInstalledInfo *widget.Label
 	InstallSelect    *widget.Select
+	InstallOptions   map[string]string
 	ErrorText        *widget.RichText
 
 	ActiveProfile binding.String

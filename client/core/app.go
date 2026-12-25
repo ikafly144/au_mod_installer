@@ -623,6 +623,10 @@ func (a *App) DetectGamePath() (string, error) {
 	return aumgr.GetAmongUsDir()
 }
 
+func (a *App) DetectGameInstallations() []aumgr.DetectedInstallation {
+	return aumgr.DetectAmongUsInstallations()
+}
+
 func (a *App) DetectLauncherType(path string) aumgr.LauncherType {
 	return aumgr.DetectLauncherType(path)
 }
