@@ -5,20 +5,71 @@ package explorer
 import (
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"runtime"
 	"syscall"
-	"unicode/utf16"
 	"unsafe"
 
 	"github.com/TheTitanrain/w32"
+	"golang.org/x/sys/windows"
 )
+
+const (
+	coinitApartmentThreaded = 0x2
+	coinitDisableOLE1DDE    = 0x4
+	comSOK                  = 0x00000000
+	comSFalse               = 0x00000001
+	comRPCChangedMode       = 0x80010106
+)
+
+var (
+	modOle32                       = windows.NewLazySystemDLL("ole32.dll")
+	procCoInitializeEx             = modOle32.NewProc("CoInitializeEx")
+	procCoUninitialize             = modOle32.NewProc("CoUninitialize")
+	modShell32                     = windows.NewLazySystemDLL("shell32.dll")
+	procILCreateFromPathW          = modShell32.NewProc("ILCreateFromPathW")
+	procILFree                     = modShell32.NewProc("ILFree")
+	procSHOpenFolderAndSelectItems = modShell32.NewProc("SHOpenFolderAndSelectItems")
+
+	errCOMChangedMode = errors.New("COM apartment already initialized in a different mode")
+)
+
+func runOnSTAThread(fn func() error) error {
+	var lastErr error
+	for range 2 {
+		errCh := make(chan error, 1)
+		go func() {
+			runtime.LockOSThread()
+			hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|coinitDisableOLE1DDE)
+			switch uint32(hr) {
+			case comSOK, comSFalse:
+				defer runtime.UnlockOSThread()
+				defer func() {
+					_, _, _ = procCoUninitialize.Call()
+				}()
+			case comRPCChangedMode:
+				// Leave this OS thread locked on exit so the Go runtime retires the MTA thread
+				// instead of reusing it for subsequent STA work.
+				errCh <- errCOMChangedMode
+				return
+			default:
+				defer runtime.UnlockOSThread()
+				errCh <- fmt.Errorf("CoInitializeEx failed: 0x%08x", uint32(hr))
+				return
+			}
+			errCh <- fn()
+		}()
+		lastErr = <-errCh
+		if !errors.Is(lastErr, errCOMChangedMode) {
+			return lastErr
+		}
+	}
+	return lastErr
+}
 
 // OpenFile opens the native Windows file picker dialog.
 func OpenFile(ownerHWND uintptr, title, fileType, ext string) (string, error) {
 	buf := make([]uint16, w32.MAX_PATH)
-	filter := unsafe.SliceData(utf16.Encode([]rune(fileType + " (" + ext + ")\000" + ext + "\000\000")))
+	filterSlice := buildDialogFilterUTF16(fileType, ext)
 	titlePtr, err := syscall.UTF16PtrFromString(title)
 	if err != nil {
 		return "", err
@@ -28,18 +79,27 @@ func OpenFile(ownerHWND uintptr, title, fileType, ext string) (string, error) {
 		File:    unsafe.SliceData(buf),
 		MaxFile: uint32(len(buf)),
 		Flags:   w32.OFN_FILEMUSTEXIST | w32.OFN_PATHMUSTEXIST | w32.OFN_NOCHANGEDIR,
-		Filter:  filter,
+		Filter:  unsafe.SliceData(filterSlice),
 		Title:   titlePtr,
 	}
 	ofn.StructSize = uint32(unsafe.Sizeof(*ofn))
-	if !w32.GetOpenFileName(ofn) {
+
+	var ok bool
+	err = runOnSTAThread(func() error {
+		ok = w32.GetOpenFileName(ofn)
+		return nil
+	})
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(filterSlice)
+	runtime.KeepAlive(titlePtr)
+	runtime.KeepAlive(ofn)
+	if err != nil {
+		return "", fmt.Errorf("failed to initialize file picker dialog: %w", err)
+	}
+	if !ok {
 		return "", errors.New("file selection cancelled")
 	}
-	i := 0
-	for i < len(buf) && buf[i] != 0 {
-		i++
-	}
-	return syscall.UTF16ToString(buf[:i]), nil
+	return utf16BufferToString(buf), nil
 }
 
 // SaveFile opens the native Windows save file dialog.
@@ -52,7 +112,7 @@ func SaveFile(ownerHWND uintptr, title, fileType, ext, defaultFileName string) (
 		}
 		copy(buf, nameUTF16)
 	}
-	filter := unsafe.SliceData(utf16.Encode([]rune(fileType + " (" + ext + ")\000" + ext + "\000\000")))
+	filterSlice := buildDialogFilterUTF16(fileType, ext)
 	titlePtr, err := syscall.UTF16PtrFromString(title)
 	if err != nil {
 		return "", err
@@ -62,39 +122,81 @@ func SaveFile(ownerHWND uintptr, title, fileType, ext, defaultFileName string) (
 		File:    unsafe.SliceData(buf),
 		MaxFile: uint32(len(buf)),
 		Flags:   w32.OFN_OVERWRITEPROMPT | w32.OFN_PATHMUSTEXIST | w32.OFN_NOCHANGEDIR,
-		Filter:  filter,
+		Filter:  unsafe.SliceData(filterSlice),
 		Title:   titlePtr,
 	}
 	ofn.StructSize = uint32(unsafe.Sizeof(*ofn))
-	if !w32.GetSaveFileName(ofn) {
+
+	var ok bool
+	err = runOnSTAThread(func() error {
+		ok = w32.GetSaveFileName(ofn)
+		return nil
+	})
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(filterSlice)
+	runtime.KeepAlive(titlePtr)
+	runtime.KeepAlive(ofn)
+	if err != nil {
+		return "", fmt.Errorf("failed to initialize save file dialog: %w", err)
+	}
+	if !ok {
 		return "", errors.New("file save cancelled")
 	}
-	i := 0
-	for i < len(buf) && buf[i] != 0 {
-		i++
-	}
-	return syscall.UTF16ToString(buf[:i]), nil
+	return utf16BufferToString(buf), nil
 }
 
-// OpenFolder opens path in Windows Explorer.
+// OpenFolder opens path in Windows Explorer using the Shell API, activating an existing
+// Explorer window for the same folder instead of spawning a direct explorer.exe child process.
 func OpenFolder(path string) error {
-	if path == "" {
-		return errors.New("folder path is empty")
-	}
-	cleanPath := filepath.Clean(path)
-	info, err := os.Stat(cleanPath)
+	absPath, err := validateFolderPath(path)
 	if err != nil {
-		return fmt.Errorf("folder path is not accessible: %w", err)
+		return err
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("path is not a directory: %s", cleanPath)
+
+	if err := openFolderWithShellAPI(absPath); err == nil {
+		return nil
 	}
-	cmd := exec.Command("explorer.exe", cleanPath)
-	if err := cmd.Start(); err != nil {
+	if err := shellExecuteOpen(absPath); err != nil {
 		return fmt.Errorf("failed to open folder in explorer: %w", err)
 	}
-	go func() {
-		_ = cmd.Wait()
-	}()
 	return nil
+}
+
+func openFolderWithShellAPI(absPath string) error {
+	pathPtr, err := windows.UTF16PtrFromString(absPath)
+	if err != nil {
+		return err
+	}
+	err = runOnSTAThread(func() error {
+		pidl, _, _ := procILCreateFromPathW.Call(uintptr(unsafe.Pointer(pathPtr)))
+		if pidl == 0 {
+			return errors.New("ILCreateFromPathW returned null PIDL")
+		}
+		defer func() {
+			_, _, _ = procILFree.Call(pidl)
+		}()
+
+		hr, _, _ := procSHOpenFolderAndSelectItems.Call(pidl, 0, 0, 0)
+		if int32(hr) < 0 {
+			return fmt.Errorf("SHOpenFolderAndSelectItems failed: 0x%08x", uint32(hr))
+		}
+		return nil
+	})
+	runtime.KeepAlive(pathPtr)
+	return err
+}
+
+func shellExecuteOpen(absPath string) error {
+	verbPtr, err := windows.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	pathPtr, err := windows.UTF16PtrFromString(absPath)
+	if err != nil {
+		return err
+	}
+	err = windows.ShellExecute(0, verbPtr, pathPtr, nil, nil, windows.SW_SHOWNORMAL)
+	runtime.KeepAlive(verbPtr)
+	runtime.KeepAlive(pathPtr)
+	return err
 }
