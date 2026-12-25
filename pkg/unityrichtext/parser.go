@@ -4,12 +4,18 @@ import (
 	"image/color"
 	"strconv"
 	"strings"
-
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
 )
+
+// Span represents a UI-agnostic styled text run parsed from Unity Rich Text tags.
+type Span struct {
+	Text      string
+	Bold      bool
+	Italic    bool
+	Underline bool
+	Color     color.Color // nil means default foreground color
+	SizeScale float32     // >0: multiplier against base text size (0 or 1 = default)
+	SizeAbs   float32     // >0: explicit absolute text size in points (takes precedence over SizeScale when >0)
+}
 
 type richState struct {
 	bold      bool
@@ -17,67 +23,22 @@ type richState struct {
 	underline bool
 	col       color.Color
 	sizeScale float32
+	sizeAbs   float32
 	upper     bool
 	lower     bool
 }
 
-type textSegment struct {
-	text     string
-	style    fyne.TextStyle
-	col      color.Color
-	textSize float32
+type parsedSize struct {
+	scale float32
+	abs   float32
 }
 
-func (s *textSegment) Inline() bool { return true }
-
-func (s *textSegment) Textual() string { return s.text }
-
-func (s *textSegment) Visual() fyne.CanvasObject {
-	col := s.col
-	if col == nil {
-		col = theme.Color(theme.ColorNameForeground)
-	}
-	obj := canvas.NewText(s.text, col)
-	obj.Alignment = fyne.TextAlignLeading
-	obj.TextStyle = s.style
-	if s.textSize > 0 {
-		obj.TextSize = s.textSize
-	} else {
-		obj.TextSize = theme.TextSize()
-	}
-	return obj
-}
-
-func (s *textSegment) Update(o fyne.CanvasObject) {
-	obj := o.(*canvas.Text)
-	obj.Text = s.text
-	if s.col == nil {
-		obj.Color = theme.Color(theme.ColorNameForeground)
-	} else {
-		obj.Color = s.col
-	}
-	obj.Alignment = fyne.TextAlignLeading
-	obj.TextStyle = s.style
-	if s.textSize > 0 {
-		obj.TextSize = s.textSize
-	} else {
-		obj.TextSize = theme.TextSize()
-	}
-	obj.Refresh()
-}
-
-func (s *textSegment) Select(_, _ fyne.Position) {}
-
-func (s *textSegment) SelectedText() string { return "" }
-
-func (s *textSegment) Unselect() {}
-
-// Parse converts a subset of Unity Rich Text tags into Fyne rich text segments.
-func Parse(input string) []widget.RichTextSegment {
+// Parse converts a subset of Unity Rich Text tags into UI-agnostic styled spans.
+func Parse(input string) []Span {
 	if input == "" {
-		return []widget.RichTextSegment{&textSegment{text: ""}}
+		return nil
 	}
-	segments := make([]widget.RichTextSegment, 0, 4)
+	spans := make([]Span, 0, 4)
 	stack := make([]richState, 0, 8)
 	state := richState{sizeScale: 1}
 	var buf strings.Builder
@@ -92,19 +53,14 @@ func Parse(input string) []widget.RichTextSegment {
 		} else if state.lower {
 			text = strings.ToLower(text)
 		}
-		size := theme.TextSize()
-		if state.sizeScale > 0 {
-			size *= state.sizeScale
-		}
-		segments = append(segments, &textSegment{
-			text: text,
-			style: fyne.TextStyle{
-				Bold:      state.bold,
-				Italic:    state.italic,
-				Underline: state.underline,
-			},
-			col:      state.col,
-			textSize: size,
+		spans = append(spans, Span{
+			Text:      text,
+			Bold:      state.bold,
+			Italic:    state.italic,
+			Underline: state.underline,
+			Color:     state.col,
+			SizeScale: state.sizeScale,
+			SizeAbs:   state.sizeAbs,
 		})
 		buf.Reset()
 	}
@@ -133,7 +89,7 @@ func Parse(input string) []widget.RichTextSegment {
 		flush()
 		switch {
 		case lowerTag == "br" || lowerTag == "br/":
-			segments = append(segments, &textSegment{text: "\n"})
+			spans = append(spans, Span{Text: "\n"})
 		case lowerTag == "b":
 			stack = append(stack, state)
 			state.bold = true
@@ -162,8 +118,9 @@ func Parse(input string) []widget.RichTextSegment {
 			stack = append(stack, state)
 			sizeText := strings.TrimSpace(tag[len("size="):])
 			sizeText = strings.Trim(sizeText, "\"'")
-			if scale, ok := parseSizeScale(sizeText); ok {
-				state.sizeScale = scale
+			if sz, ok := parseSize(sizeText); ok {
+				state.sizeScale = sz.scale
+				state.sizeAbs = sz.abs
 			}
 		case lowerTag == "/size":
 			state, stack = popState(state, stack)
@@ -193,10 +150,19 @@ func Parse(input string) []widget.RichTextSegment {
 	}
 	flush()
 
-	if len(segments) == 0 {
-		return []widget.RichTextSegment{&textSegment{text: ""}}
+	if len(spans) == 0 {
+		return nil
 	}
-	return segments
+	return spans
+}
+
+// PlainText strips supported and unsupported tags and returns the concatenated text content.
+func PlainText(input string) string {
+	var b strings.Builder
+	for _, span := range Parse(input) {
+		b.WriteString(span.Text)
+	}
+	return b.String()
 }
 
 func popState(current richState, stack []richState) (richState, []richState) {
@@ -230,8 +196,7 @@ func parseColor(v string) (color.Color, bool) {
 		return color.NRGBA{R: 255, G: 255, B: 0, A: 255}, true
 	}
 
-	if after, ok := strings.CutPrefix(s, "#"); ok {
-		hex := after
+	if hex, ok := strings.CutPrefix(s, "#"); ok {
 		switch len(hex) {
 		case 6:
 			n, err := strconv.ParseUint(hex, 16, 32)
@@ -260,24 +225,24 @@ func parseColor(v string) (color.Color, bool) {
 	return nil, false
 }
 
-func parseSizeScale(v string) (float32, bool) {
+func parseSize(v string) (parsedSize, bool) {
 	s := strings.ToLower(strings.TrimSpace(v))
 	if s == "" {
-		return 0, false
+		return parsedSize{}, false
 	}
 	if before, ok := strings.CutSuffix(s, "%"); ok {
 		n, err := strconv.ParseFloat(before, 64)
 		if err != nil || n <= 0 {
-			return 0, false
+			return parsedSize{}, false
 		}
-		return float32(n / 100), true
+		return parsedSize{scale: float32(n / 100)}, true
 	}
 	n, err := strconv.ParseFloat(s, 64)
 	if err != nil || n <= 0 {
-		return 0, false
+		return parsedSize{}, false
 	}
 	if n > 10 {
-		return float32(n) / theme.TextSize(), true
+		return parsedSize{abs: float32(n)}, true
 	}
-	return float32(n), true
+	return parsedSize{scale: float32(n)}, true
 }

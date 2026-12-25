@@ -166,7 +166,7 @@ func NewServerTab(state *uicommon.State) *ServerTab {
 
 			body := row.Objects[1].(*fyne.Container)
 			name := body.Objects[0].(*widget.RichText)
-			name.Segments = unityrichtext.Parse(current.Name)
+			name.Segments = toFyneSegments(unityrichtext.Parse(current.Name))
 			name.Refresh()
 
 			body.Objects[1].(*widget.Label).SetText(current.address())
@@ -595,11 +595,7 @@ func (r regionEntry) isOfficial() bool {
 }
 
 func (r regionEntry) plainName() string {
-	var b strings.Builder
-	for _, seg := range unityrichtext.Parse(r.Name) {
-		b.WriteString(seg.Textual())
-	}
-	return b.String()
+	return unityrichtext.PlainText(r.Name)
 }
 
 func (s *ServerTab) startDragReorder(index int) {
