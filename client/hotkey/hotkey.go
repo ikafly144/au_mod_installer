@@ -281,3 +281,85 @@ func MatchesHold(b Binding, mods ModifierMask, keyDown bool) bool {
 	}
 	return (mods & b.Modifiers) == b.Modifiers
 }
+
+// inputEvent represents a low-level key or mouse button press/release event.
+type inputEvent struct {
+	VK   uint32
+	Down bool
+}
+
+// KeyState tracks currently pressed virtual keys from discrete press/release events.
+type KeyState struct {
+	pressed map[uint32]bool
+}
+
+// Set updates the pressed state for vk.
+func (s *KeyState) Set(vk uint32, down bool) {
+	if vk == 0 {
+		return
+	}
+	if down {
+		if s.pressed == nil {
+			s.pressed = make(map[uint32]bool)
+		}
+		s.pressed[vk] = true
+		return
+	}
+	delete(s.pressed, vk)
+}
+
+// IsDown reports whether vk is currently pressed.
+func (s *KeyState) IsDown(vk uint32) bool {
+	if vk == 0 || s.pressed == nil {
+		return false
+	}
+	return s.pressed[vk]
+}
+
+// Modifiers returns the active modifier mask derived from pressed modifier keys.
+func (s *KeyState) Modifiers() ModifierMask {
+	var m ModifierMask
+	if s.IsDown(vkControl) || s.IsDown(vkLControl) || s.IsDown(vkRControl) {
+		m |= ModCtrl
+	}
+	if s.IsDown(vkMenu) || s.IsDown(vkLMenu) || s.IsDown(vkRMenu) {
+		m |= ModAlt
+	}
+	if s.IsDown(vkShift) || s.IsDown(vkLShift) || s.IsDown(vkRShift) {
+		m |= ModShift
+	}
+	return m
+}
+
+// Reset clears all tracked key states.
+func (s *KeyState) Reset() {
+	clear(s.pressed)
+}
+
+// evaluateBindings evaluates cfg against state and advances tracker.
+func evaluateBindings(cfg Config, state *KeyState, tracker *StateTracker) (fireMute, fireDeafen, pttChanged, pttActive bool) {
+	mods := state.Modifiers()
+	muteDown := !cfg.ToggleMute.IsEmpty() && MatchesToggle(cfg.ToggleMute, mods, state.IsDown(cfg.ToggleMute.VK))
+	deafDown := !cfg.ToggleDeafen.IsEmpty() && MatchesToggle(cfg.ToggleDeafen, mods, state.IsDown(cfg.ToggleDeafen.VK))
+	pttDown := !cfg.PushToTalk.IsEmpty() && MatchesHold(cfg.PushToTalk, mods, state.IsDown(cfg.PushToTalk.VK))
+	return tracker.Update(muteDown, deafDown, pttDown)
+}
+
+// isPrimaryCaptureVK reports whether vk is a bindable primary key or mouse button for CaptureNextBinding.
+func isPrimaryCaptureVK(vk uint32) bool {
+	switch vk {
+	case vkMButton, vkXButton1, vkXButton2:
+		return true
+	case vkShift, vkControl, vkMenu, vkEscape,
+		vkLShift, vkRShift, vkLControl, vkRControl, vkLMenu, vkRMenu,
+		vkLButton, vkRButton:
+		return false
+	}
+	if _, known := vkToName[vk]; known {
+		return true
+	}
+	return (vk >= 'A' && vk <= 'Z') ||
+		(vk >= '0' && vk <= '9') ||
+		(vk >= vkF1 && vk < vkF1+24) ||
+		(vk >= vkNumpad0 && vk <= vkNumpad0+9)
+}
