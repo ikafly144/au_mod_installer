@@ -4,20 +4,37 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	vk "github.com/valkey-io/valkey-go"
 )
 
-// Store defines the cache, rate-limit, and bounded-set operations backed by Valkey.
+const pubSubChannelBuffer = 64
+
+// PubSubMessage represents a message delivered over Valkey Pub/Sub.
+type PubSubMessage struct {
+	Channel string
+	Payload string
+}
+
+// Store defines the cache, rate-limit, sorted-set, and Pub/Sub operations backed by Valkey.
 type Store interface {
 	Ping(ctx context.Context) error
 	Close()
 	Get(ctx context.Context, key string) (string, bool, error)
+	MGet(ctx context.Context, keys ...string) (map[string]string, error)
 	Set(ctx context.Context, key string, value string, ttl time.Duration) error
+	SetNX(ctx context.Context, key string, value string, ttl time.Duration) (bool, error)
 	Del(ctx context.Context, keys ...string) error
 	// IncrWithWindow atomically increments key and sets its TTL to window on creation.
 	IncrWithWindow(ctx context.Context, key string, window time.Duration) (int64, error)
+	// ZAdd inserts or updates member with score in a sorted set.
+	ZAdd(ctx context.Context, key string, member string, score int64) error
+	// ZRangeByScore returns members with minScore <= score <= maxScore ordered by score ascending.
+	ZRangeByScore(ctx context.Context, key string, minScore, maxScore int64) ([]string, error)
+	// ZRevRangeWithLimit returns up to limit members ordered by score descending.
+	ZRevRangeWithLimit(ctx context.Context, key string, limit int64) ([]string, error)
 	// ZAcquireWithLimit prunes expired members (score <= nowUnix), then either refreshes
 	// an existing member's expiry or adds member if the remaining cardinality is < maxMembers.
 	ZAcquireWithLimit(ctx context.Context, key string, member string, nowUnix, expireUnix int64, maxMembers int64) (bool, error)
@@ -26,6 +43,33 @@ type Store interface {
 	ZTouch(ctx context.Context, key string, member string, nowUnix, expireUnix int64) (bool, error)
 	// ZRem removes one or more members from a sorted set.
 	ZRem(ctx context.Context, key string, members ...string) error
+	// Publish broadcasts payload to all subscribers of channel.
+	Publish(ctx context.Context, channel string, payload string) error
+	// Subscribe listens to one or more Pub/Sub channels. Messages are delivered on the returned
+	// channel until unsubscribe is called, ctx is canceled, or the underlying store closes.
+	// Calling unsubscribe is idempotent and releases subscription resources synchronously.
+	Subscribe(ctx context.Context, channels ...string) (<-chan PubSubMessage, func(), error)
+}
+
+var _ Store = (*Client)(nil)
+
+func normalizeChannels(channels []string) ([]string, error) {
+	if len(channels) == 0 {
+		return nil, fmt.Errorf("at least one channel is required")
+	}
+	unique := make([]string, 0, len(channels))
+	seen := make(map[string]struct{}, len(channels))
+	for _, ch := range channels {
+		if ch == "" {
+			return nil, fmt.Errorf("channel name must not be empty")
+		}
+		if _, ok := seen[ch]; ok {
+			continue
+		}
+		seen[ch] = struct{}{}
+		unique = append(unique, ch)
+	}
+	return unique, nil
 }
 
 var (
@@ -112,11 +156,54 @@ func (c *Client) Get(ctx context.Context, key string) (string, bool, error) {
 	return val, true, nil
 }
 
+func (c *Client) MGet(ctx context.Context, keys ...string) (map[string]string, error) {
+	res := make(map[string]string, len(keys))
+	if len(keys) == 0 {
+		return res, nil
+	}
+	arr, err := c.client.Do(ctx, c.client.B().Mget().Key(keys...).Build()).ToArray()
+	if err != nil {
+		return nil, err
+	}
+	if len(arr) != len(keys) {
+		return nil, fmt.Errorf("valkey MGET returned %d items for %d keys", len(arr), len(keys))
+	}
+	for i, elem := range arr {
+		if elem.IsNil() {
+			continue
+		}
+		val, err := elem.ToString()
+		if err != nil {
+			return nil, err
+		}
+		res[keys[i]] = val
+	}
+	return res, nil
+}
+
 func (c *Client) Set(ctx context.Context, key string, value string, ttl time.Duration) error {
 	if ttl > 0 {
-		return c.client.Do(ctx, c.client.B().Set().Key(key).Value(value).Px(ttl).Build()).Error()
+		effTTL := max(ttl, time.Millisecond)
+		return c.client.Do(ctx, c.client.B().Set().Key(key).Value(value).Px(effTTL).Build()).Error()
 	}
 	return c.client.Do(ctx, c.client.B().Set().Key(key).Value(value).Build()).Error()
+}
+
+func (c *Client) SetNX(ctx context.Context, key string, value string, ttl time.Duration) (bool, error) {
+	var err error
+	if ttl > 0 {
+		effTTL := max(ttl, time.Millisecond)
+		err = c.client.Do(ctx, c.client.B().Set().Key(key).Value(value).Nx().Px(effTTL).Build()).Error()
+	} else {
+		err = c.client.Do(ctx, c.client.B().Set().Key(key).Value(value).Nx().Build()).Error()
+	}
+	if err != nil {
+		if vk.IsValkeyNil(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func (c *Client) Del(ctx context.Context, keys ...string) error {
@@ -129,6 +216,44 @@ func (c *Client) Del(ctx context.Context, keys ...string) error {
 func (c *Client) IncrWithWindow(ctx context.Context, key string, window time.Duration) (int64, error) {
 	ms := max(window.Milliseconds(), int64(1))
 	return incrWithWindowScript.Exec(ctx, c.client, []string{key}, []string{strconv.FormatInt(ms, 10)}).AsInt64()
+}
+
+func (c *Client) ZAdd(ctx context.Context, key string, member string, score int64) error {
+	return c.client.Do(ctx, c.client.B().Zadd().Key(key).ScoreMember().ScoreMember(float64(score), member).Build()).Error()
+}
+
+func (c *Client) ZRangeByScore(ctx context.Context, key string, minScore, maxScore int64) ([]string, error) {
+	if minScore > maxScore {
+		return []string{}, nil
+	}
+	res, err := c.client.Do(
+		ctx,
+		c.client.B().Zrangebyscore().Key(key).Min(strconv.FormatInt(minScore, 10)).Max(strconv.FormatInt(maxScore, 10)).Build(),
+	).AsStrSlice()
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return []string{}, nil
+	}
+	return res, nil
+}
+
+func (c *Client) ZRevRangeWithLimit(ctx context.Context, key string, limit int64) ([]string, error) {
+	if limit <= 0 {
+		return []string{}, nil
+	}
+	res, err := c.client.Do(
+		ctx,
+		c.client.B().Zrevrange().Key(key).Start(0).Stop(limit-1).Build(),
+	).AsStrSlice()
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return []string{}, nil
+	}
+	return res, nil
 }
 
 func (c *Client) ZAcquireWithLimit(ctx context.Context, key string, member string, nowUnix, expireUnix int64, maxMembers int64) (bool, error) {
@@ -171,4 +296,91 @@ func (c *Client) ZRem(ctx context.Context, key string, members ...string) error 
 		return nil
 	}
 	return c.client.Do(ctx, c.client.B().Zrem().Key(key).Member(members...).Build()).Error()
+}
+
+func (c *Client) Publish(ctx context.Context, channel string, payload string) error {
+	if c == nil || c.client == nil {
+		return fmt.Errorf("valkey client not initialized")
+	}
+	if channel == "" {
+		return fmt.Errorf("channel name must not be empty")
+	}
+	return c.client.Do(ctx, c.client.B().Publish().Channel(channel).Message(payload).Build()).Error()
+}
+
+func (c *Client) Subscribe(ctx context.Context, channels ...string) (<-chan PubSubMessage, func(), error) {
+	if c == nil || c.client == nil {
+		return nil, nil, fmt.Errorf("valkey client not initialized")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	unique, err := normalizeChannels(channels)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	dedicated, release := c.client.Dedicate()
+	ch := make(chan PubSubMessage, pubSubChannelBuffer)
+	wait := dedicated.SetPubSubHooks(vk.PubSubHooks{
+		OnMessage: func(m vk.PubSubMessage) {
+			select {
+			case ch <- PubSubMessage{Channel: m.Channel, Payload: m.Message}:
+			default:
+			}
+		},
+	})
+
+	if err := dedicated.Do(ctx, dedicated.B().Subscribe().Channel(unique...).Build()).Error(); err != nil {
+		unsubCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_ = dedicated.Do(unsubCtx, dedicated.B().Unsubscribe().Channel(unique...).Build()).Error()
+		cancel()
+		dedicated.SetPubSubHooks(vk.PubSubHooks{})
+		if wait != nil {
+			for range wait {
+			}
+		}
+		release()
+		close(ch)
+		return nil, nil, err
+	}
+
+	unsubCh := make(chan struct{})
+	done := make(chan struct{})
+	var unsubOnce sync.Once
+	unsubscribe := func() {
+		unsubOnce.Do(func() {
+			close(unsubCh)
+		})
+		<-done
+	}
+
+	go func() {
+		defer close(done)
+		defer close(ch)
+		defer release()
+
+		select {
+		case <-ctx.Done():
+		case <-unsubCh:
+		case _, ok := <-wait:
+			if ok {
+				for range wait {
+				}
+			}
+			return
+		}
+
+		unsubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = dedicated.Do(unsubCtx, dedicated.B().Unsubscribe().Channel(unique...).Build()).Error()
+		cancel()
+
+		dedicated.SetPubSubHooks(vk.PubSubHooks{})
+		if wait != nil {
+			for range wait {
+			}
+		}
+	}()
+
+	return ch, unsubscribe, nil
 }
