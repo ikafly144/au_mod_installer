@@ -38,6 +38,8 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/client/bundled/profileisolation"
 	"github.com/ikafly144/au_mod_installer/v2/client/core"
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
+	"github.com/ikafly144/au_mod_installer/v2/client/platform/clipboard"
+	"github.com/ikafly144/au_mod_installer/v2/client/platform/notify"
 	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
@@ -411,7 +413,7 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 					slog.Warn("Failed to auto-accept Discord join request", "error", err, "senderID", senderID)
 					return
 				}
-				uicommon.Notify(
+				notify.Notify(
 					lang.LocalizeKey("notification.join_request_auto_accepted.title", "Join Request Auto-Accepted"),
 					lang.LocalizeKey("notification.join_request_auto_accepted.message", "Automatically accepted {{.Name}}'s join request.", map[string]any{"Name": senderName}),
 				)
@@ -419,7 +421,7 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 			return
 		}
 
-		uicommon.Notify(
+		notify.Notify(
 			lang.LocalizeKey("notification.join_request.title", "Join Request Received"),
 			lang.LocalizeKey("notification.join_request.message", "{{.Name}} has requested to join your game.", map[string]any{"Name": senderName}),
 		)
@@ -440,7 +442,7 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 		}
 		senderName := l.getDiscordUserName(clonedInvite.SenderId())
 
-		uicommon.Notify(
+		notify.Notify(
 			lang.LocalizeKey("notification.invite.title", "Game Invite Received"),
 			lang.LocalizeKey("notification.invite.message_from_user", "{{.Name}} has invited you to join their game.", map[string]any{"Name": senderName}),
 		)
@@ -1121,7 +1123,7 @@ func (l *Launcher) SendRoomInviteToFriend(userID uint64, displayName string, onD
 			if err != nil {
 				l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.invite_failed", "Failed to send invite.")))
 			} else {
-				uicommon.Notify(
+				notify.Notify(
 					lang.LocalizeKey("launcher.discord_friends.invite_sent_title", "Invite Sent"),
 					lang.LocalizeKey("launcher.discord_friends.invite_sent_message", "Sent room invite to {{.Name}}.", map[string]any{"Name": displayName}),
 				)
@@ -1147,7 +1149,7 @@ func (l *Launcher) SendJoinRequestToFriend(userID uint64, displayName string, on
 			if err != nil {
 				l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.join_request_failed_title", "Failed to Send Join Request")))
 			} else {
-				uicommon.Notify(
+				notify.Notify(
 					lang.LocalizeKey("launcher.discord_friends.join_request_sent_title", "Join Request Sent"),
 					lang.LocalizeKey("launcher.discord_friends.join_request_sent_message", "Sent join request to {{.Name}}.", map[string]any{"Name": displayName}),
 				)
@@ -1256,7 +1258,7 @@ func (l *Launcher) shareProfileAsArchive(prof profile.Profile, copyToClipboard b
 			dialog.ShowError(errors.New(lang.LocalizeKey("profile.error.failed_to_create_temp_archive", "Failed to create temporary archive file: {{.Error}}", map[string]any{"Error": err.Error()})), l.state.Window)
 			return
 		}
-		if err := l.state.ClipboardSetFile(tempFilePath); err != nil {
+		if err := clipboard.SetFile(tempFilePath); err != nil {
 			dialog.ShowError(err, l.state.Window)
 			return
 		}
@@ -1461,7 +1463,7 @@ func (l *Launcher) handleJoinGameURI(sharedURI string) {
 func (l *Launcher) handleJoinGameURIWithVoiceDecision(sharedURI string, presetDecision proximity.RoomDecision, allowDiscordFallback bool) {
 	joinURI, err := l.state.Core.ParseJoinGameURI(sharedURI)
 	if err != nil {
-		uicommon.Alert(
+		notify.Alert(
 			lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 			lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
 		)
@@ -1470,7 +1472,7 @@ func (l *Launcher) handleJoinGameURIWithVoiceDecision(sharedURI string, presetDe
 	}
 	if joinURI.ErrorType != "" {
 		errMsg := l.joinGameErrorMessage(joinURI.ErrorType)
-		uicommon.Alert(
+		notify.Alert(
 			lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 			lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": errMsg}),
 		)
@@ -1504,7 +1506,7 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 		shared, iconPNG, joinInfo, err := l.state.Core.HandleJoinGameDownload(joinURI.SessionID, joinURI.ServerBase)
 		fyne.DoAndWait(func() {
 			if err != nil {
-				uicommon.Alert(
+				notify.Alert(
 					lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 					lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
 				)
@@ -1528,7 +1530,7 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 								"GameVersion": gameVersion,
 							},
 						)
-						uicommon.Alert(
+						notify.Alert(
 							lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 							lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": errMsg}),
 						)
@@ -1565,7 +1567,7 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 						},
 					)
 				}
-				uicommon.Alert(
+				notify.Alert(
 					lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 					lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": errMsg}),
 				)
@@ -1593,7 +1595,7 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 					if errCh := l.state.Core.SendLobbyJoinByPID(runningPID, *joinInfo); errCh != nil {
 						go func() {
 							if err := <-errCh; err != nil {
-								uicommon.Alert(
+								notify.Alert(
 									lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 									lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
 								)
@@ -1603,7 +1605,7 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 							}
 						}()
 					}
-					uicommon.Notify(
+					notify.Notify(
 						lang.LocalizeKey("notification.game_launch_success.title", "Game Launched"),
 						lang.LocalizeKey("launcher.join_link.join_sent", "Joining the room in Among Us..."),
 					)
@@ -1614,7 +1616,7 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 					return
 				}
 				if err := l.importProfileWithJoinInfo(shared, iconPNG, joinInfo); err != nil {
-					uicommon.Alert(
+					notify.Alert(
 						lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 						lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
 					)
@@ -2285,7 +2287,7 @@ func (l *Launcher) runLaunch() {
 			if launchErr != nil {
 				_ = l.state.TakePendingJoinInfo()
 				l.state.SetError(launchErr)
-				uicommon.Alert(
+				notify.Alert(
 					lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 					lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": launchErr.Error()}),
 				)

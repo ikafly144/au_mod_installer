@@ -1,4 +1,4 @@
-package uicommon
+package notify
 
 import (
 	_ "embed"

@@ -17,6 +17,8 @@ import (
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
+
+	"github.com/ikafly144/au_mod_installer/v2/client/platform/webview"
 )
 
 var epicExchangeCodePattern = regexp.MustCompile(`(?i)\b[a-f0-9]{32}\b`)
@@ -128,7 +130,7 @@ func (s *State) ShowEpicLoginWindow(onSuccess func(), onCancel func()) {
 	slog.Info("Initiating Epic login flow", "authURL", authURL)
 	var webViewCodeCh <-chan string
 	var webViewErrCh <-chan error
-	webViewCodeCh, webViewErrCh, stopWebView = startEpicWebView2Login(authURL)
+	webViewCodeCh, webViewErrCh, stopWebView = webview.StartEpicWebView2Login(authURL)
 	clipboardFallbackEnabled := webViewCodeCh == nil || webViewErrCh == nil
 	if clipboardFallbackEnabled {
 		slog.Warn("WebView2 login unavailable, falling back immediately to clipboard / browser")

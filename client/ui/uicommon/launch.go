@@ -13,6 +13,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/client/bundled/lobbyutils"
 	"github.com/ikafly144/au_mod_installer/v2/client/bundled/profileisolation"
 	"github.com/ikafly144/au_mod_installer/v2/client/core"
+	"github.com/ikafly144/au_mod_installer/v2/client/platform/notify"
 	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
 )
@@ -103,7 +104,7 @@ func (s *State) Launch(path string, directJoinEnabled bool, proximityVoiceEnable
 					"GameVersion": gameVersion,
 				},
 			)
-			Alert(
+			notify.Alert(
 				lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 				lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": errMsg}),
 			)
@@ -133,7 +134,7 @@ func (s *State) Launch(path string, directJoinEnabled bool, proximityVoiceEnable
 					},
 				)
 			}
-			Alert(
+			notify.Alert(
 				lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 				lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": errMsg}),
 			)
@@ -151,7 +152,7 @@ func (s *State) Launch(path string, directJoinEnabled bool, proximityVoiceEnable
 		s.Core.OnGameStartedInternal(activeProfileID, pid)
 		launchSucceeded = true
 		if isJoinLaunch {
-			Notify(
+			notify.Notify(
 				lang.LocalizeKey("notification.game_launch_success.title", "Game Launched"),
 				lang.LocalizeKey("notification.game_launch_success.message", "Among Us has launched."),
 			)
@@ -161,7 +162,7 @@ func (s *State) Launch(path string, directJoinEnabled bool, proximityVoiceEnable
 		s.ShowErrorDialog(errors.New(lang.LocalizeKey("launch.error.launch_failed", "Failed to launch Among Us: ") + err.Error()))
 		slog.Warn("Failed to launch Among Us", "error", err)
 		if isJoinLaunch {
-			Alert(
+			notify.Alert(
 				lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
 				lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch Among Us: {{.Error}}", map[string]any{"Error": err.Error()}),
 			)

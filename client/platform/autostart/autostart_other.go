@@ -1,6 +1,6 @@
 //go:build !windows
 
-package uicommon
+package autostart
 
 // IsAutoStartEnabled checks if the application is set to launch on startup.
 func IsAutoStartEnabled() bool {
