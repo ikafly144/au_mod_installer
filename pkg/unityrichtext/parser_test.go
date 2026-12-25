@@ -52,10 +52,12 @@ func TestParse_Colors(t *testing.T) {
 }
 
 func TestParse_Size(t *testing.T) {
-	got := Parse(`<size=150%>pct</size><size=2>rel</size><size=20>abs<size=120%>nested</size>back</size><size=-5>bad</size>`)
+	got := Parse(`<size=150%>pct</size><size=2>rel</size><size=10>ten</size><size=10.5>abs10</size><size=20>abs<size=120%>nested</size>back</size><size=-5>bad</size>`)
 	want := []Span{
 		{Text: "pct", SizeScale: 1.5},
 		{Text: "rel", SizeScale: 2},
+		{Text: "ten", SizeScale: 10},
+		{Text: "abs10", SizeAbs: 10.5},
 		{Text: "abs", SizeAbs: 20},
 		{Text: "nested", SizeScale: 1.2},
 		{Text: "back", SizeAbs: 20},

@@ -65,4 +65,29 @@ func TestToFyneSegments_VisualAndUpdate(t *testing.T) {
 	if txt.Text != "default" || txt.TextSize != theme.TextSize() {
 		t.Fatalf("after Update(default): text=%q size=%v, want default / %v", txt.Text, txt.TextSize, theme.TextSize())
 	}
+
+	app := fyne.CurrentApp()
+	updatedTextSize := theme.TextSize() + 6
+	app.Settings().SetTheme(&fixedTextSizeTheme{Theme: theme.DefaultTheme(), textSize: updatedTextSize})
+
+	segs[0].Update(txt)
+	if want := updatedTextSize * 1.5; txt.TextSize != want {
+		t.Fatalf("after theme change Update(scaled): TextSize = %v, want %v", txt.TextSize, want)
+	}
+	segs[1].Update(txt)
+	if txt.TextSize != 22 {
+		t.Fatalf("after theme change Update(abs): TextSize = %v, want 22", txt.TextSize)
+	}
+}
+
+type fixedTextSizeTheme struct {
+	fyne.Theme
+	textSize float32
+}
+
+func (t *fixedTextSizeTheme) Size(name fyne.ThemeSizeName) float32 {
+	if name == theme.SizeNameText {
+		return t.textSize
+	}
+	return t.Theme.Size(name)
 }
