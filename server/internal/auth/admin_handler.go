@@ -92,6 +92,17 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		if targetAccountID == "" {
 			targetAccountID = p.AccountID
 		}
+		if targetAccountID != p.AccountID && !p.HasScope("admin:*") {
+			httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "cannot create api keys for another account")
+			return
+		}
+		// Prevent mod-scope escalation: a mod-scoped caller can only mint keys restricted to the same mod.
+		if p.ModIDScope != nil && *p.ModIDScope != "" {
+			if req.ModIDScope == nil || strings.TrimSpace(*req.ModIDScope) != *p.ModIDScope {
+				httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "cannot mint api key outside caller mod_id_scope")
+				return
+			}
+		}
 		created, plainToken, err := svc.CreateAPIKey(ctx.Request.Context(), targetAccountID, req.Name, req.Scopes, req.ModIDScope, req.ExpiresAt)
 		if err != nil {
 			switch {

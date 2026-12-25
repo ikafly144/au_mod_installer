@@ -131,6 +131,31 @@ func TestAdminRouter_IsolationRBACAndAudit(t *testing.T) {
 		Scopes:    []string{"admin:*"},
 	}).Code)
 
+	// Non-admin apikeys:write PAT cannot mint keys for another account or escape its ModIDScope.
+	scopedMod := "mod-a"
+	keyMgrPAT, kmPrefix, kmHash, err := auth.GeneratePAT()
+	require.NoError(t, err)
+	authStore.AddAPIKey(auth.APIKey{
+		ID:         "key-mgr",
+		AccountID:  adminAcc.ID,
+		Name:       "scoped-key-mgr",
+		KeyPrefix:  kmPrefix,
+		KeyHash:    kmHash,
+		Scopes:     []string{"apikeys:write", "mods:read"},
+		ModIDScope: &scopedMod,
+		CreatedAt:  now,
+	})
+	assert.Equal(t, http.StatusForbidden, doJSON(http.MethodPost, "/api/v2/admin/api-keys", keyMgrPAT, restcommon.AdminCreateAPIKeyRequest{
+		AccountID: anon.AccountID,
+		Name:      "cross-acc",
+		Scopes:    []string{"mods:read"},
+	}).Code)
+	assert.Equal(t, http.StatusForbidden, doJSON(http.MethodPost, "/api/v2/admin/api-keys", keyMgrPAT, restcommon.AdminCreateAPIKeyRequest{
+		AccountID: adminAcc.ID,
+		Name:      "unscoped-esc",
+		Scopes:    []string{"mods:read"},
+	}).Code)
+
 	// Admin PAT updates a flag and adds an override; Valkey cache is invalidated immediately.
 	_, _, err = flagsSvc.EvaluateAll(context.Background(), &adminAcc, "v2.0.0")
 	require.NoError(t, err)

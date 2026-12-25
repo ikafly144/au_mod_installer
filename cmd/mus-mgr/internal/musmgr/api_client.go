@@ -29,6 +29,7 @@ type apiClient struct {
 
 func validateAdminAPIURL(raw string) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	trimmed = strings.TrimSuffix(trimmed, adminBasePath)
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" {
 		return "", fmt.Errorf("%w: %q", ErrInsecureAPIURL, raw)

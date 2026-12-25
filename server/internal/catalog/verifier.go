@@ -14,6 +14,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -81,7 +82,7 @@ type FileVerifier interface {
 // ExternalFileVerifier enforces HTTPS, host allowlists, non-private resolved IPs,
 // redirect limits, size caps, and streaming SHA-256 verification.
 type ExternalFileVerifier struct {
-	allowedHosts map[string]struct{}
+	allowedHosts map[string]string // lowercased hostname -> trusted canonical hostname
 	maxBytes     int64
 	timeout      time.Duration
 	lookupIP     func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -89,16 +90,35 @@ type ExternalFileVerifier struct {
 	httpClient   *http.Client
 }
 
+func isValidAllowlistedHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, ":/\\@?#") {
+		return false
+	}
+	for _, r := range host {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	if literal, err := netip.ParseAddr(host); err == nil && isBlockedAddr(literal) {
+		return false
+	}
+	return true
+}
+
 // NewExternalFileVerifier constructs an ExternalFileVerifier permitting DefaultAllowedModHosts
 // plus any additionalHosts.
 func NewExternalFileVerifier(additionalHosts []string, maxBytes int64) *ExternalFileVerifier {
-	allowed := make(map[string]struct{}, len(DefaultAllowedModHosts)+len(additionalHosts))
+	allowed := make(map[string]string, len(DefaultAllowedModHosts)+len(additionalHosts))
 	for _, h := range DefaultAllowedModHosts {
-		allowed[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
+		trimmed := strings.ToLower(strings.TrimSpace(h))
+		if isValidAllowlistedHost(trimmed) {
+			allowed[trimmed] = trimmed
+		}
 	}
 	for _, h := range additionalHosts {
-		if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" {
-			allowed[trimmed] = struct{}{}
+		trimmed := strings.ToLower(strings.TrimSpace(h))
+		if isValidAllowlistedHost(trimmed) {
+			allowed[trimmed] = trimmed
 		}
 	}
 	if maxBytes <= 0 {
@@ -135,7 +155,8 @@ func (v *ExternalFileVerifier) buildHTTPClient() *http.Client {
 			if len(via) > maxVerifyRedirects {
 				return ErrTooManyRedirect
 			}
-			return v.validateURL(req.URL)
+			_, err := v.validateAndBuildSafeURL(req.URL)
+			return err
 		},
 	}
 }
@@ -205,31 +226,59 @@ func (v *ExternalFileVerifier) safeDialContext(ctx context.Context, network, add
 	return nil, lastErr
 }
 
-func (v *ExternalFileVerifier) validateURL(u *url.URL) error {
-	if u == nil || u.Host == "" {
-		return ErrInvalidURL
+func (v *ExternalFileVerifier) validateAndBuildSafeURL(u *url.URL) (string, error) {
+	if u == nil || u.Host == "" || u.Opaque != "" {
+		return "", ErrInvalidURL
 	}
 	if !strings.EqualFold(u.Scheme, "https") {
-		return fmt.Errorf("%w: only https scheme is allowed", ErrInvalidURL)
+		return "", fmt.Errorf("%w: only https scheme is allowed", ErrInvalidURL)
 	}
 	if u.User != nil {
-		return fmt.Errorf("%w: embedded credentials are not allowed", ErrInvalidURL)
+		return "", fmt.Errorf("%w: embedded credentials are not allowed", ErrInvalidURL)
 	}
 	port := u.Port()
 	if port != "" && port != "443" {
-		return fmt.Errorf("%w: only port 443 is allowed", ErrInvalidURL)
+		return "", fmt.Errorf("%w: only port 443 is allowed", ErrInvalidURL)
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if host == "" {
-		return ErrInvalidURL
-	}
-	if _, ok := v.allowedHosts[host]; !ok {
-		return fmt.Errorf("%w: %s", ErrDisallowedHost, host)
+		return "", ErrInvalidURL
 	}
 	if literal, err := netip.ParseAddr(host); err == nil && isBlockedAddr(literal) {
-		return fmt.Errorf("%w: %s", ErrBlockedAddress, host)
+		return "", fmt.Errorf("%w: %s", ErrBlockedAddress, host)
 	}
-	return nil
+	// Resolve the hostname from the server-configured allowlist map so only a trusted host string is used.
+	allowedHost, ok := v.allowedHosts[host]
+	if !ok {
+		return "", fmt.Errorf("%w: %s", ErrDisallowedHost, host)
+	}
+
+	rawPath := strings.TrimPrefix(u.EscapedPath(), "/")
+	var cleanSegments []string
+	if rawPath != "" {
+		for seg := range strings.SplitSeq(rawPath, "/") {
+			decoded, err := url.PathUnescape(seg)
+			if err != nil {
+				return "", fmt.Errorf("%w: invalid path encoding", ErrInvalidURL)
+			}
+			if seg == "." || seg == ".." || decoded == "." || decoded == ".." ||
+				strings.ContainsAny(decoded, `/\@`) {
+				return "", fmt.Errorf("%w: invalid path segment", ErrInvalidURL)
+			}
+			for _, r := range decoded {
+				if unicode.IsControl(r) {
+					return "", fmt.Errorf("%w: control character in path", ErrInvalidURL)
+				}
+			}
+			cleanSegments = append(cleanSegments, seg)
+		}
+	}
+	cleanPath := "/" + strings.Join(cleanSegments, "/")
+	targetURL := "https://" + allowedHost + cleanPath
+	if rawQuery := u.Query().Encode(); rawQuery != "" {
+		targetURL += "?" + rawQuery
+	}
+	return targetURL, nil
 }
 
 // ValidateThumbnailURL validates that rawURL is an HTTPS URL without credentials or blocked literal IPs.
@@ -284,14 +333,15 @@ func (v *ExternalFileVerifier) VerifyExternalFile(ctx context.Context, rawURL, e
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
 	}
-	if err := v.validateURL(u); err != nil {
+	targetURL, err := v.validateAndBuildSafeURL(u)
+	if err != nil {
 		return nil, err
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, v.timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
 	}
@@ -331,7 +381,7 @@ func (v *ExternalFileVerifier) VerifyExternalFile(ctx context.Context, rawURL, e
 	}
 
 	return &VerifiedFile{
-		URL:      u.String(),
+		URL:      targetURL,
 		Filename: filenameFromURL(resp.Request.URL),
 		Size:     n,
 		SHA256:   actualSHA256,

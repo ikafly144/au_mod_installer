@@ -308,6 +308,7 @@ func runServer(ctx context.Context, args []string) error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	errCh := make(chan error, 2)
 	var adminSrv *http.Server
 	if cfg.AdminAddr != "" {
 		verifier := catalog.NewExternalFileVerifier(cfg.AllowedModHosts, cfg.MaxModFileBytes)
@@ -330,7 +331,7 @@ func runServer(ctx context.Context, args []string) error {
 		}
 		go func() {
 			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				slog.ErrorContext(ctx, "admin server listen failed", "addr", cfg.AdminAddr, "err", err)
+				errCh <- fmt.Errorf("admin server listen failed (%s): %w", cfg.AdminAddr, err)
 			}
 		}()
 		slog.InfoContext(ctx, "Admin Plane server started", "addr", cfg.AdminAddr)
@@ -363,10 +364,9 @@ func runServer(ctx context.Context, args []string) error {
 		slog.InfoContext(ctx, "Internal readiness server started", "addr", cfg.MetricsAddr)
 	}
 
-	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+			errCh <- fmt.Errorf("server listen failed: %w", err)
 		}
 	}()
 
@@ -375,7 +375,7 @@ func runServer(ctx context.Context, args []string) error {
 	select {
 	case <-ctx.Done():
 	case listenErr := <-errCh:
-		return fmt.Errorf("server listen failed: %w", listenErr)
+		return listenErr
 	}
 
 	slog.InfoContext(ctx, "Server shutting down")

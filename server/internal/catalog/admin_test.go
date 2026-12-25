@@ -176,4 +176,45 @@ func TestCatalogAdminRoutes_CRUDYankAndScope(t *testing.T) {
 	logs, err := auditStore.List(context.Background(), audit.ListFilter{Limit: 20})
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, len(logs), 4)
+
+	// Invalid IDs, traversal extract_path/filename, and contradictory PATCH fields are rejected.
+	assert.Equal(t, http.StatusBadRequest, doJSON(http.MethodPost, "/admin/mods", adminPAT, rest.AdminCreateModRequest{
+		ID:     "../evil",
+		Name:   "Evil",
+		Author: "X",
+	}).Code)
+
+	badExtract := "../plugins/evil.dll"
+	assert.Equal(t, http.StatusBadRequest, doJSON(http.MethodPost, "/admin/mods/mod-a/versions", adminPAT, rest.AdminCreateModVersionRequest{
+		VersionID: "3.0.0",
+		Files: []rest.AdminModVersionFileInput{{
+			Filename:    "mod.zip",
+			ContentType: restmodel.ContentTypeArchive,
+			ExtractPath: &badExtract,
+			Downloads:   []string{"https://github.com/org/mod-a/releases/v1/mod.zip"},
+		}},
+	}).Code)
+
+	assert.Equal(t, http.StatusBadRequest, doJSON(http.MethodPost, "/admin/mods/mod-a/versions", adminPAT, rest.AdminCreateModVersionRequest{
+		VersionID: "3.0.0",
+		Files: []rest.AdminModVersionFileInput{{
+			Filename:    "../evil.dll",
+			ContentType: restmodel.ContentTypeArchive,
+			Downloads:   []string{"https://github.com/org/mod-a/releases/v1/mod.zip"},
+		}},
+	}).Code)
+
+	thumb := "https://example.com/icon.png"
+	assert.Equal(t, http.StatusBadRequest, doJSON(http.MethodPatch, "/admin/mods/mod-a", adminPAT, rest.AdminUpdateModRequest{
+		ThumbnailURI:   &thumb,
+		ClearThumbnail: true,
+	}).Code)
+
+	emptyThumb := "   "
+	assert.Equal(t, http.StatusOK, doJSON(http.MethodPatch, "/admin/mods/mod-a", adminPAT, rest.AdminUpdateModRequest{
+		ThumbnailURI: &emptyThumb,
+	}).Code)
+	mod, err = svc.GetModDetails("mod-a")
+	require.NoError(t, err)
+	assert.Nil(t, mod.ThumbnailURI)
 }

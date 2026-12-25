@@ -4,8 +4,10 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"uuid"
 
 	"github.com/gin-gonic/gin"
@@ -163,6 +165,53 @@ func isValidContentType(ct restmodel.ContentType) bool {
 	}
 }
 
+func validateIdentifier(id string) bool {
+	if id == "" || len(id) > 128 || id == "." || id == ".." || strings.Contains(id, "..") {
+		return false
+	}
+	if strings.ContainsAny(id, `/\`) {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateSafeFilename(name string) bool {
+	if name == "" || len(name) > 255 || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateSafeExtractPath(p string) bool {
+	if len(p) > 512 || strings.HasPrefix(p, "/") || strings.ContainsAny(p, `\:`) {
+		return false
+	}
+	for _, r := range p {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 func isValidTargetPlatform(tp restmodel.TargetPlatform) bool {
 	switch tp {
 	case "", restmodel.TargetPlatformAny, restmodel.TargetPlatformX64, restmodel.TargetPlatformX86, restmodel.TargetPlatformAArch64:
@@ -183,8 +232,8 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		after := strings.TrimSpace(ctx.Query("after"))
 		limit := 50
 		if raw := strings.TrimSpace(ctx.Query("limit")); raw != "" {
-			var parsed int
-			if _, err := parsePositiveInt(raw, &parsed); err != nil || parsed < 1 || parsed > 100 {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < 1 || parsed > 100 {
 				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid limit parameter")
 				return
 			}
@@ -235,6 +284,9 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		}
 		if req.ID == "" {
 			req.ID = uuid.NewV7().String()
+		} else if !validateIdentifier(req.ID) {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid mod id")
+			return
 		}
 		if p.ModIDScope != nil && *p.ModIDScope != "" && *p.ModIDScope != req.ID {
 			httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "api key is not scoped to this mod")
@@ -316,17 +368,33 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		if req.Description != nil {
 			updates["description"] = *req.Description
 		}
+		if req.ClearThumbnail && req.ThumbnailURI != nil {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "clear_thumbnail and thumbnail_uri cannot be used together")
+			return
+		}
+		if req.ClearSourceRepo && req.SourceRepo != nil {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "clear_source_repo and source_repo cannot be used together")
+			return
+		}
+		if req.ClearLatestVersion && req.LatestVersionID != nil {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "clear_latest_version and latest_version_id cannot be used together")
+			return
+		}
 		if req.ClearThumbnail {
 			updates["thumbnail_uri"] = nil
 		} else if req.ThumbnailURI != nil {
 			trimmed := strings.TrimSpace(*req.ThumbnailURI)
-			if verifier != nil && trimmed != "" {
-				if err := verifier.ValidateThumbnailURL(trimmed); err != nil {
-					writeVerifierError(ctx, err)
-					return
+			if trimmed == "" {
+				updates["thumbnail_uri"] = nil
+			} else {
+				if verifier != nil {
+					if err := verifier.ValidateThumbnailURL(trimmed); err != nil {
+						writeVerifierError(ctx, err)
+						return
+					}
 				}
+				updates["thumbnail_uri"] = trimmed
 			}
-			updates["thumbnail_uri"] = trimmed
 		}
 		if req.ClearSourceRepo {
 			updates["source_repo"] = nil
@@ -406,8 +474,8 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 			return
 		}
 		req.VersionID = strings.TrimSpace(req.VersionID)
-		if req.VersionID == "" {
-			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "version_id is required")
+		if !validateIdentifier(req.VersionID) {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid version_id")
 			return
 		}
 		if len(req.Files) > maxFilesPerVersion {
@@ -472,6 +540,14 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 			filename := strings.TrimSpace(f.Filename)
 			if filename == "" {
 				filename = verifiedName
+			}
+			if !validateSafeFilename(filename) {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid filename")
+				return
+			}
+			if f.ExtractPath != nil && *f.ExtractPath != "" && !validateSafeExtractPath(*f.ExtractPath) {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid extract_path")
+				return
 			}
 			tp := f.TargetPlatform
 			if tp == "" {
@@ -654,17 +730,4 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		recordAudit(ctx, auditStore, p, ipHashSalt, "mod_version.delete", "mod_version", modID+":"+versionID, nil)
 		ctx.Status(http.StatusNoContent)
 	})
-}
-
-func parsePositiveInt(raw string, out *int) (int, error) {
-	n := 0
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if c < '0' || c > '9' {
-			return 0, errors.New("not a number")
-		}
-		n = n*10 + int(c-'0')
-	}
-	*out = n
-	return n, nil
 }

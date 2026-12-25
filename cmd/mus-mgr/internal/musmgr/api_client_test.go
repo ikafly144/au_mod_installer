@@ -19,13 +19,15 @@ import (
 func TestValidateAdminAPIURL(t *testing.T) {
 	okURLs := []string{
 		"https://admin.example.com/api",
+		"https://admin.example.com/api/v2/admin",
 		"http://localhost:8181/api",
 		"http://127.0.0.1:8181/api",
 		"http://[::1]:8181/api",
 	}
 	for _, u := range okURLs {
-		_, err := validateAdminAPIURL(u)
+		got, err := validateAdminAPIURL(u)
 		assert.NoError(t, err, u)
+		assert.NotContains(t, got, adminBasePath, u)
 	}
 
 	badURLs := []string{

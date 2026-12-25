@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
@@ -234,12 +235,24 @@ func (s *Service) GetFlag(ctx context.Context, key string) (*FeatureFlag, error)
 	return s.store.GetFlag(ctx, key)
 }
 
+func isValidFlagKey(key string) bool {
+	if key == "" || len(key) > 128 || strings.Contains(key, "/") {
+		return false
+	}
+	for _, r := range key {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // UpsertFlag validates, persists, and immediately invalidates the Valkey cache for flag.
 func (s *Service) UpsertFlag(ctx context.Context, flag FeatureFlag) (*FeatureFlag, error) {
 	flag.Key = strings.TrimSpace(flag.Key)
 	flag.Salt = strings.TrimSpace(flag.Salt)
 	flag.DefaultVariant = strings.TrimSpace(flag.DefaultVariant)
-	if flag.Key == "" || flag.DefaultVariant == "" || len(flag.Variants) == 0 {
+	if !isValidFlagKey(flag.Key) || flag.DefaultVariant == "" || len(flag.Variants) == 0 {
 		return nil, ErrInvalidFlag
 	}
 	if _, ok := flag.Variants[flag.DefaultVariant]; !ok {

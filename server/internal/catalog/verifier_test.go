@@ -40,7 +40,8 @@ func newTestVerifier(t *testing.T, srv *httptest.Server, allowedHosts []string, 
 			if len(via) > maxVerifyRedirects {
 				return ErrTooManyRedirect
 			}
-			return v.validateURL(req.URL)
+			_, err := v.validateAndBuildSafeURL(req.URL)
+			return err
 		},
 	}
 	return v
@@ -58,9 +59,9 @@ func TestExternalFileVerifier_URLAndSSRFChecks(t *testing.T) {
 			{"https://user:pass@github.com/org/repo/a.zip", ErrInvalidURL},
 			{"https://github.com:8443/org/repo/a.zip", ErrInvalidURL},
 			{"https://evil.example/a.zip", ErrDisallowedHost},
-			{"https://127.0.0.1/a.zip", ErrDisallowedHost},
-			{"https://169.254.169.254/latest/meta-data", ErrDisallowedHost},
-			{"https://10.0.0.1/a.zip", ErrDisallowedHost},
+			{"https://127.0.0.1/a.zip", ErrBlockedAddress},
+			{"https://169.254.169.254/latest/meta-data", ErrBlockedAddress},
+			{"https://10.0.0.1/a.zip", ErrBlockedAddress},
 		}
 		for _, tc := range cases {
 			_, err := v.VerifyExternalFile(context.Background(), tc.rawURL, "")
@@ -97,6 +98,20 @@ func TestExternalFileVerifier_URLAndSSRFChecks(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects path traversal and opaque URLs", func(t *testing.T) {
+		bad := []string{
+			"https://github.com/org/../secret",
+			"https://github.com/org/%2e%2e/secret",
+			"https://github.com/org/a\\b",
+			"https://github.com/org/a@b",
+			"https:opaque/path",
+		}
+		for _, raw := range bad {
+			_, err := v.VerifyExternalFile(context.Background(), raw, "")
+			assert.ErrorIs(t, err, ErrInvalidURL, raw)
+		}
+	})
+
 	t.Run("validates thumbnail URL", func(t *testing.T) {
 		assert.NoError(t, v.ValidateThumbnailURL("https://example.com/icon.png"))
 		assert.ErrorIs(t, v.ValidateThumbnailURL("http://example.com/icon.png"), ErrInvalidURL)
@@ -112,7 +127,7 @@ func TestExternalFileVerifier_DownloadHashRedirectAndSize(t *testing.T) {
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/mod.zip":
+		case "/mod.zip", "/My Mod.zip":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(payload)
 		case "/big.zip":
@@ -168,4 +183,9 @@ func TestExternalFileVerifier_DownloadHashRedirectAndSize(t *testing.T) {
 	// Oversized file is rejected.
 	_, err = v.VerifyExternalFile(context.Background(), "https://github.com/big.zip", "")
 	assert.ErrorIs(t, err, ErrFileTooLarge)
+
+	// Percent-encoded filename passes safely.
+	vf, err = v.VerifyExternalFile(context.Background(), "https://github.com/My%20Mod.zip", wantHash)
+	require.NoError(t, err)
+	assert.Equal(t, "My Mod.zip", vf.Filename)
 }
