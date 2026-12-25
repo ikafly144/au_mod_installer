@@ -1364,9 +1364,6 @@ func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
 	resetBtn := widget.NewButton(lang.LocalizeKey("voice.participant_dialog.reset_volume", "Reset to 100%"), func() {
 		volSlider.SetValue(100)
 		vp.launcher.state.Core.Voice.SaveUserVolume(uid, 100)
-		if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-			vp.launcher.state.Core.Proximity.SetUserVolume(uid, 100)
-		}
 	})
 	resetBtn.Importance = widget.LowImportance
 
@@ -1392,9 +1389,6 @@ func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
 	localMuteBtn = widget.NewButtonWithIcon("", theme.VolumeUpIcon(), func() {
 		localMuted = !localMuted
 		vp.launcher.state.Core.Voice.SaveUserLocalMute(uid, localMuted)
-		if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
-			vp.launcher.state.Core.Proximity.SetUserLocalMute(uid, localMuted)
-		}
 		applyMuteBtn()
 	})
 	applyMuteBtn()

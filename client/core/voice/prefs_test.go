@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -48,4 +49,33 @@ func TestPreferences_RoundTripAndSanitize(t *testing.T) {
 	mgr.SaveUserLocalMute(12345, false)
 	got = mgr.LoadPreferences()
 	assert.False(t, got.UserPrefs.LocalMuted[12345])
+}
+
+func TestManager_ConcurrentReapplyMuteAndShutdown(t *testing.T) {
+	store := ports.NewMemoryPreferencesStore()
+	mgr := NewManager(store, nil, nil, nil, nil)
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id uint64) {
+			defer wg.Done()
+			for range 20 {
+				mgr.SaveUserLocalMute(id, true)
+				mgr.reapplyStoredPreferences()
+			}
+		}(uint64(i + 1))
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		mgr.ShutdownSubsystem()
+	}()
+	wg.Wait()
+
+	got := mgr.LoadPreferences()
+	for i := range 8 {
+		assert.True(t, got.UserPrefs.LocalMuted[uint64(i+1)])
+	}
+	assert.True(t, mgr.closed)
 }

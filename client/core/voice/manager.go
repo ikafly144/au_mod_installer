@@ -22,6 +22,9 @@ type Manager struct {
 	setSimMode     func(bool)
 	onShutdownCore func()
 
+	// opMu serializes preference load+apply sequences, hotkeyMgr/sim access, and shutdown transitions.
+	opMu      sync.Mutex
+	closed    bool
 	hotkeyMgr *hotkey.Manager
 	sim       *proximity.Simulator
 
@@ -50,6 +53,8 @@ func (m *Manager) LoadPreferences() Preferences {
 	if m == nil {
 		return LoadPreferences(nil)
 	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	return LoadPreferences(m.prefs)
 }
 
@@ -58,6 +63,8 @@ func (m *Manager) SavePreferences(vp Preferences) {
 	if m == nil {
 		return
 	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	SavePreferences(m.prefs, vp)
 }
 
@@ -67,33 +74,44 @@ func (m *Manager) SaveHostDefault(enabled bool) {
 	if m == nil {
 		return
 	}
-	vp := m.LoadPreferences()
+	m.opMu.Lock()
+	vp := LoadPreferences(m.prefs)
 	vp.HostDefaultEnabled = enabled
 	vp.HostDefaultPrompted = true
-	m.SavePreferences(vp)
-	m.ApplyPreferences(vp)
+	SavePreferences(m.prefs, vp)
+	if !m.closed {
+		m.applyPreferencesLocked(vp)
+	}
+	m.opMu.Unlock()
 	m.NotifyPrefsChanged(vp)
 }
 
-// SaveUserVolume persists a single participant volume override.
+// SaveUserVolume persists a single participant volume override and applies it atomically.
 func (m *Manager) SaveUserVolume(uid uint64, pct float32) {
 	if m == nil {
 		return
 	}
-	vp := m.LoadPreferences()
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	vp := LoadPreferences(m.prefs)
 	if vp.UserPrefs.ParticipantVolumes == nil {
 		vp.UserPrefs.ParticipantVolumes = make(map[uint64]float32)
 	}
 	vp.UserPrefs.ParticipantVolumes[uid] = pct
-	m.SavePreferences(vp)
+	SavePreferences(m.prefs, vp)
+	if !m.closed && m.proximity != nil {
+		m.proximity.SetUserVolume(uid, pct)
+	}
 }
 
-// SaveUserLocalMute persists a single participant local mute flag.
+// SaveUserLocalMute persists a single participant local mute flag and applies it atomically.
 func (m *Manager) SaveUserLocalMute(uid uint64, muted bool) {
 	if m == nil {
 		return
 	}
-	vp := m.LoadPreferences()
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	vp := LoadPreferences(m.prefs)
 	if vp.UserPrefs.LocalMuted == nil {
 		vp.UserPrefs.LocalMuted = make(map[uint64]bool)
 	}
@@ -102,7 +120,10 @@ func (m *Manager) SaveUserLocalMute(uid uint64, muted bool) {
 	} else {
 		delete(vp.UserPrefs.LocalMuted, uid)
 	}
-	m.SavePreferences(vp)
+	SavePreferences(m.prefs, vp)
+	if !m.closed && m.proximity != nil {
+		m.proximity.SetUserLocalMute(uid, muted)
+	}
 }
 
 // RegisterCleanup registers a callback invoked during ShutdownSubsystem.
@@ -143,6 +164,8 @@ func (m *Manager) Simulator() *proximity.Simulator {
 	if m == nil {
 		return nil
 	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	return m.sim
 }
 
@@ -151,6 +174,27 @@ func (m *Manager) ApplyPreferences(vp Preferences) {
 	if m == nil {
 		return
 	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.closed {
+		return
+	}
+	m.applyPreferencesLocked(vp)
+}
+
+func (m *Manager) reapplyStoredPreferences() {
+	if m == nil {
+		return
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.closed {
+		return
+	}
+	m.applyPreferencesLocked(LoadPreferences(m.prefs))
+}
+
+func (m *Manager) applyPreferencesLocked(vp Preferences) {
 	if m.proximity != nil {
 		m.proximity.SetHostDefaultConfig(vp.HostDefaultEnabled, vp.HostDefaultPrompted)
 		m.proximity.SetStereoEnabled(vp.StereoEnabled)
@@ -231,10 +275,16 @@ func (m *Manager) InitSubsystem(ctx context.Context, simEnabled bool) {
 	if m == nil {
 		return
 	}
-	vp := m.LoadPreferences()
+	m.opMu.Lock()
+	if m.closed {
+		m.opMu.Unlock()
+		return
+	}
+	vp := LoadPreferences(m.prefs)
 	m.hotkeyMgr = hotkey.NewManager(m.buildHotkeyConfig(vp))
-	m.ApplyPreferences(vp)
+	m.applyPreferencesLocked(vp)
 
+	var sim *proximity.Simulator
 	if simEnabled && m.proximity != nil {
 		simCode := generateSimulatorLobbyCode()
 		if m.setSimMode != nil {
@@ -242,13 +292,18 @@ func (m *Manager) InitSubsystem(ctx context.Context, simEnabled bool) {
 		}
 		m.proximity.SetRoomVoiceBackend(nil)
 		m.proximity.SetHostRoomVoiceEnabled(true)
-		m.sim = proximity.NewSimulator(simCode)
-		m.sim.Start(ctx, m.proximity)
+		sim = proximity.NewSimulator(simCode)
+		m.sim = sim
+	}
+	m.opMu.Unlock()
+
+	if sim != nil {
+		sim.Start(ctx, m.proximity)
 	}
 
 	if ds := m.discord; ds != nil {
 		cbID := ds.AddClientReadyCallback(func() {
-			m.ApplyPreferences(m.LoadPreferences())
+			m.reapplyStoredPreferences()
 		})
 		m.RegisterCleanup(func() {
 			ds.RemoveClientReadyCallback(cbID)
@@ -258,7 +313,7 @@ func (m *Manager) InitSubsystem(ctx context.Context, simEnabled bool) {
 			if !ds.IsLoggedIn() || !ds.IsClientReady() {
 				return
 			}
-			m.ApplyPreferences(m.LoadPreferences())
+			m.reapplyStoredPreferences()
 		}()
 	}
 }
@@ -268,6 +323,14 @@ func (m *Manager) ShutdownSubsystem() {
 	if m == nil {
 		return
 	}
+	m.opMu.Lock()
+	m.closed = true
+	hk := m.hotkeyMgr
+	m.hotkeyMgr = nil
+	sim := m.sim
+	m.sim = nil
+	m.opMu.Unlock()
+
 	m.cleanupMu.Lock()
 	cleanups := append([]func(){}, m.cleanups...)
 	m.cleanups = nil
@@ -275,13 +338,11 @@ func (m *Manager) ShutdownSubsystem() {
 	for _, fn := range cleanups {
 		fn()
 	}
-	if m.hotkeyMgr != nil {
-		m.hotkeyMgr.Close()
-		m.hotkeyMgr = nil
+	if hk != nil {
+		hk.Close()
 	}
-	if m.sim != nil {
-		m.sim.Stop()
-		m.sim = nil
+	if sim != nil {
+		sim.Stop()
 	}
 	if m.onShutdownCore != nil {
 		m.onShutdownCore()
