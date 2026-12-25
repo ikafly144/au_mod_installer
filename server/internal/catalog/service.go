@@ -1,8 +1,10 @@
 package catalog
 
 import (
+	"context"
 	"time"
 
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/model"
 	"github.com/ikafly144/au_mod_installer/v2/server/repository"
 )
@@ -56,26 +58,54 @@ func (s *Service) CreateMod(details *model.ModDetails) (string, error) {
 	return s.repo.CreateMod(details)
 }
 
+func (s *Service) CreateModAudited(ctx context.Context, details *model.ModDetails, auditEntry *audit.Entry) (string, error) {
+	return s.repo.CreateModAudited(ctx, details, auditEntry)
+}
+
 func (s *Service) UpdateModFields(modID string, updates map[string]any) error {
 	return s.repo.UpdateModFields(modID, updates)
+}
+
+func (s *Service) UpdateModAdmin(ctx context.Context, modID string, updates map[string]any, setLatestVersionRef *string, clearLatest bool, auditEntry *audit.Entry) (*model.ModDetails, error) {
+	return s.repo.UpdateModAdmin(ctx, modID, updates, setLatestVersionRef, clearLatest, auditEntry)
 }
 
 func (s *Service) DeleteMod(modID string) error {
 	return s.repo.DeleteMod(modID)
 }
 
+func (s *Service) DeleteModAudited(ctx context.Context, modID string, auditEntry *audit.Entry) error {
+	return s.repo.DeleteModAudited(ctx, modID, auditEntry)
+}
+
 func (s *Service) CreateModVersionWithLatest(modID string, details *model.ModVersionDetails, setLatest bool) (string, error) {
 	return s.repo.CreateModVersionWithLatest(modID, details, setLatest)
+}
+
+func (s *Service) CreateModVersionAudited(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry) (string, error) {
+	return s.repo.CreateModVersionAudited(ctx, modID, details, setLatest, auditEntry)
 }
 
 func (s *Service) UpdateModVersionFields(modID, versionID string, updates map[string]any) error {
 	return s.repo.UpdateModVersionFields(modID, versionID, updates)
 }
 
+func (s *Service) UpdateModVersionAdmin(ctx context.Context, modID, versionID string, updates map[string]any, setLatest, clearLatest bool, auditEntry *audit.Entry) (*model.ModVersionDetails, error) {
+	return s.repo.UpdateModVersionAdmin(ctx, modID, versionID, updates, setLatest, clearLatest, auditEntry)
+}
+
 func (s *Service) YankModVersion(modID, versionID string, now time.Time) (*model.ModVersionDetails, error) {
 	return s.repo.YankModVersion(modID, versionID, now)
 }
 
+func (s *Service) YankModVersionAudited(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry) (*model.ModVersionDetails, error) {
+	return s.repo.YankModVersionAudited(ctx, modID, versionID, now, auditEntry)
+}
+
 func (s *Service) DeleteModVersion(modID, versionID string) error {
 	return s.repo.DeleteModVersion(modID, versionID)
+}
+
+func (s *Service) DeleteModVersionAudited(ctx context.Context, modID, versionID string, auditEntry *audit.Entry) error {
+	return s.repo.DeleteModVersionAudited(ctx, modID, versionID, auditEntry)
 }

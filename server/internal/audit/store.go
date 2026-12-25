@@ -30,7 +30,45 @@ type ListFilter struct {
 	Action     string
 	TargetType string
 	Before     *time.Time
+	BeforeID   string
 	Limit      int
+}
+
+// Execer executes a parameterized SQL statement (satisfied by *sql.DB and *sql.Tx).
+type Execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// NormalizeEntry fills default ID and CreatedAt values and serializes Diff for storage.
+func NormalizeEntry(entry Entry) (Entry, []byte, error) {
+	if entry.ID == "" {
+		entry.ID = uuid.NewV7().String()
+	}
+	diffBytes := []byte("{}")
+	if entry.Diff != nil {
+		var err error
+		diffBytes, err = json.Marshal(entry.Diff)
+		if err != nil {
+			return Entry{}, nil, fmt.Errorf("marshal audit diff: %w", err)
+		}
+	}
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = time.Now().UTC()
+	}
+	return entry, diffBytes, nil
+}
+
+// RecordExec inserts an immutable audit entry using execer (e.g. inside an existing SQL transaction).
+func RecordExec(ctx context.Context, execer Execer, entry Entry) error {
+	norm, diffBytes, err := NormalizeEntry(entry)
+	if err != nil {
+		return err
+	}
+	_, err = execer.ExecContext(ctx, `
+		INSERT INTO audit_logs (id, actor_account_id, actor_type, action, target_type, target_id, diff_json, ip_hash, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, norm.ID, norm.ActorAccountID, norm.ActorType, norm.Action, norm.TargetType, norm.TargetID, diffBytes, norm.IPHash, norm.CreatedAt)
+	return err
 }
 
 // Store persists and queries immutable audit logs.
@@ -53,27 +91,7 @@ func (s *SQLStore) Record(ctx context.Context, entry Entry) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("audit store database not initialized")
 	}
-	id := entry.ID
-	if id == "" {
-		id = uuid.NewV7().String()
-	}
-	diffBytes := []byte("{}")
-	if entry.Diff != nil {
-		var err error
-		diffBytes, err = json.Marshal(entry.Diff)
-		if err != nil {
-			return fmt.Errorf("marshal audit diff: %w", err)
-		}
-	}
-	createdAt := entry.CreatedAt
-	if createdAt.IsZero() {
-		createdAt = time.Now().UTC()
-	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO audit_logs (id, actor_account_id, actor_type, action, target_type, target_id, diff_json, ip_hash, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, id, entry.ActorAccountID, entry.ActorType, entry.Action, entry.TargetType, entry.TargetID, diffBytes, entry.IPHash, createdAt)
-	return err
+	return RecordExec(ctx, s.db, entry)
 }
 
 func (s *SQLStore) List(ctx context.Context, filter ListFilter) ([]Entry, error) {
@@ -85,16 +103,20 @@ func (s *SQLStore) List(ctx context.Context, filter ListFilter) ([]Entry, error)
 		limit = 50
 	}
 
+	var beforeID any
+	if filter.BeforeID != "" {
+		beforeID = filter.BeforeID
+	}
 	query := `
 		SELECT id, actor_account_id, actor_type, action, target_type, target_id, diff_json, ip_hash, created_at
 		FROM audit_logs
 		WHERE ($1 = '' OR action = $1)
 		  AND ($2 = '' OR target_type = $2)
-		  AND ($3::timestamptz IS NULL OR created_at < $3)
+		  AND ($3::timestamptz IS NULL OR created_at < $3 OR ($4::uuid IS NOT NULL AND created_at = $3 AND id < $4::uuid))
 		ORDER BY created_at DESC, id DESC
-		LIMIT $4
+		LIMIT $5
 	`
-	rows, err := s.db.QueryContext(ctx, query, filter.Action, filter.TargetType, filter.Before, limit)
+	rows, err := s.db.QueryContext(ctx, query, filter.Action, filter.TargetType, filter.Before, beforeID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -206,8 +228,14 @@ func (m *MemoryStore) List(_ context.Context, filter ListFilter) ([]Entry, error
 		if filter.TargetType != "" && e.TargetType != filter.TargetType {
 			continue
 		}
-		if filter.Before != nil && !e.CreatedAt.Before(*filter.Before) {
-			continue
+		if filter.Before != nil {
+			cmp := e.CreatedAt.Compare(*filter.Before)
+			if cmp > 0 {
+				continue
+			}
+			if cmp == 0 && (filter.BeforeID == "" || e.ID >= filter.BeforeID) {
+				continue
+			}
 		}
 		matched = append(matched, e)
 	}

@@ -17,7 +17,11 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
-const adminBasePath = "/v2/admin"
+const (
+	adminBasePath        = "/v2/admin"
+	defaultAPITimeout    = 90 * time.Second
+	maxVersionAPITimeout = 15 * time.Minute
+)
 
 var ErrInsecureAPIURL = errors.New("admin API URL must use https:// (or http://localhost / loopback for local development)")
 
@@ -67,7 +71,8 @@ func newAPIClient(baseURL, token string) (*apiClient, error) {
 		baseURL: cleanURL,
 		token:   cleanToken,
 		httpClient: &http.Client{
-			Timeout: 90 * time.Second,
+			// Apply per-request deadlines via context so slow multi-file version verification can extend timeout.
+			Timeout: 0,
 			// Never follow redirects to prevent leaking Authorization Bearer PATs.
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
@@ -77,6 +82,15 @@ func newAPIClient(baseURL, token string) (*apiClient, error) {
 }
 
 func (c *apiClient) do(ctx context.Context, method, path string, query url.Values, reqBody, respBody any) error {
+	return c.doWithTimeout(ctx, defaultAPITimeout, method, path, query, reqBody, respBody)
+}
+
+func (c *apiClient) doWithTimeout(ctx context.Context, timeout time.Duration, method, path string, query url.Values, reqBody, respBody any) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	fullURL := c.baseURL + adminBasePath + path
 	if len(query) > 0 {
 		fullURL += "?" + query.Encode()
@@ -198,9 +212,18 @@ func (c *apiClient) getVersion(ctx context.Context, modID, versionID string) (*r
 	return &out, nil
 }
 
+func versionVerifyTimeout(req rest.AdminCreateModVersionRequest) time.Duration {
+	urlCount := 0
+	for _, f := range req.Files {
+		urlCount += len(f.Downloads)
+	}
+	d := max(defaultAPITimeout, time.Duration(urlCount)*65*time.Second+30*time.Second)
+	return min(d, maxVersionAPITimeout)
+}
+
 func (c *apiClient) createVersion(ctx context.Context, modID string, req rest.AdminCreateModVersionRequest) (*rest.AdminModVersion, error) {
 	var out rest.AdminModVersion
-	if err := c.do(ctx, http.MethodPost, "/mods/"+url.PathEscape(modID)+"/versions", nil, req, &out); err != nil {
+	if err := c.doWithTimeout(ctx, versionVerifyTimeout(req), http.MethodPost, "/mods/"+url.PathEscape(modID)+"/versions", nil, req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -304,7 +327,7 @@ func (c *apiClient) revokeAPIKey(ctx context.Context, keyID string) error {
 
 // --- Audit Logs ---
 
-func (c *apiClient) listAuditLogs(ctx context.Context, action, targetType, before string, limit int) (*rest.AdminAuditLogsResponse, error) {
+func (c *apiClient) listAuditLogs(ctx context.Context, action, targetType, before, beforeID string, limit int) (*rest.AdminAuditLogsResponse, error) {
 	q := url.Values{}
 	if action != "" {
 		q.Set("action", action)
@@ -314,6 +337,9 @@ func (c *apiClient) listAuditLogs(ctx context.Context, action, targetType, befor
 	}
 	if before != "" {
 		q.Set("before", before)
+	}
+	if beforeID != "" {
+		q.Set("before_id", beforeID)
 	}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))

@@ -12,6 +12,7 @@ import (
 	"uuid"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 )
@@ -318,6 +319,12 @@ func (s *Service) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 // CreateAPIKey validates the target account and scopes, persists a hashed PAT, and returns
 // the record alongside the one-time plaintext token.
 func (s *Service) CreateAPIKey(ctx context.Context, accountID, name string, scopes []string, modIDScope *string, expiresAt *time.Time) (*APIKey, string, error) {
+	return s.CreateAPIKeyWithAudit(ctx, accountID, name, scopes, modIDScope, expiresAt, nil)
+}
+
+// CreateAPIKeyWithAudit validates, atomically persists a hashed PAT and auditEntry (never storing plaintext),
+// and returns the record alongside the one-time plaintext token.
+func (s *Service) CreateAPIKeyWithAudit(ctx context.Context, accountID, name string, scopes []string, modIDScope *string, expiresAt *time.Time, auditEntry *audit.Entry) (*APIKey, string, error) {
 	accountID = strings.TrimSpace(accountID)
 	name = strings.TrimSpace(name)
 	if accountID == "" || name == "" || len(scopes) == 0 {
@@ -365,7 +372,20 @@ func (s *Service) CreateAPIKey(ctx context.Context, accountID, name string, scop
 		ExpiresAt:  expiresAt,
 		CreatedAt:  now,
 	}
-	if err := s.store.CreateAPIKey(ctx, key); err != nil {
+	var entry *audit.Entry
+	if auditEntry != nil {
+		e := *auditEntry
+		e.TargetID = key.ID
+		diff := map[string]any{
+			"account_id": key.AccountID,
+			"name":       key.Name,
+			"key_prefix": key.KeyPrefix,
+			"scopes":     key.Scopes,
+		}
+		e.Diff = diff
+		entry = &e
+	}
+	if err := s.store.CreateAPIKeyWithAudit(ctx, key, entry); err != nil {
 		return nil, "", err
 	}
 	key.KeyHash = nil
@@ -374,5 +394,10 @@ func (s *Service) CreateAPIKey(ctx context.Context, accountID, name string, scop
 
 // RevokeAPIKey marks an API key revoked immediately.
 func (s *Service) RevokeAPIKey(ctx context.Context, keyID string) error {
-	return s.store.RevokeAPIKey(ctx, strings.TrimSpace(keyID), s.now().UTC())
+	return s.RevokeAPIKeyWithAudit(ctx, keyID, nil)
+}
+
+// RevokeAPIKeyWithAudit atomically revokes an API key alongside auditEntry.
+func (s *Service) RevokeAPIKeyWithAudit(ctx context.Context, keyID string, auditEntry *audit.Entry) error {
+	return s.store.RevokeAPIKeyWithAudit(ctx, strings.TrimSpace(keyID), s.now().UTC(), auditEntry)
 }

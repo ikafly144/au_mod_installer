@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"uuid"
 
 	"github.com/gin-gonic/gin"
 
@@ -55,10 +56,7 @@ func toAdminOverride(ov Override) rest.AdminFlagOverride {
 	}
 }
 
-func recordFlagAudit(ctx *gin.Context, store audit.Store, p *auth.Principal, ipHashSalt, action, targetType, targetID string, diff map[string]any) {
-	if store == nil {
-		return
-	}
+func newFlagAuditEntry(ctx *gin.Context, p *auth.Principal, ipHashSalt, action, targetType, targetID string, diff map[string]any) *audit.Entry {
 	actorType := "system"
 	var actorID *string
 	if p != nil {
@@ -66,7 +64,7 @@ func recordFlagAudit(ctx *gin.Context, store audit.Store, p *auth.Principal, ipH
 		id := p.AccountID
 		actorID = &id
 	}
-	if err := store.Record(ctx.Request.Context(), audit.Entry{
+	return &audit.Entry{
 		ActorAccountID: actorID,
 		ActorType:      actorType,
 		Action:         action,
@@ -74,8 +72,6 @@ func recordFlagAudit(ctx *gin.Context, store audit.Store, p *auth.Principal, ipH
 		TargetID:       targetID,
 		Diff:           diff,
 		IPHash:         httputil.HashIP(ctx.ClientIP(), ipHashSalt),
-	}); err != nil {
-		slog.WarnContext(ctx.Request.Context(), "Failed to record flag audit log", "action", action, "target_id", targetID, "error", err)
 	}
 }
 
@@ -138,34 +134,34 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 				Payload:          r.Payload,
 			}
 		}
-		saved, err := svc.UpsertFlag(ctx.Request.Context(), FeatureFlag{
+		auditEntry := newFlagAuditEntry(ctx, p, ipHashSalt, "flag.upsert", "feature_flag", key, map[string]any{
+			"enabled":         req.Enabled,
+			"default_variant": req.DefaultVariant,
+			"rule_count":      len(req.Rules),
+		})
+		saved, err := svc.UpsertFlagWithAudit(ctx.Request.Context(), FeatureFlag{
 			Key:            key,
 			Enabled:        req.Enabled,
 			Salt:           req.Salt,
 			DefaultVariant: req.DefaultVariant,
 			Variants:       variants,
 			Rules:          rules,
-		})
+		}, auditEntry)
 		if err != nil {
 			writeFlagError(ctx, err, "failed to upsert flag")
 			return
 		}
-		recordFlagAudit(ctx, auditStore, p, ipHashSalt, "flag.upsert", "feature_flag", saved.Key, map[string]any{
-			"enabled":         saved.Enabled,
-			"default_variant": saved.DefaultVariant,
-			"rule_count":      len(saved.Rules),
-		})
 		ctx.JSON(http.StatusOK, toAdminFlag(*saved))
 	})
 
 	admin.DELETE("/flags/:key", auth.RequireScope("flags:write"), func(ctx *gin.Context) {
 		p, _ := auth.PrincipalFromContext(ctx)
 		key := strings.TrimSpace(ctx.Param("key"))
-		if err := svc.DeleteFlag(ctx.Request.Context(), key); err != nil {
+		auditEntry := newFlagAuditEntry(ctx, p, ipHashSalt, "flag.delete", "feature_flag", key, nil)
+		if err := svc.DeleteFlagWithAudit(ctx.Request.Context(), key, auditEntry); err != nil {
 			writeFlagError(ctx, err, "failed to delete flag")
 			return
 		}
-		recordFlagAudit(ctx, auditStore, p, ipHashSalt, "flag.delete", "feature_flag", key, nil)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -193,24 +189,24 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		if targetType == "" {
 			targetType = TargetTypeAccountID
 		}
-		saved, err := svc.UpsertOverride(ctx.Request.Context(), Override{
+		auditEntry := newFlagAuditEntry(ctx, p, ipHashSalt, "flag_override.upsert", "feature_flag_override", "", map[string]any{
+			"flag_key":    key,
+			"target_type": targetType,
+			"target_id":   strings.TrimSpace(req.TargetID),
+			"variant":     req.Variant,
+		})
+		saved, err := svc.UpsertOverrideWithAudit(ctx.Request.Context(), Override{
 			FlagKey:    key,
 			TargetType: targetType,
 			TargetID:   req.TargetID,
 			Variant:    req.Variant,
 			ExpiresAt:  req.ExpiresAt,
 			Reason:     req.Reason,
-		})
+		}, auditEntry)
 		if err != nil {
 			writeFlagError(ctx, err, "failed to upsert flag override")
 			return
 		}
-		recordFlagAudit(ctx, auditStore, p, ipHashSalt, "flag_override.upsert", "feature_flag_override", saved.ID, map[string]any{
-			"flag_key":    saved.FlagKey,
-			"target_type": saved.TargetType,
-			"target_id":   saved.TargetID,
-			"variant":     saved.Variant,
-		})
 		ctx.JSON(http.StatusCreated, toAdminOverride(*saved))
 	})
 
@@ -218,13 +214,17 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 		p, _ := auth.PrincipalFromContext(ctx)
 		key := strings.TrimSpace(ctx.Param("key"))
 		overrideID := strings.TrimSpace(ctx.Param("override_id"))
-		if err := svc.DeleteOverride(ctx.Request.Context(), key, overrideID); err != nil {
+		if _, err := uuid.Parse(overrideID); err != nil {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "override_id must be a valid UUID")
+			return
+		}
+		auditEntry := newFlagAuditEntry(ctx, p, ipHashSalt, "flag_override.delete", "feature_flag_override", overrideID, map[string]any{
+			"flag_key": key,
+		})
+		if err := svc.DeleteOverrideWithAudit(ctx.Request.Context(), key, overrideID, auditEntry); err != nil {
 			writeFlagError(ctx, err, "failed to delete flag override")
 			return
 		}
-		recordFlagAudit(ctx, auditStore, p, ipHashSalt, "flag_override.delete", "feature_flag_override", overrideID, map[string]any{
-			"flag_key": key,
-		})
 		ctx.Status(http.StatusNoContent)
 	})
 }

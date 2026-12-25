@@ -23,6 +23,16 @@ func (f *commandFactory) newAPIKeyCommand() *cli.Command {
 	}
 }
 
+func apiKeyStatus(k rest.AdminAPIKey, now time.Time) string {
+	if k.RevokedAt != nil {
+		return "revoked"
+	}
+	if k.ExpiresAt != nil && !k.ExpiresAt.After(now) {
+		return "expired"
+	}
+	return "active"
+}
+
 func (f *commandFactory) newAPIKeyListCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "list",
@@ -39,12 +49,11 @@ func (f *commandFactory) newAPIKeyListCommand() *cli.Command {
 			if err != nil {
 				return err
 			}
+			now := time.Now()
 			for _, k := range resp.APIKeys {
-				status := "active"
-				if k.RevokedAt != nil {
-					status = "revoked"
+				if _, err := fmt.Fprintf(cmd.Writer, "%s\t%s\t%s\t%s\t%s\n", k.ID, k.KeyPrefix, k.Name, apiKeyStatus(k, now), strings.Join(k.Scopes, ",")); err != nil {
+					return err
 				}
-				fmt.Printf("%s\t%s\t%s\t%s\t%s\n", k.ID, k.KeyPrefix, k.Name, status, strings.Join(k.Scopes, ","))
 			}
 			return nil
 		},
@@ -97,7 +106,9 @@ func (f *commandFactory) newAPIKeyCreateCommand() *cli.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("ID: %s\nPrefix: %s\nToken (shown once): %s\n", resp.APIKey.ID, resp.APIKey.KeyPrefix, resp.Token)
+			if _, err := fmt.Fprintf(cmd.Writer, "ID: %s\nPrefix: %s\nToken (shown once): %s\n", resp.APIKey.ID, resp.APIKey.KeyPrefix, resp.Token); err != nil {
+				return fmt.Errorf("failed to write created API key token: %w", err)
+			}
 			return nil
 		},
 	}

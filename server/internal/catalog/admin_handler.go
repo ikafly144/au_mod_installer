@@ -105,10 +105,7 @@ func checkModScope(ctx *gin.Context, modID string) (*auth.Principal, bool) {
 	return p, true
 }
 
-func recordAudit(ctx *gin.Context, store audit.Store, p *auth.Principal, ipHashSalt, action, targetType, targetID string, diff map[string]any) {
-	if store == nil {
-		return
-	}
+func newAuditEntry(ctx *gin.Context, p *auth.Principal, ipHashSalt, action, targetType, targetID string, diff map[string]any) *audit.Entry {
 	actorType := "system"
 	var actorID *string
 	if p != nil {
@@ -116,7 +113,7 @@ func recordAudit(ctx *gin.Context, store audit.Store, p *auth.Principal, ipHashS
 		id := p.AccountID
 		actorID = &id
 	}
-	if err := store.Record(ctx.Request.Context(), audit.Entry{
+	return &audit.Entry{
 		ActorAccountID: actorID,
 		ActorType:      actorType,
 		Action:         action,
@@ -124,8 +121,6 @@ func recordAudit(ctx *gin.Context, store audit.Store, p *auth.Principal, ipHashS
 		TargetID:       targetID,
 		Diff:           diff,
 		IPHash:         httputil.HashIP(ctx.ClientIP(), ipHashSalt),
-	}); err != nil {
-		slog.WarnContext(ctx.Request.Context(), "Failed to record audit log", "action", action, "target_id", targetID, "error", err)
 	}
 }
 
@@ -135,10 +130,29 @@ func writeRepoError(ctx *gin.Context, err error, notFoundMsg, conflictMsg, fallb
 		httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, notFoundMsg)
 	case errors.Is(err, repository.ErrConflict):
 		httputil.WriteError(ctx, http.StatusConflict, rest.ErrorCodeConflict, conflictMsg)
+	case errors.Is(err, repository.ErrInvalidState):
+		httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "cannot set a yanked version as latest")
 	default:
 		slog.ErrorContext(ctx.Request.Context(), fallbackMsg, "error", err)
 		httputil.WriteError(ctx, http.StatusInternalServerError, "", fallbackMsg)
 	}
+}
+
+func validateDependencies(deps []restmodel.ModVersionDependency) error {
+	for _, d := range deps {
+		if strings.TrimSpace(d.ModID) == "" || strings.TrimSpace(d.VersionID) == "" {
+			return errors.New("dependency mod_id and version_id are required")
+		}
+		switch d.DependencyType {
+		case restmodel.DependencyTypeRequired,
+			restmodel.DependencyTypeOptional,
+			restmodel.DependencyTypeConflict,
+			restmodel.DependencyTypeEmbedded:
+		default:
+			return errors.New("invalid dependency_type")
+		}
+	}
+	return nil
 }
 
 func writeVerifierError(ctx *gin.Context, err error) {
@@ -314,14 +328,14 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 			SourceRepo:   req.SourceRepo,
 			Status:       model.StatusPublished,
 		}
-		if _, err := svc.CreateMod(mod); err != nil {
-			writeRepoError(ctx, err, "mod not found", "mod already exists", "failed to create mod")
-			return
-		}
-		recordAudit(ctx, auditStore, p, ipHashSalt, "mod.create", "mod", mod.ID, map[string]any{
+		auditEntry := newAuditEntry(ctx, p, ipHashSalt, "mod.create", "mod", mod.ID, map[string]any{
 			"name":   mod.Name,
 			"author": mod.Author,
 		})
+		if _, err := svc.CreateModAudited(ctx.Request.Context(), mod, auditEntry); err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod already exists", "failed to create mod")
+			return
+		}
 		ctx.JSON(http.StatusCreated, toAdminMod(*mod))
 	})
 
@@ -401,32 +415,28 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		} else if req.SourceRepo != nil {
 			updates["source_repo"] = strings.TrimSpace(*req.SourceRepo)
 		}
-		if req.ClearLatestVersion {
-			updates["latest_version_id"] = nil
-		} else if req.LatestVersionID != nil {
-			ver, err := svc.GetModVersionDetails(modID, strings.TrimSpace(*req.LatestVersionID))
-			if err != nil {
-				writeRepoError(ctx, err, "version not found", "version conflict", "failed to resolve latest version")
-				return
-			}
-			if ver.Status == model.StatusYanked {
-				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "cannot set a yanked version as latest")
-				return
-			}
-			updates["latest_version_id"] = ver.ID
+		var setLatestRef *string
+		if req.LatestVersionID != nil {
+			v := strings.TrimSpace(*req.LatestVersionID)
+			setLatestRef = &v
 		}
-		if len(updates) == 0 {
+		if len(updates) == 0 && !req.ClearLatestVersion && setLatestRef == nil {
 			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "no update fields provided")
 			return
 		}
-		if err := svc.UpdateModFields(modID, updates); err != nil {
-			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to update mod")
-			return
+		diff := make(map[string]any, len(updates)+2)
+		for k, v := range updates {
+			diff[k] = v
 		}
-		recordAudit(ctx, auditStore, p, ipHashSalt, "mod.update", "mod", modID, updates)
-		mod, err := svc.GetModDetails(modID)
+		if req.ClearLatestVersion {
+			diff["latest_version_id"] = nil
+		} else if setLatestRef != nil {
+			diff["latest_version_ref"] = *setLatestRef
+		}
+		auditEntry := newAuditEntry(ctx, p, ipHashSalt, "mod.update", "mod", modID, diff)
+		mod, err := svc.UpdateModAdmin(ctx.Request.Context(), modID, updates, setLatestRef, req.ClearLatestVersion, auditEntry)
 		if err != nil {
-			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to reload mod")
+			writeRepoError(ctx, err, "mod or version not found", "mod conflict", "failed to update mod")
 			return
 		}
 		ctx.JSON(http.StatusOK, toAdminMod(*mod))
@@ -438,11 +448,11 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		if !ok {
 			return
 		}
-		if err := svc.DeleteMod(modID); err != nil {
+		auditEntry := newAuditEntry(ctx, p, ipHashSalt, "mod.delete", "mod", modID, nil)
+		if err := svc.DeleteModAudited(ctx.Request.Context(), modID, auditEntry); err != nil {
 			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to delete mod")
 			return
 		}
-		recordAudit(ctx, auditStore, p, ipHashSalt, "mod.delete", "mod", modID, nil)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -569,11 +579,15 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 			})
 		}
 
+		if err := validateDependencies(req.Dependencies); err != nil {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, err.Error())
+			return
+		}
 		deps := make(model.DependencyArray, len(req.Dependencies))
 		for i, d := range req.Dependencies {
 			deps[i] = model.ModVersionDependency{
-				ModID:          d.ModID,
-				VersionID:      d.VersionID,
+				ModID:          strings.TrimSpace(d.ModID),
+				VersionID:      strings.TrimSpace(d.VersionID),
 				DependencyType: model.DependencyType(d.DependencyType),
 			}
 		}
@@ -592,16 +606,16 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 			Dependencies:         deps,
 			Features:             model.Features(req.Features),
 		}
-		if _, err := svc.CreateModVersionWithLatest(modID, ver, req.SetLatest); err != nil {
-			writeRepoError(ctx, err, "mod not found", "version already exists", "failed to create mod version")
-			return
-		}
-		recordAudit(ctx, auditStore, p, ipHashSalt, "mod_version.create", "mod_version", modID+":"+ver.VersionID, map[string]any{
+		auditEntry := newAuditEntry(ctx, p, ipHashSalt, "mod_version.create", "mod_version", modID+":"+ver.VersionID, map[string]any{
 			"mod_id":     modID,
 			"version_id": ver.VersionID,
 			"set_latest": req.SetLatest,
 			"file_count": len(ver.Files),
 		})
+		if _, err := svc.CreateModVersionAudited(ctx.Request.Context(), modID, ver, req.SetLatest, auditEntry); err != nil {
+			writeRepoError(ctx, err, "mod not found", "version already exists", "failed to create mod version")
+			return
+		}
 		ctx.JSON(http.StatusCreated, toAdminModVersion(*ver))
 	})
 
@@ -634,20 +648,18 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "set_latest and clear_latest_version cannot be used together")
 			return
 		}
-		ver, err := svc.GetModVersionDetails(modID, versionID)
-		if err != nil {
-			writeRepoError(ctx, err, "version not found", "version conflict", "failed to get version")
-			return
-		}
-		changed := false
-		diff := map[string]any{"mod_id": modID, "version_id": ver.VersionID}
+		diff := map[string]any{"mod_id": modID, "version_id": versionID}
 		updates := make(map[string]any)
 		if req.Dependencies != nil {
+			if err := validateDependencies(*req.Dependencies); err != nil {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, err.Error())
+				return
+			}
 			deps := make(model.DependencyArray, len(*req.Dependencies))
 			for i, d := range *req.Dependencies {
 				deps[i] = model.ModVersionDependency{
-					ModID:          d.ModID,
-					VersionID:      d.VersionID,
+					ModID:          strings.TrimSpace(d.ModID),
+					VersionID:      strings.TrimSpace(d.VersionID),
 					DependencyType: model.DependencyType(d.DependencyType),
 				}
 			}
@@ -658,40 +670,19 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 			updates["features"] = model.Features(*req.Features)
 			diff["features_updated"] = true
 		}
-		if len(updates) > 0 {
-			if err := svc.UpdateModVersionFields(modID, ver.ID, updates); err != nil {
-				writeRepoError(ctx, err, "version not found", "version conflict", "failed to update version")
-				return
-			}
-			changed = true
-		}
 		if req.SetLatest {
-			if ver.Status == model.StatusYanked {
-				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "cannot set a yanked version as latest")
-				return
-			}
-			if err := svc.UpdateModFields(modID, map[string]any{"latest_version_id": ver.ID}); err != nil {
-				writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to set latest version")
-				return
-			}
 			diff["set_latest"] = true
-			changed = true
 		} else if req.ClearLatestVersion {
-			if err := svc.UpdateModFields(modID, map[string]any{"latest_version_id": nil}); err != nil {
-				writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to clear latest version")
-				return
-			}
 			diff["clear_latest_version"] = true
-			changed = true
 		}
-		if !changed {
+		if len(updates) == 0 && !req.SetLatest && !req.ClearLatestVersion {
 			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "no update fields provided")
 			return
 		}
-		recordAudit(ctx, auditStore, p, ipHashSalt, "mod_version.update", "mod_version", modID+":"+ver.VersionID, diff)
-		updated, err := svc.GetModVersionDetails(modID, ver.ID)
+		auditEntry := newAuditEntry(ctx, p, ipHashSalt, "mod_version.update", "mod_version", modID+":"+versionID, diff)
+		updated, err := svc.UpdateModVersionAdmin(ctx.Request.Context(), modID, versionID, updates, req.SetLatest, req.ClearLatestVersion, auditEntry)
 		if err != nil {
-			writeRepoError(ctx, err, "version not found", "version conflict", "failed to reload version")
+			writeRepoError(ctx, err, "version not found", "version conflict", "failed to update version")
 			return
 		}
 		ctx.JSON(http.StatusOK, toAdminModVersion(*updated))
@@ -704,15 +695,15 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		if !ok {
 			return
 		}
-		yanked, err := svc.YankModVersion(modID, versionID, time.Now().UTC())
+		auditEntry := newAuditEntry(ctx, p, ipHashSalt, "mod_version.yank", "mod_version", modID+":"+versionID, map[string]any{
+			"mod_id":     modID,
+			"version_id": versionID,
+		})
+		yanked, err := svc.YankModVersionAudited(ctx.Request.Context(), modID, versionID, time.Now().UTC(), auditEntry)
 		if err != nil {
 			writeRepoError(ctx, err, "version not found", "version conflict", "failed to yank version")
 			return
 		}
-		recordAudit(ctx, auditStore, p, ipHashSalt, "mod_version.yank", "mod_version", modID+":"+yanked.VersionID, map[string]any{
-			"mod_id":     modID,
-			"version_id": yanked.VersionID,
-		})
 		ctx.JSON(http.StatusOK, toAdminModVersion(*yanked))
 	})
 
@@ -723,11 +714,11 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		if !ok {
 			return
 		}
-		if err := svc.DeleteModVersion(modID, versionID); err != nil {
+		auditEntry := newAuditEntry(ctx, p, ipHashSalt, "mod_version.delete", "mod_version", modID+":"+versionID, nil)
+		if err := svc.DeleteModVersionAudited(ctx.Request.Context(), modID, versionID, auditEntry); err != nil {
 			writeRepoError(ctx, err, "version not found", "version conflict", "failed to delete version")
 			return
 		}
-		recordAudit(ctx, auditStore, p, ipHashSalt, "mod_version.delete", "mod_version", modID+":"+versionID, nil)
 		ctx.Status(http.StatusNoContent)
 	})
 }

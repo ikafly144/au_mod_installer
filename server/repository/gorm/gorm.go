@@ -1,12 +1,15 @@
 package gorm
 
 import (
+	"context"
 	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/model"
 	"github.com/ikafly144/au_mod_installer/v2/server/repository"
 )
@@ -36,6 +39,20 @@ func mapGormError(err error) error {
 	return err
 }
 
+func insertAuditTx(tx *gorm.DB, entry *audit.Entry) error {
+	if entry == nil {
+		return nil
+	}
+	norm, diffBytes, err := audit.NormalizeEntry(*entry)
+	if err != nil {
+		return err
+	}
+	return tx.Exec(`
+		INSERT INTO audit_logs (id, actor_account_id, actor_type, action, target_type, target_id, diff_json, ip_hash, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, norm.ID, norm.ActorAccountID, norm.ActorType, norm.Action, norm.TargetType, norm.TargetID, diffBytes, norm.IPHash, norm.CreatedAt).Error
+}
+
 func (r *GormRepository) Migrate() error {
 	if err := r.db.AutoMigrate(&model.ModDetails{}, &model.ModVersionFile{}, &model.ModVersionDetails{}); err != nil {
 		return err
@@ -44,12 +61,30 @@ func (r *GormRepository) Migrate() error {
 }
 
 func (r *GormRepository) CreateMod(details *model.ModDetails) (string, error) {
-	if details.Status == "" {
-		details.Status = model.StatusPublished
-	}
-	result := r.db.Create(details)
-	if result.Error != nil {
-		return "", mapGormError(result.Error)
+	return r.CreateModAudited(context.Background(), details, nil)
+}
+
+func (r *GormRepository) CreateModAudited(ctx context.Context, details *model.ModDetails, auditEntry *audit.Entry) (string, error) {
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if details.Status == "" {
+			details.Status = model.StatusPublished
+		}
+		if err := tx.Create(details).Error; err != nil {
+			return mapGormError(err)
+		}
+		if auditEntry != nil {
+			entry := *auditEntry
+			if entry.TargetID == "" {
+				entry.TargetID = details.ID
+			}
+			if err := insertAuditTx(tx, &entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
 	return details.ID, nil
 }
@@ -147,26 +182,24 @@ func (r *GormRepository) GetModDetails(modID string) (*model.ModDetails, error) 
 }
 
 func (r *GormRepository) CreateModVersion(modID string, details *model.ModVersionDetails) (string, error) {
-	return r.CreateModVersionWithLatest(modID, details, false)
+	return r.CreateModVersionAudited(context.Background(), modID, details, false, nil)
 }
 
 func (r *GormRepository) CreateModVersionWithLatest(modID string, details *model.ModVersionDetails, setLatest bool) (string, error) {
-	err := r.db.Transaction(func(tx *gorm.DB) error {
+	return r.CreateModVersionAudited(context.Background(), modID, details, setLatest, nil)
+}
+
+func (r *GormRepository) CreateModVersionAudited(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry) (string, error) {
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existingMod model.ModDetails
-		if err := tx.Select("id").First(&existingMod, "id = ?", modID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&existingMod, "id = ?", modID).Error; err != nil {
 			return mapGormError(err)
-		}
-		var dupCount int64
-		if err := tx.Model(&model.ModVersionDetails{}).Where("mod_id = ? AND version_id = ?", modID, details.VersionID).Count(&dupCount).Error; err != nil {
-			return mapGormError(err)
-		}
-		if dupCount > 0 {
-			return repository.ErrConflict
 		}
 		details.ModID = modID
 		if details.Status == "" {
 			details.Status = model.StatusPublished
 		}
+		// Relies on uidx_mod_version_details_mod_version unique index for race-free duplicate detection.
 		if err := tx.Create(details).Error; err != nil {
 			return mapGormError(err)
 		}
@@ -174,6 +207,9 @@ func (r *GormRepository) CreateModVersionWithLatest(modID string, details *model
 			if err := tx.Model(&model.ModDetails{}).Where("id = ?", modID).Update("latest_version_id", details.ID).Error; err != nil {
 				return mapGormError(err)
 			}
+		}
+		if err := insertAuditTx(tx, auditEntry); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -238,6 +274,52 @@ func (r *GormRepository) UpdateModFields(modID string, updates map[string]any) e
 	return nil
 }
 
+func (r *GormRepository) UpdateModAdmin(ctx context.Context, modID string, updates map[string]any, setLatestVersionRef *string, clearLatest bool, auditEntry *audit.Entry) (*model.ModDetails, error) {
+	var mod model.ModDetails
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&mod, "id = ?", modID).Error; err != nil {
+			return mapGormError(err)
+		}
+		fields := make(map[string]any, len(updates)+1)
+		for k, v := range updates {
+			fields[k] = v
+		}
+		if clearLatest {
+			fields["latest_version_id"] = nil
+		} else if setLatestVersionRef != nil {
+			var ver model.ModVersionDetails
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				First(&ver, "mod_id = ? AND (version_id = ? OR id = ?)", modID, *setLatestVersionRef, *setLatestVersionRef).Error; err != nil {
+				return mapGormError(err)
+			}
+			if ver.Status == model.StatusYanked {
+				return repository.ErrInvalidState
+			}
+			fields["latest_version_id"] = ver.ID
+		}
+		if err := tx.Model(&model.ModDetails{}).Where("id = ?", modID).Updates(fields).Error; err != nil {
+			return mapGormError(err)
+		}
+		if err := insertAuditTx(tx, auditEntry); err != nil {
+			return err
+		}
+		if err := tx.First(&mod, "id = ?", modID).Error; err != nil {
+			return mapGormError(err)
+		}
+		if mod.LatestVersionID != nil {
+			var latestVersion model.ModVersionDetails
+			if err := tx.Select("version_id").First(&latestVersion, "id = ?", *mod.LatestVersionID).Error; err == nil {
+				mod.LatestVersionExternal = latestVersion.VersionID
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &mod, nil
+}
+
 func (r *GormRepository) UpdateModVersion(modID, versionID string, details *model.ModVersionDetails) error {
 	result := r.db.Model(&model.ModVersionDetails{}).Where("mod_id = ? AND (version_id = ? OR id = ?)", modID, versionID, versionID).Updates(details)
 	if result.Error != nil {
@@ -260,28 +342,79 @@ func (r *GormRepository) UpdateModVersionFields(modID, versionID string, updates
 	return nil
 }
 
+func (r *GormRepository) UpdateModVersionAdmin(ctx context.Context, modID, versionID string, updates map[string]any, setLatest, clearLatest bool, auditEntry *audit.Entry) (*model.ModVersionDetails, error) {
+	var ver model.ModVersionDetails
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var mod model.ModDetails
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "latest_version_id").First(&mod, "id = ?", modID).Error; err != nil {
+			return mapGormError(err)
+		}
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Files").
+			First(&ver, "mod_id = ? AND (version_id = ? OR id = ?)", modID, versionID, versionID).Error; err != nil {
+			return mapGormError(err)
+		}
+		// Validate setLatest BEFORE mutating any metadata so rejected requests leave no partial changes.
+		if setLatest && ver.Status == model.StatusYanked {
+			return repository.ErrInvalidState
+		}
+		if len(updates) > 0 {
+			if err := tx.Model(&model.ModVersionDetails{}).Where("id = ?", ver.ID).Updates(updates).Error; err != nil {
+				return mapGormError(err)
+			}
+		}
+		if setLatest {
+			if err := tx.Model(&model.ModDetails{}).Where("id = ?", modID).Update("latest_version_id", ver.ID).Error; err != nil {
+				return mapGormError(err)
+			}
+		} else if clearLatest {
+			if err := tx.Model(&model.ModDetails{}).Where("id = ?", modID).Update("latest_version_id", nil).Error; err != nil {
+				return mapGormError(err)
+			}
+		}
+		if err := insertAuditTx(tx, auditEntry); err != nil {
+			return err
+		}
+		if err := tx.Preload("Files").First(&ver, "id = ?", ver.ID).Error; err != nil {
+			return mapGormError(err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &ver, nil
+}
+
 func (r *GormRepository) YankModVersion(modID, versionID string, now time.Time) (*model.ModVersionDetails, error) {
+	return r.YankModVersionAudited(context.Background(), modID, versionID, now, nil)
+}
+
+func (r *GormRepository) YankModVersionAudited(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry) (*model.ModVersionDetails, error) {
 	var yanked model.ModVersionDetails
-	err := r.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Preload("Files").First(&yanked, "mod_id = ? AND (version_id = ? OR id = ?)", modID, versionID, versionID).Error; err != nil {
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Lock mod_details first to serialize concurrent yanks and set_latest updates for the same mod.
+		var mod model.ModDetails
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "latest_version_id").First(&mod, "id = ?", modID).Error; err != nil {
+			return mapGormError(err)
+		}
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Files").
+			First(&yanked, "mod_id = ? AND (version_id = ? OR id = ?)", modID, versionID, versionID).Error; err != nil {
 			return mapGormError(err)
 		}
 		if err := tx.Model(&model.ModVersionDetails{}).
 			Where("id = ?", yanked.ID).
 			Updates(map[string]any{
-				"status":    model.StatusYanked,
-				"yanked_at": now,
+				"status":     model.StatusYanked,
+				"yanked_at":  now,
+				"updated_at": now,
 			}).Error; err != nil {
 			return mapGormError(err)
 		}
 		yanked.Status = model.StatusYanked
 		t := now
 		yanked.YankedAt = &t
+		yanked.UpdatedAt = now
 
-		var mod model.ModDetails
-		if err := tx.Select("id", "latest_version_id").First(&mod, "id = ?", modID).Error; err != nil {
-			return mapGormError(err)
-		}
 		if mod.LatestVersionID != nil && *mod.LatestVersionID == yanked.ID {
 			var nextLatest model.ModVersionDetails
 			err := tx.Where("mod_id = ? AND id != ? AND status != ?", modID, yanked.ID, model.StatusYanked).
@@ -300,6 +433,9 @@ func (r *GormRepository) YankModVersion(modID, versionID string, now time.Time) 
 				return mapGormError(err)
 			}
 		}
+		if err := insertAuditTx(tx, auditEntry); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -309,32 +445,55 @@ func (r *GormRepository) YankModVersion(modID, versionID string, now time.Time) 
 }
 
 func (r *GormRepository) DeleteMod(modID string) error {
-	mod, err := r.GetModDetails(modID)
-	if err != nil {
-		return err
-	}
-	result := r.db.Select("Versions", "Files").Delete(&mod)
-	return mapGormError(result.Error)
+	return r.DeleteModAudited(context.Background(), modID, nil)
+}
+
+func (r *GormRepository) DeleteModAudited(ctx context.Context, modID string, auditEntry *audit.Entry) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var mod model.ModDetails
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&mod, "id = ?", modID).Error; err != nil {
+			return mapGormError(err)
+		}
+		if err := tx.Select("Versions", "Files").Delete(&mod).Error; err != nil {
+			return mapGormError(err)
+		}
+		return insertAuditTx(tx, auditEntry)
+	})
 }
 
 func (r *GormRepository) DeleteModVersion(modID, versionID string) error {
-	version, err := r.GetModVersionDetails(modID, versionID)
-	if err != nil {
-		return err
-	}
+	return r.DeleteModVersionAudited(context.Background(), modID, versionID, nil)
+}
 
-	var mod model.ModDetails
-	if err := r.db.First(&mod, "id = ?", modID).Error; err == nil {
+func (r *GormRepository) DeleteModVersionAudited(ctx context.Context, modID, versionID string, auditEntry *audit.Entry) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var mod model.ModDetails
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "latest_version_id").First(&mod, "id = ?", modID).Error; err != nil {
+			return mapGormError(err)
+		}
+		var version model.ModVersionDetails
+		if err := tx.Preload("Files").First(&version, "mod_id = ? AND (version_id = ? OR id = ?)", modID, versionID, versionID).Error; err != nil {
+			return mapGormError(err)
+		}
 		if mod.LatestVersionID != nil && *mod.LatestVersionID == version.ID {
 			var remainingLatest model.ModVersionDetails
-			if err := r.db.Where("mod_id = ? AND id != ? AND status != ?", modID, version.ID, model.StatusYanked).Order("created_at DESC").First(&remainingLatest).Error; err == nil {
-				_ = r.db.Model(&model.ModDetails{}).Where("id = ?", modID).Update("latest_version_id", remainingLatest.ID).Error
-			} else {
-				_ = r.db.Model(&model.ModDetails{}).Where("id = ?", modID).Update("latest_version_id", nil).Error
+			err := tx.Where("mod_id = ? AND id != ? AND status != ?", modID, version.ID, model.StatusYanked).Order("created_at DESC").First(&remainingLatest).Error
+			switch {
+			case err == nil:
+				if err := tx.Model(&model.ModDetails{}).Where("id = ?", modID).Update("latest_version_id", remainingLatest.ID).Error; err != nil {
+					return mapGormError(err)
+				}
+			case errors.Is(err, gorm.ErrRecordNotFound):
+				if err := tx.Model(&model.ModDetails{}).Where("id = ?", modID).Update("latest_version_id", nil).Error; err != nil {
+					return mapGormError(err)
+				}
+			default:
+				return mapGormError(err)
 			}
 		}
-	}
-
-	result := r.db.Select("Files").Delete(&version)
-	return mapGormError(result.Error)
+		if err := tx.Select("Files").Delete(&version).Error; err != nil {
+			return mapGormError(err)
+		}
+		return insertAuditTx(tx, auditEntry)
+	})
 }

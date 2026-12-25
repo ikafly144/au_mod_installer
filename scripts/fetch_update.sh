@@ -240,9 +240,9 @@ process_rule() {
             log "Error: Failed to list existing versions for $mod_id via Admin API"
             return 1
         fi
-        if printf '%s\n' "$versions_out" | grep -Fxq "$version_id"; then
+        if grep -Fxq "$version_id" <<< "$versions_out"; then
             version_exists=true
-        elif printf '%s\n' "$versions_out" | grep -Fxq "$version_id (yanked)"; then
+        elif grep -Fxq "$version_id (yanked)" <<< "$versions_out"; then
             log "  $mod_id: Version $version_id is already registered (yanked); skipping."
             return 0
         fi

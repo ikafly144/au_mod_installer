@@ -17,11 +17,9 @@ func parseFileFlag(val string) *parsedFile {
 		TargetPlatform: string(restmodel.TargetPlatformAny),
 	}
 
-	if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
-		if !strings.Contains(val, "type=") && !strings.Contains(val, "url=") && !strings.Contains(val, "sha256=") {
-			pf.URLs = append(pf.URLs, val)
-			return pf
-		}
+	if (strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://")) && !strings.Contains(val, ";") {
+		pf.URLs = append(pf.URLs, val)
+		return pf
 	}
 
 	if !strings.Contains(val, "=") {

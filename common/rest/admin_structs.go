@@ -38,14 +38,14 @@ type AdminCreateModRequest struct {
 
 // AdminUpdateModRequest is accepted by PATCH /v2/admin/mods/:mod_id.
 type AdminUpdateModRequest struct {
-	Name               *string `json:"name,omitempty"`
-	Description        *string `json:"description,omitempty"`
-	Author             *string `json:"author,omitempty"`
-	ThumbnailURI       *string `json:"thumbnail_uri,omitempty"`
+	Name               *string `json:"name,omitzero"`
+	Description        *string `json:"description,omitzero"`
+	Author             *string `json:"author,omitzero"`
+	ThumbnailURI       *string `json:"thumbnail_uri,omitzero"`
 	ClearThumbnail     bool    `json:"clear_thumbnail,omitempty"`
-	LatestVersionID    *string `json:"latest_version_id,omitempty"`
+	LatestVersionID    *string `json:"latest_version_id,omitzero"`
 	ClearLatestVersion bool    `json:"clear_latest_version,omitempty"`
-	SourceRepo         *string `json:"source_repo,omitempty"`
+	SourceRepo         *string `json:"source_repo,omitzero"`
 	ClearSourceRepo    bool    `json:"clear_source_repo,omitempty"`
 }
 
@@ -90,8 +90,8 @@ type AdminCreateModVersionRequest struct {
 
 // AdminUpdateModVersionRequest is accepted by PATCH /v2/admin/mods/:mod_id/versions/:version_id.
 type AdminUpdateModVersionRequest struct {
-	Dependencies       *[]restmodel.ModVersionDependency `json:"dependencies,omitempty"`
-	Features           *map[string]any                   `json:"features,omitempty"`
+	Dependencies       *[]restmodel.ModVersionDependency `json:"dependencies,omitzero"`
+	Features           *map[string]any                   `json:"features,omitzero"`
 	SetLatest          bool                              `json:"set_latest,omitempty"`
 	ClearLatestVersion bool                              `json:"clear_latest_version,omitempty"`
 }

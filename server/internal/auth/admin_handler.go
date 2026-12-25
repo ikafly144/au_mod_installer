@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"uuid"
 
 	"github.com/gin-gonic/gin"
 
@@ -30,10 +31,7 @@ func toAdminAPIKey(k APIKey) rest.AdminAPIKey {
 	}
 }
 
-func recordAPIKeyAudit(ctx *gin.Context, store audit.Store, p *Principal, ipHashSalt, action, keyID string, diff map[string]any) {
-	if store == nil {
-		return
-	}
+func newAPIKeyAuditEntry(ctx *gin.Context, p *Principal, ipHashSalt, action, keyID string) *audit.Entry {
 	actorType := "system"
 	var actorID *string
 	if p != nil {
@@ -41,16 +39,13 @@ func recordAPIKeyAudit(ctx *gin.Context, store audit.Store, p *Principal, ipHash
 		id := p.AccountID
 		actorID = &id
 	}
-	if err := store.Record(ctx.Request.Context(), audit.Entry{
+	return &audit.Entry{
 		ActorAccountID: actorID,
 		ActorType:      actorType,
 		Action:         action,
 		TargetType:     "api_key",
 		TargetID:       keyID,
-		Diff:           diff,
 		IPHash:         httputil.HashIP(ctx.ClientIP(), ipHashSalt),
-	}); err != nil {
-		slog.WarnContext(ctx.Request.Context(), "Failed to record api key audit log", "action", action, "key_id", keyID, "error", err)
 	}
 }
 
@@ -103,7 +98,8 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 				return
 			}
 		}
-		created, plainToken, err := svc.CreateAPIKey(ctx.Request.Context(), targetAccountID, req.Name, req.Scopes, req.ModIDScope, req.ExpiresAt)
+		auditEntry := newAPIKeyAuditEntry(ctx, p, ipHashSalt, "api_key.create", "")
+		created, plainToken, err := svc.CreateAPIKeyWithAudit(ctx.Request.Context(), targetAccountID, req.Name, req.Scopes, req.ModIDScope, req.ExpiresAt, auditEntry)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrInvalidAPIKey):
@@ -118,13 +114,6 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 			}
 			return
 		}
-		// Never log or record the plaintext token in audit logs.
-		recordAPIKeyAudit(ctx, auditStore, p, ipHashSalt, "api_key.create", created.ID, map[string]any{
-			"account_id": created.AccountID,
-			"name":       created.Name,
-			"key_prefix": created.KeyPrefix,
-			"scopes":     created.Scopes,
-		})
 		ctx.JSON(http.StatusCreated, rest.AdminCreateAPIKeyResponse{
 			APIKey: toAdminAPIKey(*created),
 			Token:  plainToken,
@@ -134,7 +123,12 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 	admin.DELETE("/api-keys/:key_id", RequireScope("apikeys:write"), func(ctx *gin.Context) {
 		p, _ := PrincipalFromContext(ctx)
 		keyID := strings.TrimSpace(ctx.Param("key_id"))
-		if err := svc.RevokeAPIKey(ctx.Request.Context(), keyID); err != nil {
+		if _, err := uuid.Parse(keyID); err != nil {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "key_id must be a valid UUID")
+			return
+		}
+		auditEntry := newAPIKeyAuditEntry(ctx, p, ipHashSalt, "api_key.revoke", keyID)
+		if err := svc.RevokeAPIKeyWithAudit(ctx.Request.Context(), keyID, auditEntry); err != nil {
 			if errors.Is(err, ErrAPIKeyNotFound) {
 				httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, "api key not found")
 				return
@@ -143,7 +137,6 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, auditStore audit.
 			httputil.WriteError(ctx, http.StatusInternalServerError, "", "failed to revoke api key")
 			return
 		}
-		recordAPIKeyAudit(ctx, auditStore, p, ipHashSalt, "api_key.revoke", keyID, nil)
 		ctx.Status(http.StatusNoContent)
 	})
 }

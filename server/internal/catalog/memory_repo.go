@@ -1,29 +1,45 @@
 package catalog
 
 import (
+	"context"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/model"
 	"github.com/ikafly144/au_mod_installer/v2/server/repository"
 )
 
 // MemoryRepository is a thread-safe in-memory repository.ModRepository for unit tests.
 type MemoryRepository struct {
-	mu       sync.Mutex
-	mods     map[string]model.ModDetails
-	versions map[string]map[string]model.ModVersionDetails // modID -> internalID -> version
+	mu         sync.Mutex
+	mods       map[string]model.ModDetails
+	versions   map[string]map[string]model.ModVersionDetails // modID -> internalID -> version
+	auditStore audit.Store
 }
 
 // NewMemoryRepository creates an empty in-memory catalog repository.
 func NewMemoryRepository() *MemoryRepository {
+	return NewMemoryRepositoryWithAudit(nil)
+}
+
+// NewMemoryRepositoryWithAudit creates an in-memory catalog repository that atomically records audit entries.
+func NewMemoryRepositoryWithAudit(auditStore audit.Store) *MemoryRepository {
 	return &MemoryRepository{
-		mods:     make(map[string]model.ModDetails),
-		versions: make(map[string]map[string]model.ModVersionDetails),
+		mods:       make(map[string]model.ModDetails),
+		versions:   make(map[string]map[string]model.ModVersionDetails),
+		auditStore: auditStore,
 	}
+}
+
+func (m *MemoryRepository) recordAuditLocked(ctx context.Context, entry *audit.Entry) error {
+	if m.auditStore == nil || entry == nil {
+		return nil
+	}
+	return m.auditStore.Record(ctx, *entry)
 }
 
 func cloneStrPtr(p *string) *string {
@@ -100,10 +116,17 @@ func (m *MemoryRepository) resolveLatestLocked(mod *model.ModDetails) {
 }
 
 func (m *MemoryRepository) CreateMod(details *model.ModDetails) (string, error) {
+	return m.CreateModAudited(context.Background(), details, nil)
+}
+
+func (m *MemoryRepository) CreateModAudited(ctx context.Context, details *model.ModDetails, auditEntry *audit.Entry) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, exists := m.mods[details.ID]; exists {
 		return "", repository.ErrConflict
+	}
+	if err := m.recordAuditLocked(ctx, auditEntry); err != nil {
+		return "", err
 	}
 	now := time.Now().UTC()
 	cp := cloneMod(*details)
@@ -193,10 +216,14 @@ func (m *MemoryRepository) GetModDetails(modID string) (*model.ModDetails, error
 }
 
 func (m *MemoryRepository) CreateModVersion(modID string, details *model.ModVersionDetails) (string, error) {
-	return m.CreateModVersionWithLatest(modID, details, false)
+	return m.CreateModVersionAudited(context.Background(), modID, details, false, nil)
 }
 
 func (m *MemoryRepository) CreateModVersionWithLatest(modID string, details *model.ModVersionDetails, setLatest bool) (string, error) {
+	return m.CreateModVersionAudited(context.Background(), modID, details, setLatest, nil)
+}
+
+func (m *MemoryRepository) CreateModVersionAudited(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	mod, ok := m.mods[modID]
@@ -212,6 +239,9 @@ func (m *MemoryRepository) CreateModVersionWithLatest(modID string, details *mod
 		if existing.VersionID == details.VersionID || existing.ID == details.ID {
 			return "", repository.ErrConflict
 		}
+	}
+	if err := m.recordAuditLocked(ctx, auditEntry); err != nil {
+		return "", err
 	}
 	now := time.Now().UTC()
 	cp := cloneVersion(*details)
@@ -294,36 +324,7 @@ func (m *MemoryRepository) GetModVersionDetails(modID, versionID string) (*model
 	return &cp, nil
 }
 
-func (m *MemoryRepository) UpdateMod(modID string, details *model.ModDetails) error {
-	updates := map[string]any{}
-	if details.Name != "" {
-		updates["name"] = details.Name
-	}
-	if details.Author != "" {
-		updates["author"] = details.Author
-	}
-	if details.Description != "" {
-		updates["description"] = details.Description
-	}
-	if details.ThumbnailURI != nil {
-		updates["thumbnail_uri"] = *details.ThumbnailURI
-	}
-	if details.SourceRepo != nil {
-		updates["source_repo"] = *details.SourceRepo
-	}
-	if details.LatestVersionID != nil {
-		updates["latest_version_id"] = *details.LatestVersionID
-	}
-	return m.UpdateModFields(modID, updates)
-}
-
-func (m *MemoryRepository) UpdateModFields(modID string, updates map[string]any) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	mod, ok := m.mods[modID]
-	if !ok {
-		return repository.ErrNotFound
-	}
+func applyModUpdatesLocked(mod *model.ModDetails, updates map[string]any) {
 	for k, v := range updates {
 		switch k {
 		case "name":
@@ -355,9 +356,74 @@ func (m *MemoryRepository) UpdateModFields(modID string, updates map[string]any)
 			}
 		}
 	}
+}
+
+func (m *MemoryRepository) UpdateMod(modID string, details *model.ModDetails) error {
+	updates := map[string]any{}
+	if details.Name != "" {
+		updates["name"] = details.Name
+	}
+	if details.Author != "" {
+		updates["author"] = details.Author
+	}
+	if details.Description != "" {
+		updates["description"] = details.Description
+	}
+	if details.ThumbnailURI != nil {
+		updates["thumbnail_uri"] = *details.ThumbnailURI
+	}
+	if details.SourceRepo != nil {
+		updates["source_repo"] = *details.SourceRepo
+	}
+	if details.LatestVersionID != nil {
+		updates["latest_version_id"] = *details.LatestVersionID
+	}
+	return m.UpdateModFields(modID, updates)
+}
+
+func (m *MemoryRepository) UpdateModFields(modID string, updates map[string]any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mod, ok := m.mods[modID]
+	if !ok {
+		return repository.ErrNotFound
+	}
+	applyModUpdatesLocked(&mod, updates)
 	mod.UpdatedAt = time.Now().UTC()
 	m.mods[modID] = mod
 	return nil
+}
+
+func (m *MemoryRepository) UpdateModAdmin(ctx context.Context, modID string, updates map[string]any, setLatestVersionRef *string, clearLatest bool, auditEntry *audit.Entry) (*model.ModDetails, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mod, ok := m.mods[modID]
+	if !ok {
+		return nil, repository.ErrNotFound
+	}
+	modCopy := cloneMod(mod)
+	applyModUpdatesLocked(&modCopy, updates)
+	if clearLatest {
+		modCopy.LatestVersionID = nil
+	} else if setLatestVersionRef != nil {
+		ver, ok := m.findVersionLocked(modID, *setLatestVersionRef)
+		if !ok {
+			return nil, repository.ErrNotFound
+		}
+		if ver.Status == model.StatusYanked {
+			return nil, repository.ErrInvalidState
+		}
+		id := ver.ID
+		modCopy.LatestVersionID = &id
+	}
+	if err := m.recordAuditLocked(ctx, auditEntry); err != nil {
+		return nil, err
+	}
+	modCopy.UpdatedAt = time.Now().UTC()
+	m.mods[modID] = modCopy
+	out := cloneMod(modCopy)
+	m.resolveLatestLocked(&out)
+	return &out, nil
 }
 
 func (m *MemoryRepository) UpdateModVersion(modID, versionID string, details *model.ModVersionDetails) error {
@@ -391,6 +457,49 @@ func (m *MemoryRepository) UpdateModVersionFields(modID, versionID string, updat
 	return nil
 }
 
+func (m *MemoryRepository) UpdateModVersionAdmin(ctx context.Context, modID, versionID string, updates map[string]any, setLatest, clearLatest bool, auditEntry *audit.Entry) (*model.ModVersionDetails, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mod, ok := m.mods[modID]
+	if !ok {
+		return nil, repository.ErrNotFound
+	}
+	v, ok := m.findVersionLocked(modID, versionID)
+	if !ok {
+		return nil, repository.ErrNotFound
+	}
+	if setLatest && v.Status == model.StatusYanked {
+		return nil, repository.ErrInvalidState
+	}
+	if err := m.recordAuditLocked(ctx, auditEntry); err != nil {
+		return nil, err
+	}
+	vCopy := cloneVersion(v)
+	for k, val := range updates {
+		switch k {
+		case "dependencies":
+			vCopy.Dependencies = val.(model.DependencyArray)
+		case "features":
+			vCopy.Features = val.(model.Features)
+		}
+	}
+	now := time.Now().UTC()
+	vCopy.UpdatedAt = now
+	m.versions[modID][vCopy.ID] = vCopy
+	if setLatest {
+		id := vCopy.ID
+		mod.LatestVersionID = &id
+		mod.UpdatedAt = now
+		m.mods[modID] = mod
+	} else if clearLatest {
+		mod.LatestVersionID = nil
+		mod.UpdatedAt = now
+		m.mods[modID] = mod
+	}
+	out := cloneVersion(vCopy)
+	return &out, nil
+}
+
 func (m *MemoryRepository) recomputeLatestLocked(modID, excludeID string) {
 	mod, ok := m.mods[modID]
 	if !ok || mod.LatestVersionID == nil || *mod.LatestVersionID != excludeID {
@@ -410,11 +519,21 @@ func (m *MemoryRepository) recomputeLatestLocked(modID, excludeID string) {
 }
 
 func (m *MemoryRepository) YankModVersion(modID, versionID string, now time.Time) (*model.ModVersionDetails, error) {
+	return m.YankModVersionAudited(context.Background(), modID, versionID, now, nil)
+}
+
+func (m *MemoryRepository) YankModVersionAudited(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry) (*model.ModVersionDetails, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.mods[modID]; !ok {
+		return nil, repository.ErrNotFound
+	}
 	v, ok := m.findVersionLocked(modID, versionID)
 	if !ok {
 		return nil, repository.ErrNotFound
+	}
+	if err := m.recordAuditLocked(ctx, auditEntry); err != nil {
+		return nil, err
 	}
 	v.Status = model.StatusYanked
 	t := now.UTC()
@@ -427,10 +546,17 @@ func (m *MemoryRepository) YankModVersion(modID, versionID string, now time.Time
 }
 
 func (m *MemoryRepository) DeleteMod(modID string) error {
+	return m.DeleteModAudited(context.Background(), modID, nil)
+}
+
+func (m *MemoryRepository) DeleteModAudited(ctx context.Context, modID string, auditEntry *audit.Entry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.mods[modID]; !ok {
 		return repository.ErrNotFound
+	}
+	if err := m.recordAuditLocked(ctx, auditEntry); err != nil {
+		return err
 	}
 	delete(m.mods, modID)
 	delete(m.versions, modID)
@@ -438,11 +564,21 @@ func (m *MemoryRepository) DeleteMod(modID string) error {
 }
 
 func (m *MemoryRepository) DeleteModVersion(modID, versionID string) error {
+	return m.DeleteModVersionAudited(context.Background(), modID, versionID, nil)
+}
+
+func (m *MemoryRepository) DeleteModVersionAudited(ctx context.Context, modID, versionID string, auditEntry *audit.Entry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.mods[modID]; !ok {
+		return repository.ErrNotFound
+	}
 	v, ok := m.findVersionLocked(modID, versionID)
 	if !ok {
 		return repository.ErrNotFound
+	}
+	if err := m.recordAuditLocked(ctx, auditEntry); err != nil {
+		return err
 	}
 	delete(m.versions[modID], v.ID)
 	m.recomputeLatestLocked(modID, v.ID)

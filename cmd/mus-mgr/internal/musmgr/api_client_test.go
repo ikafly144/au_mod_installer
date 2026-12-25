@@ -113,7 +113,18 @@ func TestCLI_ModVersionFlagAPIKeyAuditCommands(t *testing.T) {
 	run("flag", "set", "test.flag", "--file", flagFile)
 	run("flag", "override-add", "test.flag", "--target-id", "acc-1", "--variant", "on")
 	run("api-key", "create", "--name", "ci", "--scope", "mods:write")
-	run("audit", "list", "--limit", "10")
+	run("audit", "list", "--limit", "10", "--before", "2026-12-25T10:00:00.123456789Z", "--before-id", "01950000-0000-7000-8000-000000000001")
+
+	// Unknown JSON field in flag set must be rejected rather than silently dropped.
+	badFlagFile := filepath.Join(t.TempDir(), "bad_flag.json")
+	require.NoError(t, os.WriteFile(badFlagFile, []byte(`{"enabled":true,"salt":"s","default_variant":"on","variants":{"on":{"enabled":true}},"rules":[{"min_client_verison":"v2.0.0"}]}`), 0o600))
+	require.Error(t, NewApp().Run(context.Background(), append(baseArgs, "flag", "set", "test.flag", "--file", badFlagFile)))
+
+	// Expired API key status must be reported as expired rather than active.
+	past := now.Add(-time.Hour)
+	assert.Equal(t, "expired", apiKeyStatus(rest.AdminAPIKey{ExpiresAt: &past}, now))
+	assert.Equal(t, "active", apiKeyStatus(rest.AdminAPIKey{}, now))
+	assert.Equal(t, "revoked", apiKeyStatus(rest.AdminAPIKey{RevokedAt: &past}, now))
 
 	assert.Equal(t, "Bearer mus_pat_secret", seenAuth)
 	assert.Contains(t, seenPaths, "POST /api/v2/admin/mods")

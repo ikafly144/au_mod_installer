@@ -116,4 +116,20 @@ func TestMemoryStore_ImmutabilityAndOrdering(t *testing.T) {
 	assert.Equal(t, "acc-original", *recheck[1].ActorAccountID)
 	assert.Equal(t, "admin", recheck[1].Diff["nested"].(map[string]any)["role"])
 	assert.Equal(t, "v1", recheck[1].Diff["items"].([]any)[0].(map[string]any)["k"])
+
+	// Compound (Before, BeforeID) cursor pages cleanly across equal timestamps.
+	page1, err := store.List(ctx, ListFilter{Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, page1, 1)
+	assert.Equal(t, "id-b", page1[0].ID)
+
+	page2, err := store.List(ctx, ListFilter{Before: &page1[0].CreatedAt, BeforeID: page1[0].ID, Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, page2, 1)
+	assert.Equal(t, "id-a", page2[0].ID)
+
+	page3, err := store.List(ctx, ListFilter{Before: &page2[0].CreatedAt, BeforeID: page2[0].ID, Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, page3, 1)
+	assert.Equal(t, "id-c", page3[0].ID)
 }

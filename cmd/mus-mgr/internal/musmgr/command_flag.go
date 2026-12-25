@@ -107,7 +107,7 @@ func (f *commandFactory) newFlagSetCommand() *cli.Command {
 				return err
 			}
 			var req rest.AdminUpsertFlagRequest
-			if err := json.Unmarshal(raw, &req); err != nil {
+			if err := json.Unmarshal(raw, &req, json.RejectUnknownMembers(true)); err != nil {
 				return fmt.Errorf("invalid flag JSON: %w", err)
 			}
 			client, err := f.newClient()

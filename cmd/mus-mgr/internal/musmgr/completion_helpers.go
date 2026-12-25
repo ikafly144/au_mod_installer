@@ -240,15 +240,22 @@ func (f *commandFactory) getModIDs(prefix string) []string {
 	if err != nil {
 		return nil
 	}
-	resp, err := client.listMods(context.Background(), "", 100)
-	if err != nil {
-		return nil
-	}
 	var res []string
-	for _, mod := range resp.Mods {
-		if prefix == "" || strings.HasPrefix(mod.ID, prefix) {
-			res = append(res, mod.ID)
+	after := ""
+	for range 5 {
+		resp, err := client.listMods(context.Background(), after, 100)
+		if err != nil {
+			break
 		}
+		for _, mod := range resp.Mods {
+			if prefix == "" || strings.HasPrefix(mod.ID, prefix) {
+				res = append(res, mod.ID)
+			}
+		}
+		if resp.NextID == "" || len(resp.Mods) < 100 {
+			break
+		}
+		after = resp.NextID
 	}
 	return res
 }

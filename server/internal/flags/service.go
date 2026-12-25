@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
 )
@@ -249,6 +250,11 @@ func isValidFlagKey(key string) bool {
 
 // UpsertFlag validates, persists, and immediately invalidates the Valkey cache for flag.
 func (s *Service) UpsertFlag(ctx context.Context, flag FeatureFlag) (*FeatureFlag, error) {
+	return s.UpsertFlagWithAudit(ctx, flag, nil)
+}
+
+// UpsertFlagWithAudit validates, atomically persists flag and auditEntry, and invalidates the Valkey cache.
+func (s *Service) UpsertFlagWithAudit(ctx context.Context, flag FeatureFlag, auditEntry *audit.Entry) (*FeatureFlag, error) {
 	flag.Key = strings.TrimSpace(flag.Key)
 	flag.Salt = strings.TrimSpace(flag.Salt)
 	flag.DefaultVariant = strings.TrimSpace(flag.DefaultVariant)
@@ -268,13 +274,10 @@ func (s *Service) UpsertFlag(ctx context.Context, flag FeatureFlag) (*FeatureFla
 				if _, ok := flag.Variants[vk]; !ok {
 					return nil, fmt.Errorf("%w: rule variant %q not found in variants", ErrInvalidFlag, vk)
 				}
-				if w < 0 {
-					return nil, fmt.Errorf("%w: variant weight cannot be negative", ErrInvalidFlag)
+				if w < 0 || w > 10000-total {
+					return nil, fmt.Errorf("%w: variant_weights must be non-negative and sum to at most 10000", ErrInvalidFlag)
 				}
 				total += w
-			}
-			if total > 10000 {
-				return nil, fmt.Errorf("%w: variant_weights sum cannot exceed 10000", ErrInvalidFlag)
 			}
 		} else if r.Variant != "" {
 			if _, ok := flag.Variants[r.Variant]; !ok {
@@ -286,7 +289,7 @@ func (s *Service) UpsertFlag(ctx context.Context, flag FeatureFlag) (*FeatureFla
 		flag.Salt = flag.Key + "-v1"
 	}
 	flag.UpdatedAt = s.now().UTC()
-	if err := s.store.UpsertFlag(ctx, flag); err != nil {
+	if err := s.store.UpsertFlagWithAudit(ctx, flag, auditEntry); err != nil {
 		return nil, err
 	}
 	if err := s.InvalidateDefinitionsCache(ctx); err != nil {
@@ -297,7 +300,12 @@ func (s *Service) UpsertFlag(ctx context.Context, flag FeatureFlag) (*FeatureFla
 
 // DeleteFlag removes a feature flag and invalidates the Valkey cache.
 func (s *Service) DeleteFlag(ctx context.Context, key string) error {
-	if err := s.store.DeleteFlag(ctx, key); err != nil {
+	return s.DeleteFlagWithAudit(ctx, key, nil)
+}
+
+// DeleteFlagWithAudit atomically deletes a flag with auditEntry and invalidates the Valkey cache.
+func (s *Service) DeleteFlagWithAudit(ctx context.Context, key string, auditEntry *audit.Entry) error {
+	if err := s.store.DeleteFlagWithAudit(ctx, key, auditEntry); err != nil {
 		return err
 	}
 	if err := s.InvalidateDefinitionsCache(ctx); err != nil {
@@ -316,6 +324,11 @@ func (s *Service) ListFlagOverrides(ctx context.Context, flagKey string) ([]Over
 
 // UpsertOverride validates and stores a target override for an existing flag.
 func (s *Service) UpsertOverride(ctx context.Context, ov Override) (*Override, error) {
+	return s.UpsertOverrideWithAudit(ctx, ov, nil)
+}
+
+// UpsertOverrideWithAudit validates and atomically persists a target override alongside auditEntry.
+func (s *Service) UpsertOverrideWithAudit(ctx context.Context, ov Override, auditEntry *audit.Entry) (*Override, error) {
 	flag, err := s.store.GetFlag(ctx, ov.FlagKey)
 	if err != nil {
 		return nil, err
@@ -328,7 +341,7 @@ func (s *Service) UpsertOverride(ctx context.Context, ov Override) (*Override, e
 	}
 	ov.TargetID = strings.TrimSpace(ov.TargetID)
 	ov.CreatedAt = s.now().UTC()
-	if err := s.store.UpsertOverride(ctx, ov); err != nil {
+	if err := s.store.UpsertOverrideWithAudit(ctx, ov, auditEntry); err != nil {
 		return nil, err
 	}
 	overrides, err := s.store.ListFlagOverrides(ctx, ov.FlagKey)
@@ -345,5 +358,10 @@ func (s *Service) UpsertOverride(ctx context.Context, ov Override) (*Override, e
 
 // DeleteOverride removes a specific override belonging to flagKey.
 func (s *Service) DeleteOverride(ctx context.Context, flagKey, overrideID string) error {
-	return s.store.DeleteOverride(ctx, flagKey, overrideID)
+	return s.DeleteOverrideWithAudit(ctx, flagKey, overrideID, nil)
+}
+
+// DeleteOverrideWithAudit atomically deletes a specific override alongside auditEntry.
+func (s *Service) DeleteOverrideWithAudit(ctx context.Context, flagKey, overrideID string, auditEntry *audit.Entry) error {
+	return s.store.DeleteOverrideWithAudit(ctx, flagKey, overrideID, auditEntry)
 }

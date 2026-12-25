@@ -34,11 +34,11 @@ func TestAdminRouter_IsolationRBACAndAudit(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	flagsStore := flags.NewMemoryStore()
+	flagsStore := flags.NewMemoryStoreWithAudit(auditStore)
 	flagsStore.SeedDefaults()
 	vk := valkey.NewMemoryStore()
 	flagsSvc := flags.NewService(flagsStore, vk)
-	catSvc := catalog.NewService(catalog.NewMemoryRepository())
+	catSvc := catalog.NewService(catalog.NewMemoryRepositoryWithAudit(auditStore))
 
 	rooms := roomlegacy.NewService()
 	defer rooms.Close()
@@ -199,6 +199,9 @@ func TestAdminRouter_IsolationRBACAndAudit(t *testing.T) {
 	listKeysRec := doJSON(http.MethodGet, "/api/v2/admin/api-keys", adminPAT, nil)
 	require.Equal(t, http.StatusOK, listKeysRec.Code)
 	assert.NotContains(t, listKeysRec.Body.String(), createdKey.Token)
+
+	// Invalid non-UUID key_id on DELETE returns 400 (not 500).
+	assert.Equal(t, http.StatusBadRequest, doJSON(http.MethodDelete, "/api/v2/admin/api-keys/not-a-uuid", adminPAT, nil).Code)
 
 	// Revoke key -> subsequent request with that PAT returns 401.
 	assert.Equal(t, http.StatusNoContent, doJSON(http.MethodDelete, "/api/v2/admin/api-keys/"+createdKey.APIKey.ID, adminPAT, nil).Code)

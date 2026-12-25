@@ -74,6 +74,13 @@ func TestParseFileFlag(t *testing.T) {
 		assert.Equal(t, string(restmodel.TargetPlatformAny), pf.TargetPlatform)
 	})
 
+	t.Run("direct URL with query parameters", func(t *testing.T) {
+		u := "https://github.com/org/repo/releases/download/v1/mod.zip?sha256=abcd&type=raw"
+		pf := parseFileFlag(u)
+		assert.Equal(t, []string{u}, pf.URLs)
+		assert.Equal(t, string(restmodel.ContentTypeArchive), pf.Type)
+	})
+
 	t.Run("structured key-value with mirrors and sha256", func(t *testing.T) {
 		pf := parseFileFlag("url=https://github.com/a.zip|https://objects.githubusercontent.com/a.zip;type=plugin_dll;target_platform=x64;extract_path=plugins/mod.dll;sha256=abcd")
 		assert.Equal(t, []string{"https://github.com/a.zip", "https://objects.githubusercontent.com/a.zip"}, pf.URLs)

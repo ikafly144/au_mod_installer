@@ -25,7 +25,8 @@ func (f *commandFactory) newAuditListCommand() *cli.Command {
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "action", Usage: "Filter by action"},
 			&cli.StringFlag{Name: "target-type", Usage: "Filter by target_type"},
-			&cli.StringFlag{Name: "before", Usage: "RFC3339 cursor timestamp"},
+			&cli.StringFlag{Name: "before", Usage: "RFC3339/RFC3339Nano cursor timestamp"},
+			&cli.StringFlag{Name: "before-id", Usage: "UUID tie-breaker cursor paired with --before"},
 			&cli.IntFlag{Name: "limit", Usage: "Maximum entries (1..200)", Value: 50},
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
@@ -36,7 +37,7 @@ func (f *commandFactory) newAuditListCommand() *cli.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := client.listAuditLogs(ctx, cmd.String("action"), cmd.String("target-type"), cmd.String("before"), int(cmd.Int("limit")))
+			resp, err := client.listAuditLogs(ctx, cmd.String("action"), cmd.String("target-type"), cmd.String("before"), cmd.String("before-id"), int(cmd.Int("limit")))
 			if err != nil {
 				return err
 			}
@@ -45,7 +46,9 @@ func (f *commandFactory) newAuditListCommand() *cli.Command {
 				if e.ActorAccountID != nil {
 					actor = *e.ActorAccountID
 				}
-				fmt.Printf("%s\t%s\t%s\t%s:%s\n", e.CreatedAt.Format(time.RFC3339), e.Action, actor, e.TargetType, e.TargetID)
+				if _, err := fmt.Fprintf(cmd.Writer, "%s\t%s\t%s\t%s\t%s:%s\n", e.CreatedAt.Format(time.RFC3339Nano), e.ID, e.Action, actor, e.TargetType, e.TargetID); err != nil {
+					return err
+				}
 			}
 			return nil
 		},

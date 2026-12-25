@@ -19,6 +19,7 @@ import (
 	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
+	"github.com/ikafly144/au_mod_installer/v2/server/model"
 )
 
 type stubVerifier struct {
@@ -44,9 +45,9 @@ func (s *stubVerifier) ValidateThumbnailURL(rawURL string) error {
 
 func TestCatalogAdminRoutes_CRUDYankAndScope(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	repo := NewMemoryRepository()
-	svc := NewService(repo)
 	auditStore := audit.NewMemoryStore()
+	repo := NewMemoryRepositoryWithAudit(auditStore)
+	svc := NewService(repo)
 
 	authStore := auth.NewMemoryStore()
 	tokens, err := auth.NewTokenManager(make([]byte, 32), 20*time.Minute)
@@ -217,4 +218,48 @@ func TestCatalogAdminRoutes_CRUDYankAndScope(t *testing.T) {
 	mod, err = svc.GetModDetails("mod-a")
 	require.NoError(t, err)
 	assert.Nil(t, mod.ThumbnailURI)
+
+	// Invalid dependency_type is rejected on POST and PATCH.
+	assert.Equal(t, http.StatusBadRequest, doJSON(http.MethodPost, "/admin/mods/mod-a/versions", adminPAT, rest.AdminCreateModVersionRequest{
+		VersionID: "4.0.0",
+		Dependencies: []restmodel.ModVersionDependency{{
+			ModID: "dep", VersionID: "1.0.0", DependencyType: "requiredd",
+		}},
+	}).Code)
+	assert.Equal(t, http.StatusBadRequest, doJSON(http.MethodPatch, "/admin/mods/mod-a/versions/1.0.0", adminPAT, rest.AdminUpdateModVersionRequest{
+		Dependencies: &[]restmodel.ModVersionDependency{{
+			ModID: "dep", VersionID: "1.0.0", DependencyType: "unknown",
+		}},
+	}).Code)
+
+	// PATCH on yanked version with both metadata and set_latest=true must reject WITHOUT modifying metadata.
+	features := map[string]any{"should_not_persist": true}
+	assert.Equal(t, http.StatusBadRequest, doJSON(http.MethodPatch, "/admin/mods/mod-a/versions/2.0.0", adminPAT, rest.AdminUpdateModVersionRequest{
+		Features:  &features,
+		SetLatest: true,
+	}).Code)
+	yankedVer, err := svc.GetModVersionDetails("mod-a", "2.0.0")
+	require.NoError(t, err)
+	assert.Nil(t, yankedVer.Features)
+	require.NotNil(t, yankedVer.YankedAt)
+	assert.Equal(t, *yankedVer.YankedAt, yankedVer.UpdatedAt)
+}
+
+type failingAuditStore struct {
+	audit.Store
+	err error
+}
+
+func (f failingAuditStore) Record(context.Context, audit.Entry) error { return f.err }
+
+func TestCatalogAdminRoutes_AuditFailureRollsBack(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := NewMemoryRepositoryWithAudit(failingAuditStore{err: assert.AnError})
+	svc := NewService(repo)
+	_, err := svc.CreateModAudited(context.Background(), &model.ModDetails{
+		ID: "rollback-mod", Name: "R", Author: "A",
+	}, &audit.Entry{ActorType: "api_key", Action: "mod.create", TargetType: "mod", TargetID: "rollback-mod"})
+	require.Error(t, err)
+	_, err = svc.GetModDetails("rollback-mod")
+	assert.Error(t, err)
 }

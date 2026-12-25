@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/gin-gonic/gin"
 
@@ -34,10 +35,22 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, store Store) {
 			}
 			before = &parsed
 		}
+		beforeID := strings.TrimSpace(ctx.Query("before_id"))
+		if beforeID != "" {
+			if before == nil {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "before is required when before_id is specified")
+				return
+			}
+			if _, err := uuid.Parse(beforeID); err != nil {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "before_id must be a valid UUID")
+				return
+			}
+		}
 		entries, err := store.List(ctx.Request.Context(), ListFilter{
 			Action:     strings.TrimSpace(ctx.Query("action")),
 			TargetType: strings.TrimSpace(ctx.Query("target_type")),
 			Before:     before,
+			BeforeID:   beforeID,
 			Limit:      limit,
 		})
 		if err != nil {
