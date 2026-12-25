@@ -29,7 +29,24 @@ var (
 	ErrInsufficientScope  = errors.New("insufficient scope")
 	ErrRateLimited        = errors.New("rate limited")
 	ErrInvalidRotationID  = errors.New("invalid rotation id")
+	ErrAPIKeyNotFound     = errors.New("api key not found")
+	ErrInvalidAPIKey      = errors.New("invalid api key request")
 )
+
+// KnownAPIKeyScopes lists all valid scopes assignable to Personal Access Tokens.
+var KnownAPIKeyScopes = []string{
+	"admin:*",
+	"mods:*",
+	"mods:read",
+	"mods:write",
+	"flags:*",
+	"flags:read",
+	"flags:write",
+	"apikeys:*",
+	"apikeys:read",
+	"apikeys:write",
+	"audit:read",
+}
 
 // Account represents a row in the accounts table.
 type Account struct {

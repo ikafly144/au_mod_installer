@@ -24,6 +24,9 @@ type Store interface {
 	RotateSession(ctx context.Context, oldTokenHash, rotationIDHash []byte, newSess Session, now time.Time) (*Account, error)
 	LookupAPIKeyByHash(ctx context.Context, keyHash []byte, now time.Time) (*APIKey, *Account, error)
 	TouchAPIKeyLastUsed(ctx context.Context, keyID string, now time.Time) error
+	ListAPIKeys(ctx context.Context) ([]APIKey, error)
+	CreateAPIKey(ctx context.Context, key APIKey) error
+	RevokeAPIKey(ctx context.Context, keyID string, now time.Time) error
 }
 
 // SQLStore is a PostgreSQL-backed auth Store.
@@ -400,6 +403,96 @@ func (s *SQLStore) TouchAPIKeyLastUsed(ctx context.Context, keyID string, now ti
 	return err
 }
 
+func (s *SQLStore) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("auth store database not initialized")
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, account_id, name, key_prefix, scopes, mod_id_scope, expires_at, last_used_at, created_at, revoked_at
+		FROM api_keys
+		ORDER BY created_at DESC, id DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	keys := make([]APIKey, 0)
+	for rows.Next() {
+		var (
+			k          APIKey
+			scopesRaw  []byte
+			modIDScope sql.NullString
+			expiresAt  sql.NullTime
+			lastUsedAt sql.NullTime
+			revokedAt  sql.NullTime
+		)
+		if err := rows.Scan(&k.ID, &k.AccountID, &k.Name, &k.KeyPrefix, &scopesRaw, &modIDScope, &expiresAt, &lastUsedAt, &k.CreatedAt, &revokedAt); err != nil {
+			return nil, err
+		}
+		if modIDScope.Valid {
+			v := modIDScope.String
+			k.ModIDScope = &v
+		}
+		if expiresAt.Valid {
+			t := expiresAt.Time
+			k.ExpiresAt = &t
+		}
+		if lastUsedAt.Valid {
+			t := lastUsedAt.Time
+			k.LastUsedAt = &t
+		}
+		if revokedAt.Valid {
+			t := revokedAt.Time
+			k.RevokedAt = &t
+		}
+		if len(scopesRaw) > 0 {
+			if err := json.Unmarshal(scopesRaw, &k.Scopes); err != nil {
+				return nil, fmt.Errorf("unmarshal api key scopes: %w", err)
+			}
+		}
+		keys = append(keys, k)
+	}
+	return keys, rows.Err()
+}
+
+func (s *SQLStore) CreateAPIKey(ctx context.Context, key APIKey) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("auth store database not initialized")
+	}
+	scopesRaw, err := json.Marshal(key.Scopes)
+	if err != nil {
+		return fmt.Errorf("marshal api key scopes: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO api_keys (id, account_id, name, key_prefix, key_hash, scopes, mod_id_scope, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, key.ID, key.AccountID, key.Name, key.KeyPrefix, key.KeyHash, scopesRaw, key.ModIDScope, key.ExpiresAt, key.CreatedAt)
+	return err
+}
+
+func (s *SQLStore) RevokeAPIKey(ctx context.Context, keyID string, now time.Time) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("auth store database not initialized")
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL
+	`, now, keyID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = $1)`, keyID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrAPIKeyNotFound
+		}
+	}
+	return nil
+}
+
 // MemoryStore is a thread-safe in-memory auth Store matching SQLStore semantics.
 type MemoryStore struct {
 	mu         sync.Mutex
@@ -679,6 +772,50 @@ func (m *MemoryStore) TouchAPIKeyLastUsed(_ context.Context, keyID string, now t
 	if k, ok := m.apiKeys[keyID]; ok {
 		t := now
 		k.LastUsedAt = &t
+		m.apiKeys[keyID] = k
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListAPIKeys(_ context.Context) ([]APIKey, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]APIKey, 0, len(m.apiKeys))
+	for _, k := range m.apiKeys {
+		out = append(out, cloneAPIKey(k))
+	}
+	slices.SortFunc(out, func(a, b APIKey) int {
+		if cmp := b.CreatedAt.Compare(a.CreatedAt); cmp != 0 {
+			return cmp
+		}
+		if a.ID > b.ID {
+			return -1
+		}
+		if a.ID < b.ID {
+			return 1
+		}
+		return 0
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) CreateAPIKey(_ context.Context, key APIKey) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.apiKeys[key.ID] = cloneAPIKey(key)
+	return nil
+}
+
+func (m *MemoryStore) RevokeAPIKey(_ context.Context, keyID string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.apiKeys[keyID]
+	if !ok {
+		return ErrAPIKeyNotFound
+	}
+	if k.RevokedAt == nil {
+		t := now
+		k.RevokedAt = &t
 		m.apiKeys[keyID] = k
 	}
 	return nil

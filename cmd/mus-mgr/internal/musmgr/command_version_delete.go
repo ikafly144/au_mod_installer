@@ -14,19 +14,17 @@ func (f *commandFactory) newVersionDeleteCommand() *cli.Command {
 		ArgsUsage:     "<mod-id> <version-id>",
 		ShellComplete: f.makeShellComplete(f.modIDCompleter(), f.versionIDCompleter()),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if err := requireDB(cmd); err != nil {
+			if err := requireAPI(cmd); err != nil {
 				return err
 			}
 			if cmd.NArg() < 2 {
 				return fmt.Errorf("mod-id and version-id required")
 			}
-
-			repo, err := f.newRepository()
+			client, err := f.newClient()
 			if err != nil {
 				return err
 			}
-
-			if err := repo.DeleteModVersion(cmd.Args().Get(0), cmd.Args().Get(1)); err != nil {
+			if err := client.deleteVersion(ctx, cmd.Args().Get(0), cmd.Args().Get(1)); err != nil {
 				return err
 			}
 			fmt.Printf("Deleted version %s from mod %s\n", cmd.Args().Get(1), cmd.Args().Get(0))

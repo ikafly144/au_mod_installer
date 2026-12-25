@@ -5,6 +5,8 @@ import (
 	"fmt"
 
 	"github.com/urfave/cli/v3"
+
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 func (f *commandFactory) newModEditCommand() *cli.Command {
@@ -19,58 +21,64 @@ func (f *commandFactory) newModEditCommand() *cli.Command {
 			&cli.StringFlag{Name: "desc", Usage: "Updated mod description"},
 			&cli.StringFlag{Name: "thumbnail-url", Usage: "Updated mod thumbnail URL"},
 			&cli.BoolFlag{Name: "clear-thumbnail", Usage: "Clear thumbnail URL"},
+			&cli.StringFlag{Name: "source-repo", Usage: "Updated source repository"},
+			&cli.BoolFlag{Name: "clear-source-repo", Usage: "Clear source repository"},
 			&cli.StringFlag{Name: "latest-version-id", Usage: "Updated latest version ID"},
 			&cli.BoolFlag{Name: "clear-latest-version", Usage: "Clear latest version ID"},
 		},
 		DisableSliceFlagSeparator: true,
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if err := requireDB(cmd); err != nil {
+			if err := requireAPI(cmd); err != nil {
 				return err
 			}
 			if cmd.NArg() < 1 {
 				return fmt.Errorf("mod-id required")
 			}
-
-			repo, err := f.newRepository()
+			client, err := f.newClient()
 			if err != nil {
 				return err
 			}
-
 			modID := cmd.Args().First()
-			updates := make(map[string]any)
-
+			req := rest.AdminUpdateModRequest{
+				ClearThumbnail:     cmd.Bool("clear-thumbnail"),
+				ClearSourceRepo:    cmd.Bool("clear-source-repo"),
+				ClearLatestVersion: cmd.Bool("clear-latest-version"),
+			}
+			hasUpdate := req.ClearThumbnail || req.ClearSourceRepo || req.ClearLatestVersion
 			if cmd.IsSet("name") {
-				updates["name"] = cmd.String("name")
+				v := cmd.String("name")
+				req.Name = &v
+				hasUpdate = true
 			}
 			if cmd.IsSet("author") {
-				updates["author"] = cmd.String("author")
+				v := cmd.String("author")
+				req.Author = &v
+				hasUpdate = true
 			}
 			if cmd.IsSet("desc") {
-				updates["description"] = cmd.String("desc")
+				v := cmd.String("desc")
+				req.Description = &v
+				hasUpdate = true
 			}
-
-			if cmd.Bool("clear-thumbnail") {
-				updates["thumbnail_uri"] = nil
-			} else if cmd.IsSet("thumbnail-url") {
-				updates["thumbnail_uri"] = cmd.String("thumbnail-url")
+			if !req.ClearThumbnail && cmd.IsSet("thumbnail-url") {
+				v := cmd.String("thumbnail-url")
+				req.ThumbnailURI = &v
+				hasUpdate = true
 			}
-
-			if cmd.Bool("clear-latest-version") {
-				updates["latest_version_id"] = nil
-			} else if cmd.IsSet("latest-version-id") {
-				targetVer := cmd.String("latest-version-id")
-				verDetails, err := repo.GetModVersionDetails(modID, targetVer)
-				if err != nil {
-					return fmt.Errorf("version %s not found for mod %s: %w", targetVer, modID, err)
-				}
-				updates["latest_version_id"] = verDetails.ID
+			if !req.ClearSourceRepo && cmd.IsSet("source-repo") {
+				v := cmd.String("source-repo")
+				req.SourceRepo = &v
+				hasUpdate = true
 			}
-
-			if len(updates) == 0 {
+			if !req.ClearLatestVersion && cmd.IsSet("latest-version-id") {
+				v := cmd.String("latest-version-id")
+				req.LatestVersionID = &v
+				hasUpdate = true
+			}
+			if !hasUpdate {
 				return fmt.Errorf("no update fields provided")
 			}
-
-			if err := repo.UpdateModFields(modID, updates); err != nil {
+			if _, err := client.updateMod(ctx, modID, req); err != nil {
 				return err
 			}
 			fmt.Println("Updated mod:", modID)

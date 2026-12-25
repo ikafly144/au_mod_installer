@@ -1,30 +1,22 @@
 package musmgr
 
-import (
-	"fmt"
-
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-
-	gormrepo "github.com/ikafly144/au_mod_installer/v2/server/repository/gorm"
-)
+import "fmt"
 
 type commandFactory struct {
-	dbURL *string
+	apiURL *string
+	token  *string
 }
 
-func newCommandFactory(dbURL *string) *commandFactory {
-	return &commandFactory{dbURL: dbURL}
+func newCommandFactory(apiURL, token *string) *commandFactory {
+	return &commandFactory{apiURL: apiURL, token: token}
 }
 
-func (f *commandFactory) newRepository() (*gormrepo.GormRepository, error) {
-	if f == nil || f.dbURL == nil || *f.dbURL == "" {
-		return nil, fmt.Errorf("db URL not set")
+func (f *commandFactory) newClient() (*apiClient, error) {
+	if f == nil || f.apiURL == nil || *f.apiURL == "" {
+		return nil, fmt.Errorf("api-url not set (use --api-url or MUS_API_URL)")
 	}
-	db, err := gorm.Open(postgres.Open(*f.dbURL))
-	if err != nil {
-		return nil, err
+	if f.token == nil || *f.token == "" {
+		return nil, fmt.Errorf("token not set (use --token or MUS_API_TOKEN)")
 	}
-
-	return gormrepo.NewGormRepository(db), nil
+	return newAPIClient(*f.apiURL, *f.token)
 }

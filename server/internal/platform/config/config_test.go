@@ -152,3 +152,33 @@ func TestLoad_JWTConfigAndDerivedIPHashSalt(t *testing.T) {
 	_, _, err = Load(Overrides{})
 	assert.Error(t, err)
 }
+
+func TestLoad_AdminAndModVerificationConfig(t *testing.T) {
+	t.Setenv("AUTO_MIGRATE", "")
+	t.Setenv("VERSION_INFO_TTL", "")
+	t.Setenv("JWT_SIGNING_KEY", "")
+	t.Setenv("JWT_ACCESS_TTL", "")
+	t.Setenv("REFRESH_TOKEN_TTL", "")
+	t.Setenv("ADMIN_ADDR", ":8181")
+	t.Setenv("ALLOWED_MOD_HOSTS", " CDN.Example.com , ,mirrors.example.org ")
+	t.Setenv("MAX_MOD_FILE_BYTES", "1048576")
+
+	cfg, _, err := Load(Overrides{AdminAddr: ":9999"})
+	require.NoError(t, err)
+	assert.Equal(t, ":8181", cfg.AdminAddr)
+	assert.Equal(t, []string{"cdn.example.com", "mirrors.example.org"}, cfg.AllowedModHosts)
+	assert.Equal(t, int64(1048576), cfg.MaxModFileBytes)
+
+	// Default max mod file bytes when unset.
+	t.Setenv("MAX_MOD_FILE_BYTES", "")
+	cfg, _, err = Load(Overrides{})
+	require.NoError(t, err)
+	assert.Equal(t, DefaultMaxModFileBytes, cfg.MaxModFileBytes)
+
+	// Invalid / out-of-range MAX_MOD_FILE_BYTES fails.
+	for _, bad := range []string{"0", "-10", "abc", "3000000000"} {
+		t.Setenv("MAX_MOD_FILE_BYTES", bad)
+		_, _, err = Load(Overrides{})
+		assert.Error(t, err, "expected error for MAX_MOD_FILE_BYTES=%q", bad)
+	}
+}

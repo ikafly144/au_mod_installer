@@ -1,36 +1,37 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-# register_mod.sh - Register a new mod from a rule file using mus-mgr
+# register_mod.sh - Register a new mod from a rule file using mus-mgr via the HTTPS Admin API
 
-DB_URL="${DATABASE_URL:-}"
+API_URL="${MUS_API_URL:-}"
+API_TOKEN="${MUS_API_TOKEN:-}"
 RULE_FILE=""
 MOD_NAME=""
 MOD_AUTHOR=""
 MOD_DESC=""
+MOD_THUMBNAIL=""
 BUILD_SOURCE="module"
 BUILD_VERSION="latest"
-
 DRY_RUN=false
 
 usage() {
     echo "Usage: $0 --rule <rule_file> [options]"
     echo ""
     echo "Options:"
-    echo "  --rule <file>    Path to rule file (required)"
-    echo "  --name <name>    Mod name"
-    echo "  --author <name>  Mod author"
-    echo "  --desc <text>    Mod description"
-    echo "  --thumbnail <url> Mod thumbnail URL"
-    echo "  --db <url>       Database connection string"
-    echo "  --dry-run        Print command without executing"
+    echo "  --rule <file>           Path to rule file (required)"
+    echo "  --name <name>           Mod name"
+    echo "  --author <name>         Mod author"
+    echo "  --desc <text>           Mod description"
+    echo "  --thumbnail <url>       Mod thumbnail URL (https)"
+    echo "  --api-url <url>         Admin API base URL (or set MUS_API_URL)"
+    echo "  --token <token>         Admin API PAT (or set MUS_API_TOKEN)"
+    echo "  --dry-run               Print command without executing"
     echo "  --build-source <source> Set build source: 'local' or 'module' (default: module)"
-    echo "  --build-version <ver> Set build version for module source (default: latest)"
-    echo "  --help           Show this help message"
+    echo "  --build-version <ver>   Set build version for module source (default: latest)"
+    echo "  --help                  Show this help message"
     exit 0
 }
 
-# Parse args
 while [[ $# -gt 0 ]]; do
     case $1 in
         --rule)
@@ -53,8 +54,12 @@ while [[ $# -gt 0 ]]; do
             MOD_THUMBNAIL="$2"
             shift 2
             ;;
-        --db)
-            DB_URL="$2"
+        --api-url)
+            API_URL="$2"
+            shift 2
+            ;;
+        --token)
+            API_TOKEN="$2"
             shift 2
             ;;
         --build-source)
@@ -89,30 +94,31 @@ if [ ! -f "$RULE_FILE" ]; then
     exit 1
 fi
 
-# Ensure jq
 if ! command -v jq &> /dev/null; then
     echo "Error: jq is required."
     exit 1
 fi
 
-# Move to project root
+if [ "$DRY_RUN" = false ] && { [ -z "$API_URL" ] || [ -z "$API_TOKEN" ]; }; then
+    echo "Error: MUS_API_URL and MUS_API_TOKEN are required (unless --dry-run is used)."
+    exit 1
+fi
+
 cd "$(dirname "$0")/.." || exit 1
 
-# Check mus-mgr
 if [ ! -f "bin/mus-mgr" ]; then
     echo "Building mus-mgr (Source: $BUILD_SOURCE)..."
     mkdir -p bin
-    
-    if [ "$BUILD_SOURCE" == "module" ]; then
+
+    if [ "$BUILD_SOURCE" = "module" ]; then
         # shellcheck disable=SC2155
         export GOBIN="$(pwd)/bin"
-        go install "github.com/ikafly144/au_mod_installer/cmd/mus-mgr@$BUILD_VERSION"
+        go install "github.com/ikafly144/au_mod_installer/v2/cmd/mus-mgr@$BUILD_VERSION"
     else
         go build -o bin/mus-mgr ./cmd/mus-mgr
     fi
 fi
 
-# Extract mod_id
 MOD_ID=$(jq -r '.mod_id // empty' "$RULE_FILE")
 
 if [ -z "$MOD_ID" ]; then
@@ -122,34 +128,32 @@ fi
 
 echo "Registering Mod ID: $MOD_ID"
 
-# Interactive prompts if missing
 if [ -z "$MOD_THUMBNAIL" ]; then
     MOD_THUMBNAIL=$(jq -r '.thumbnail_url // empty' "$RULE_FILE")
 fi
 
 if [ -z "$MOD_NAME" ]; then
-    read -p "Enter Mod Name [$MOD_ID]: " input
+    read -r -p "Enter Mod Name [$MOD_ID]: " input
     MOD_NAME="${input:-$MOD_ID}"
 fi
 
 if [ -z "$MOD_AUTHOR" ]; then
-    # Try to guess author from github_repo if available
     GH_REPO=$(jq -r '.github_repo // empty' "$RULE_FILE")
     DEFAULT_AUTHOR=""
     if [ -n "$GH_REPO" ]; then
         DEFAULT_AUTHOR=$(echo "$GH_REPO" | cut -d'/' -f1)
     fi
-    
+
     prompt="Enter Mod Author"
     if [ -n "$DEFAULT_AUTHOR" ]; then
         prompt="$prompt [$DEFAULT_AUTHOR]"
     fi
-    read -p "$prompt: " input
+    read -r -p "$prompt: " input
     MOD_AUTHOR="${input:-$DEFAULT_AUTHOR}"
 fi
 
 if [ -z "$MOD_DESC" ]; then
-    read -p "Enter Mod Description (optional): " input
+    read -r -p "Enter Mod Description (optional): " input
     MOD_DESC="$input"
 fi
 
@@ -158,13 +162,14 @@ if [ -z "$MOD_AUTHOR" ]; then
     exit 1
 fi
 
-# Construct command
-CMD=(./bin/mus-mgr)
-if [ -n "$DB_URL" ]; then
-    CMD+=(--db "$DB_URL")
+if [ -n "$API_URL" ]; then
+    export MUS_API_URL="$API_URL"
+fi
+if [ -n "$API_TOKEN" ]; then
+    export MUS_API_TOKEN="$API_TOKEN"
 fi
 
-CMD+=(mod add --id "$MOD_ID" --name "$MOD_NAME" --author "$MOD_AUTHOR")
+CMD=(./bin/mus-mgr mod add --id "$MOD_ID" --name "$MOD_NAME" --author "$MOD_AUTHOR")
 
 if [ -n "$MOD_DESC" ]; then
     CMD+=(--desc "$MOD_DESC")

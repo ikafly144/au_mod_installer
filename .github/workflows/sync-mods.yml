@@ -1,0 +1,78 @@
+name: sync-mods
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      rule:
+        description: Optional rule filename under rules/ (e.g. nebula.rule.json)
+        required: false
+        type: string
+      dry_run:
+        description: Run in dry-run mode without registering versions
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-mods
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Mod Releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+
+      - name: Build sync tools
+        run: |
+          mkdir -p bin
+          go build -o bin/fetch-gh-release ./cmd/fetch-gh-release
+          go build -o bin/mus-mgr ./cmd/mus-mgr
+
+      - name: Run mod synchronization
+        env:
+          MUS_API_URL: ${{ secrets.MUS_API_URL }}
+          MUS_API_TOKEN: ${{ secrets.MUS_API_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_RULE: ${{ inputs.rule }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(update --no-build)
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ -n "${INPUT_RULE:-}" ]; then
+            case "$INPUT_RULE" in
+              */*|*..*|*\\*)
+                echo "Error: invalid rule filename: $INPUT_RULE" >&2
+                exit 1
+                ;;
+            esac
+            rule_path="rules/$INPUT_RULE"
+            if [ ! -f "$rule_path" ]; then
+              echo "Error: rule file not found: $rule_path" >&2
+              exit 1
+            fi
+            args+=(--rule "$rule_path")
+          fi
+          if [ "${INPUT_DRY_RUN:-false}" != "true" ] && { [ -z "$MUS_API_URL" ] || [ -z "$MUS_API_TOKEN" ]; }; then
+            echo "Error: MUS_API_URL and MUS_API_TOKEN secrets are required for non-dry-run execution." >&2
+            exit 1
+          fi
+          bash scripts/fetch_update.sh "${args[@]}"

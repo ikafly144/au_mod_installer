@@ -13,6 +13,9 @@ const (
 	ErrorCodeTokenReuseDetected   = "token_reuse_detected"
 	ErrorCodeFeatureNotEnabled    = "feature_not_enabled"
 	ErrorCodeVCCapacityReached    = "vc_capacity_reached"
+	ErrorCodeNotFound             = "not_found"
+	ErrorCodeConflict             = "conflict"
+	ErrorCodeInvalidRequest       = "invalid_request"
 
 	FlagProximityVoiceHostEnabled      = "proximity_voice.host_enabled"
 	FlagProximityVoiceGuestJoinEnabled = "proximity_voice.guest_join_enabled"

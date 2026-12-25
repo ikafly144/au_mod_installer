@@ -8,7 +8,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	"github.com/ikafly144/au_mod_installer/v2/server/model"
+	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 )
 
 // PositionalCompleter provides completion candidates for a positional argument index.
@@ -161,10 +161,10 @@ func (f *commandFactory) completeFlagValue(ctx context.Context, cmd *cli.Command
 		return f.getModIDs(valPrefix)
 	case "target_platform", "target-platform":
 		platforms := []string{
-			string(model.TargetPlatformAny),
-			string(model.TargetPlatformX64),
-			string(model.TargetPlatformX86),
-			string(model.TargetPlatformAArch64),
+			string(restmodel.TargetPlatformAny),
+			string(restmodel.TargetPlatformX64),
+			string(restmodel.TargetPlatformX86),
+			string(restmodel.TargetPlatformAArch64),
 		}
 		var matches []string
 		for _, p := range platforms {
@@ -175,9 +175,9 @@ func (f *commandFactory) completeFlagValue(ctx context.Context, cmd *cli.Command
 		return matches
 	case "type":
 		types := []string{
-			string(model.FileTypeArchive),
-			string(model.FileTypePluginDll),
-			string(model.FileTypeBinary),
+			string(restmodel.ContentTypeArchive),
+			string(restmodel.ContentTypePluginDll),
+			string(restmodel.ContentTypeBinary),
 		}
 		var matches []string
 		for _, t := range types {
@@ -236,36 +236,36 @@ func (f *commandFactory) isExistingMod(modID string) bool {
 }
 
 func (f *commandFactory) getModIDs(prefix string) []string {
-	repo, err := f.newRepository()
+	client, err := f.newClient()
 	if err != nil {
 		return nil
 	}
-	ids, _, err := repo.GetModIds("", 500)
+	resp, err := client.listMods(context.Background(), "", 100)
 	if err != nil {
 		return nil
 	}
 	var res []string
-	for _, id := range ids {
-		if prefix == "" || strings.HasPrefix(id, prefix) {
-			res = append(res, id)
+	for _, mod := range resp.Mods {
+		if prefix == "" || strings.HasPrefix(mod.ID, prefix) {
+			res = append(res, mod.ID)
 		}
 	}
 	return res
 }
 
 func (f *commandFactory) getVersionIDs(modID, prefix string) []string {
-	repo, err := f.newRepository()
+	client, err := f.newClient()
 	if err != nil {
 		return nil
 	}
-	ids, err := repo.GetModVersionIds(modID)
+	resp, err := client.listVersions(context.Background(), modID)
 	if err != nil {
 		return nil
 	}
 	var res []string
-	for _, id := range ids {
-		if prefix == "" || strings.HasPrefix(id, prefix) {
-			res = append(res, id)
+	for _, v := range resp.Versions {
+		if prefix == "" || strings.HasPrefix(v.VersionID, prefix) {
+			res = append(res, v.VersionID)
 		}
 	}
 	return res

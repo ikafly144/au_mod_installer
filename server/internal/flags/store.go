@@ -19,8 +19,11 @@ type Store interface {
 	ListFlags(ctx context.Context) ([]FeatureFlag, error)
 	GetFlag(ctx context.Context, key string) (*FeatureFlag, error)
 	UpsertFlag(ctx context.Context, flag FeatureFlag) error
+	DeleteFlag(ctx context.Context, key string) error
 	ListAccountOverrides(ctx context.Context, accountID string) ([]Override, error)
+	ListFlagOverrides(ctx context.Context, flagKey string) ([]Override, error)
 	UpsertOverride(ctx context.Context, ov Override) error
+	DeleteOverride(ctx context.Context, flagKey, overrideID string) error
 }
 
 // SQLStore is a PostgreSQL-backed feature flags Store.
@@ -145,6 +148,69 @@ func (s *SQLStore) UpsertFlag(ctx context.Context, flag FeatureFlag) error {
 			updated_at = EXCLUDED.updated_at
 	`, flag.Key, flag.Enabled, flag.Salt, flag.DefaultVariant, variantsRaw, rulesRaw, updatedAt)
 	return err
+}
+
+func (s *SQLStore) DeleteFlag(ctx context.Context, key string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("flags store database not initialized")
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM feature_flags WHERE key = $1`, key)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return ErrFlagNotFound
+	}
+	return nil
+}
+
+func (s *SQLStore) ListFlagOverrides(ctx context.Context, flagKey string) ([]Override, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("flags store database not initialized")
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, flag_key, target_type, target_id, variant, expires_at, reason, created_at
+		FROM feature_flag_overrides
+		WHERE flag_key = $1
+		ORDER BY created_at DESC, id DESC
+	`, flagKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	overrides := make([]Override, 0)
+	for rows.Next() {
+		var (
+			ov        Override
+			expiresAt sql.NullTime
+		)
+		if err := rows.Scan(&ov.ID, &ov.FlagKey, &ov.TargetType, &ov.TargetID, &ov.Variant, &expiresAt, &ov.Reason, &ov.CreatedAt); err != nil {
+			return nil, err
+		}
+		if expiresAt.Valid {
+			t := expiresAt.Time
+			ov.ExpiresAt = &t
+		}
+		overrides = append(overrides, ov)
+	}
+	return overrides, rows.Err()
+}
+
+func (s *SQLStore) DeleteOverride(ctx context.Context, flagKey, overrideID string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("flags store database not initialized")
+	}
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM feature_flag_overrides WHERE flag_key = $1 AND id = $2
+	`, flagKey, overrideID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return ErrOverrideNotFound
+	}
+	return nil
 }
 
 func (s *SQLStore) ListAccountOverrides(ctx context.Context, accountID string) ([]Override, error) {
@@ -319,6 +385,51 @@ func (m *MemoryStore) UpsertFlag(_ context.Context, flag FeatureFlag) error {
 	}
 	m.flags[flag.Key] = cloneFlag(flag)
 	return nil
+}
+
+func (m *MemoryStore) DeleteFlag(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.flags[key]; !ok {
+		return ErrFlagNotFound
+	}
+	delete(m.flags, key)
+	for k, ov := range m.overrides {
+		if ov.FlagKey == key {
+			delete(m.overrides, k)
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListFlagOverrides(_ context.Context, flagKey string) ([]Override, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Override, 0)
+	for _, ov := range m.overrides {
+		if ov.FlagKey == flagKey {
+			out = append(out, cloneOverride(ov))
+		}
+	}
+	slices.SortFunc(out, func(a, b Override) int {
+		if cmp := b.CreatedAt.Compare(a.CreatedAt); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteOverride(_ context.Context, flagKey, overrideID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, ov := range m.overrides {
+		if ov.FlagKey == flagKey && ov.ID == overrideID {
+			delete(m.overrides, k)
+			return nil
+		}
+	}
+	return ErrOverrideNotFound
 }
 
 func (m *MemoryStore) ListAccountOverrides(_ context.Context, accountID string) ([]Override, error) {

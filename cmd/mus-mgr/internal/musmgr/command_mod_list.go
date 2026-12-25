@@ -13,23 +13,18 @@ func (f *commandFactory) newModListCommand() *cli.Command {
 		Usage:         "List mods",
 		ShellComplete: f.makeShellComplete(),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if err := requireDB(cmd); err != nil {
+			if err := requireAPI(cmd); err != nil {
 				return err
 			}
-			repo, err := f.newRepository()
+			client, err := f.newClient()
 			if err != nil {
 				return err
 			}
-
-			ids, _, err := repo.GetModIds("", 100)
+			resp, err := client.listMods(ctx, "", 100)
 			if err != nil {
 				return err
 			}
-			for _, id := range ids {
-				mod, err := repo.GetModDetails(id)
-				if err != nil {
-					continue
-				}
+			for _, mod := range resp.Mods {
 				fmt.Printf("%s\t%s\t%s\n", mod.ID, mod.Name, mod.Author)
 			}
 			return nil

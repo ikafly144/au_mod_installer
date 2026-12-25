@@ -1,37 +1,31 @@
 package musmgr
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
 	"golang.org/x/mod/semver"
 
-	"github.com/ikafly144/au_mod_installer/v2/server/model"
+	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 )
 
 func parseFileFlag(val string) *parsedFile {
 	pf := &parsedFile{
-		Type:           string(model.FileTypeArchive),
-		TargetPlatform: string(model.TargetPlatformAny),
+		Type:           string(restmodel.ContentTypeArchive),
+		TargetPlatform: string(restmodel.TargetPlatformAny),
 	}
 
 	if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
-		if !strings.Contains(val, "type=") && !strings.Contains(val, "path=") && !strings.Contains(val, "url=") {
+		if !strings.Contains(val, "type=") && !strings.Contains(val, "url=") && !strings.Contains(val, "sha256=") {
 			pf.URLs = append(pf.URLs, val)
 			return pf
 		}
 	}
 
 	if !strings.Contains(val, "=") {
-		pf.Path = val
+		pf.URLs = append(pf.URLs, val)
 		return pf
 	}
 
@@ -41,22 +35,24 @@ func parseFileFlag(val string) *parsedFile {
 			kStr := strings.TrimSpace(kv[0])
 			vStr := strings.TrimSpace(kv[1])
 			switch kStr {
-			case "path":
-				pf.Path = vStr
+			case "filename", "name":
+				pf.Filename = vStr
 			case "type":
 				pf.Type = vStr
 			case "url":
-				pf.URLs = append(pf.URLs, strings.Split(vStr, "|")...)
+				for u := range strings.SplitSeq(vStr, "|") {
+					if trimmed := strings.TrimSpace(u); trimmed != "" {
+						pf.URLs = append(pf.URLs, trimmed)
+					}
+				}
 			case "extract_path":
 				pf.ExtractPath = &vStr
 			case "target_platform":
 				pf.TargetPlatform = vStr
+			case "sha256", "expected_sha256":
+				pf.ExpectedSHA256 = vStr
 			}
 		}
-	}
-
-	if pf.Path == "" && len(pf.URLs) == 0 {
-		pf.Path = val
 	}
 
 	return pf
@@ -121,14 +117,14 @@ func nextVersionID(existingIDs []string) string {
 	return fmt.Sprintf("%d.%d.%d", major, minor, patch+1)
 }
 
-func parseDependencies(rawDeps []string) []model.ModVersionDependency {
-	var deps []model.ModVersionDependency
+func parseDependencies(rawDeps []string) []restmodel.ModVersionDependency {
+	var deps []restmodel.ModVersionDependency
 	for _, d := range rawDeps {
 		parts := strings.SplitN(d, ":", 3)
 		if len(parts) < 2 {
 			continue
 		}
-		depType := model.DependencyTypeRequired
+		depType := restmodel.DependencyTypeRequired
 		versionConstraint := parts[1]
 		if decoded, err := url.PathUnescape(versionConstraint); err == nil {
 			versionConstraint = decoded
@@ -136,66 +132,13 @@ func parseDependencies(rawDeps []string) []model.ModVersionDependency {
 			versionConstraint = decoded
 		}
 		if len(parts) > 2 {
-			depType = model.DependencyType(parts[2])
+			depType = restmodel.DependencyType(parts[2])
 		}
-		deps = append(deps, model.ModVersionDependency{
+		deps = append(deps, restmodel.ModVersionDependency{
 			ModID:          parts[0],
 			VersionID:      versionConstraint,
 			DependencyType: depType,
 		})
 	}
 	return deps
-}
-
-func fileMetadataFromParsedFile(pf *parsedFile) (filename string, size int64, hash string, err error) {
-	hasher := sha256.New()
-
-	if pf.Path != "" {
-		filename = filepath.Base(pf.Path)
-		file, openErr := os.Open(pf.Path)
-		if openErr != nil {
-			return "", 0, "", fmt.Errorf("failed to open file %s: %w", pf.Path, openErr)
-		}
-		defer file.Close()
-
-		stat, statErr := file.Stat()
-		if statErr != nil {
-			return "", 0, "", fmt.Errorf("failed to stat file %s: %w", pf.Path, statErr)
-		}
-		size = stat.Size()
-
-		if _, copyErr := io.Copy(hasher, file); copyErr != nil {
-			return "", 0, "", fmt.Errorf("failed to hash file: %w", copyErr)
-		}
-	} else if len(pf.URLs) > 0 {
-		dlURL := pf.URLs[0]
-		parsedPath := dlURL
-		if strings.Contains(dlURL, "?") {
-			parsedPath = strings.SplitN(dlURL, "?", 2)[0]
-		}
-		filename = filepath.Base(parsedPath)
-		if filename == "" || filename == "/" || filename == "." {
-			filename = "downloaded_file"
-		}
-
-		fmt.Printf("Downloading %s to compute size and hash...\n", dlURL)
-		resp, getErr := http.Get(dlURL)
-		if getErr != nil {
-			return "", 0, "", fmt.Errorf("failed to download url %s: %w", dlURL, getErr)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return "", 0, "", fmt.Errorf("failed to download url %s: status %d", dlURL, resp.StatusCode)
-		}
-
-		var copyErr error
-		size, copyErr = io.Copy(hasher, resp.Body)
-		if copyErr != nil {
-			return "", 0, "", fmt.Errorf("failed to read from url %s: %w", dlURL, copyErr)
-		}
-	} else {
-		return "", 0, "", fmt.Errorf("invalid file specifier: neither path nor url provided")
-	}
-
-	return filename, size, hex.EncodeToString(hasher.Sum(nil)), nil
 }

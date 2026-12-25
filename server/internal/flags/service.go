@@ -223,3 +223,114 @@ func (s *Service) ReleaseActiveVCRoom(ctx context.Context, roomKey string) error
 	}
 	return s.valkey.ZRem(ctx, vcActiveRoomsKey, roomKey)
 }
+
+// ListFlags returns all feature flag definitions directly from the backing store.
+func (s *Service) ListFlags(ctx context.Context) ([]FeatureFlag, error) {
+	return s.store.ListFlags(ctx)
+}
+
+// GetFlag returns a single feature flag definition directly from the backing store.
+func (s *Service) GetFlag(ctx context.Context, key string) (*FeatureFlag, error) {
+	return s.store.GetFlag(ctx, key)
+}
+
+// UpsertFlag validates, persists, and immediately invalidates the Valkey cache for flag.
+func (s *Service) UpsertFlag(ctx context.Context, flag FeatureFlag) (*FeatureFlag, error) {
+	flag.Key = strings.TrimSpace(flag.Key)
+	flag.Salt = strings.TrimSpace(flag.Salt)
+	flag.DefaultVariant = strings.TrimSpace(flag.DefaultVariant)
+	if flag.Key == "" || flag.DefaultVariant == "" || len(flag.Variants) == 0 {
+		return nil, ErrInvalidFlag
+	}
+	if _, ok := flag.Variants[flag.DefaultVariant]; !ok {
+		return nil, fmt.Errorf("%w: default_variant %q not found in variants", ErrInvalidFlag, flag.DefaultVariant)
+	}
+	for _, r := range flag.Rules {
+		if r.RolloutBPS < 0 || r.RolloutBPS > 10000 {
+			return nil, fmt.Errorf("%w: rollout_bps must be between 0 and 10000", ErrInvalidFlag)
+		}
+		if len(r.VariantWeights) > 0 {
+			total := 0
+			for vk, w := range r.VariantWeights {
+				if _, ok := flag.Variants[vk]; !ok {
+					return nil, fmt.Errorf("%w: rule variant %q not found in variants", ErrInvalidFlag, vk)
+				}
+				if w < 0 {
+					return nil, fmt.Errorf("%w: variant weight cannot be negative", ErrInvalidFlag)
+				}
+				total += w
+			}
+			if total > 10000 {
+				return nil, fmt.Errorf("%w: variant_weights sum cannot exceed 10000", ErrInvalidFlag)
+			}
+		} else if r.Variant != "" {
+			if _, ok := flag.Variants[r.Variant]; !ok {
+				return nil, fmt.Errorf("%w: rule variant %q not found in variants", ErrInvalidFlag, r.Variant)
+			}
+		}
+	}
+	if flag.Salt == "" {
+		flag.Salt = flag.Key + "-v1"
+	}
+	flag.UpdatedAt = s.now().UTC()
+	if err := s.store.UpsertFlag(ctx, flag); err != nil {
+		return nil, err
+	}
+	if err := s.InvalidateDefinitionsCache(ctx); err != nil {
+		slog.WarnContext(ctx, "Failed to invalidate feature flags cache after upsert", "flag_key", flag.Key, "error", err)
+	}
+	return s.store.GetFlag(ctx, flag.Key)
+}
+
+// DeleteFlag removes a feature flag and invalidates the Valkey cache.
+func (s *Service) DeleteFlag(ctx context.Context, key string) error {
+	if err := s.store.DeleteFlag(ctx, key); err != nil {
+		return err
+	}
+	if err := s.InvalidateDefinitionsCache(ctx); err != nil {
+		slog.WarnContext(ctx, "Failed to invalidate feature flags cache after delete", "flag_key", key, "error", err)
+	}
+	return nil
+}
+
+// ListFlagOverrides returns all overrides configured for flagKey.
+func (s *Service) ListFlagOverrides(ctx context.Context, flagKey string) ([]Override, error) {
+	if _, err := s.store.GetFlag(ctx, flagKey); err != nil {
+		return nil, err
+	}
+	return s.store.ListFlagOverrides(ctx, flagKey)
+}
+
+// UpsertOverride validates and stores a target override for an existing flag.
+func (s *Service) UpsertOverride(ctx context.Context, ov Override) (*Override, error) {
+	flag, err := s.store.GetFlag(ctx, ov.FlagKey)
+	if err != nil {
+		return nil, err
+	}
+	if ov.TargetType != TargetTypeAccountID || strings.TrimSpace(ov.TargetID) == "" {
+		return nil, fmt.Errorf("%w: target_type must be account_id and target_id is required", ErrInvalidFlag)
+	}
+	if _, ok := flag.Variants[ov.Variant]; !ok {
+		return nil, fmt.Errorf("%w: override variant %q not found in flag variants", ErrInvalidFlag, ov.Variant)
+	}
+	ov.TargetID = strings.TrimSpace(ov.TargetID)
+	ov.CreatedAt = s.now().UTC()
+	if err := s.store.UpsertOverride(ctx, ov); err != nil {
+		return nil, err
+	}
+	overrides, err := s.store.ListFlagOverrides(ctx, ov.FlagKey)
+	if err != nil {
+		return nil, err
+	}
+	for i := range overrides {
+		if overrides[i].TargetType == ov.TargetType && overrides[i].TargetID == ov.TargetID {
+			return &overrides[i], nil
+		}
+	}
+	return &ov, nil
+}
+
+// DeleteOverride removes a specific override belonging to flagKey.
+func (s *Service) DeleteOverride(ctx context.Context, flagKey, overrideID string) error {
+	return s.store.DeleteOverride(ctx, flagKey, overrideID)
+}

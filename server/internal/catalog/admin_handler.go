@@ -1,0 +1,670 @@
+package catalog
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
+	"github.com/ikafly144/au_mod_installer/v2/server/model"
+	"github.com/ikafly144/au_mod_installer/v2/server/repository"
+)
+
+const (
+	maxAdminJSONBytes   = 1 << 20 // 1 MiB
+	maxDownloadsPerFile = 5
+	maxFilesPerVersion  = 32
+)
+
+func toAdminMod(m model.ModDetails) rest.AdminMod {
+	status := m.Status
+	if status == "" {
+		status = model.StatusPublished
+	}
+	return rest.AdminMod{
+		ID:              m.ID,
+		Name:            m.Name,
+		Description:     m.Description,
+		Author:          m.Author,
+		ThumbnailURI:    m.ThumbnailURI,
+		LatestVersionID: m.LatestVersionExternal,
+		Status:          status,
+		SourceRepo:      m.SourceRepo,
+		CreatedAt:       m.CreatedAt,
+		UpdatedAt:       m.UpdatedAt,
+	}
+}
+
+func toAdminModVersion(v model.ModVersionDetails) rest.AdminModVersion {
+	status := v.Status
+	if status == "" {
+		status = model.StatusPublished
+	}
+	files := make([]restmodel.ModVersionFile, len(v.Files))
+	for i, f := range v.Files {
+		extractPath := ""
+		if f.ExtractPath != nil {
+			extractPath = *f.ExtractPath
+		}
+		files[i] = restmodel.ModVersionFile{
+			ID:             f.ID,
+			Filename:       f.Filename,
+			ContentType:    restmodel.ContentType(f.ContentType),
+			Size:           f.Size,
+			ExtractPath:    extractPath,
+			TargetPlatform: restmodel.TargetPlatform(f.TargetPlatform),
+			Hashes:         map[string]string(f.Hashes),
+			Downloads:      []string(f.Downloads),
+			CreatedAt:      f.CreatedAt,
+		}
+	}
+	deps := make([]restmodel.ModVersionDependency, len(v.Dependencies))
+	for i, d := range v.Dependencies {
+		deps[i] = restmodel.ModVersionDependency{
+			ModID:          d.ModID,
+			VersionID:      d.VersionID,
+			DependencyType: restmodel.DependencyType(d.DependencyType),
+		}
+	}
+	return rest.AdminModVersion{
+		ID:                   v.ID,
+		VersionID:            v.VersionID,
+		ModID:                v.ModID,
+		Status:               status,
+		YankedAt:             v.YankedAt,
+		PublishedByAccountID: v.PublishedByAccountID,
+		Files:                files,
+		Dependencies:         deps,
+		Features:             map[string]any(v.Features),
+		CreatedAt:            v.CreatedAt,
+		UpdatedAt:            v.UpdatedAt,
+	}
+}
+
+func checkModScope(ctx *gin.Context, modID string) (*auth.Principal, bool) {
+	p, ok := auth.PrincipalFromContext(ctx)
+	if !ok {
+		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+		return nil, false
+	}
+	if p.ModIDScope != nil && *p.ModIDScope != "" && *p.ModIDScope != modID {
+		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "api key is not scoped to this mod")
+		return nil, false
+	}
+	return p, true
+}
+
+func recordAudit(ctx *gin.Context, store audit.Store, p *auth.Principal, ipHashSalt, action, targetType, targetID string, diff map[string]any) {
+	if store == nil {
+		return
+	}
+	actorType := "system"
+	var actorID *string
+	if p != nil {
+		actorType = p.AuthType
+		id := p.AccountID
+		actorID = &id
+	}
+	if err := store.Record(ctx.Request.Context(), audit.Entry{
+		ActorAccountID: actorID,
+		ActorType:      actorType,
+		Action:         action,
+		TargetType:     targetType,
+		TargetID:       targetID,
+		Diff:           diff,
+		IPHash:         httputil.HashIP(ctx.ClientIP(), ipHashSalt),
+	}); err != nil {
+		slog.WarnContext(ctx.Request.Context(), "Failed to record audit log", "action", action, "target_id", targetID, "error", err)
+	}
+}
+
+func writeRepoError(ctx *gin.Context, err error, notFoundMsg, conflictMsg, fallbackMsg string) {
+	switch {
+	case errors.Is(err, repository.ErrNotFound):
+		httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, notFoundMsg)
+	case errors.Is(err, repository.ErrConflict):
+		httputil.WriteError(ctx, http.StatusConflict, rest.ErrorCodeConflict, conflictMsg)
+	default:
+		slog.ErrorContext(ctx.Request.Context(), fallbackMsg, "error", err)
+		httputil.WriteError(ctx, http.StatusInternalServerError, "", fallbackMsg)
+	}
+}
+
+func writeVerifierError(ctx *gin.Context, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidURL),
+		errors.Is(err, ErrDisallowedHost),
+		errors.Is(err, ErrBlockedAddress),
+		errors.Is(err, ErrTooManyRedirect),
+		errors.Is(err, ErrFileTooLarge),
+		errors.Is(err, ErrSHA256Mismatch),
+		errors.Is(err, ErrInvalidSHA256):
+		httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, err.Error())
+	default:
+		httputil.WriteError(ctx, http.StatusBadGateway, rest.ErrorCodeInvalidRequest, err.Error())
+	}
+}
+
+func isValidContentType(ct restmodel.ContentType) bool {
+	switch ct {
+	case restmodel.ContentTypeArchive, restmodel.ContentTypePluginDll, restmodel.ContentTypeBinary:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidTargetPlatform(tp restmodel.TargetPlatform) bool {
+	switch tp {
+	case "", restmodel.TargetPlatformAny, restmodel.TargetPlatformX64, restmodel.TargetPlatformX86, restmodel.TargetPlatformAArch64:
+		return true
+	default:
+		return false
+	}
+}
+
+// RegisterAdminRoutes mounts Admin Plane catalog endpoints under admin (which must already require authentication).
+func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVerifier, auditStore audit.Store, ipHashSalt string) {
+	admin.GET("/mods", auth.RequireScope("mods:read"), func(ctx *gin.Context) {
+		p, ok := auth.PrincipalFromContext(ctx)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+			return
+		}
+		after := strings.TrimSpace(ctx.Query("after"))
+		limit := 50
+		if raw := strings.TrimSpace(ctx.Query("limit")); raw != "" {
+			var parsed int
+			if _, err := parsePositiveInt(raw, &parsed); err != nil || parsed < 1 || parsed > 100 {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid limit parameter")
+				return
+			}
+			limit = parsed
+		}
+		if p.ModIDScope != nil && *p.ModIDScope != "" {
+			mod, err := svc.GetModDetails(*p.ModIDScope)
+			if err != nil {
+				if errors.Is(err, repository.ErrNotFound) {
+					ctx.JSON(http.StatusOK, rest.AdminModListResponse{Mods: []rest.AdminMod{}})
+					return
+				}
+				writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to list mods")
+				return
+			}
+			ctx.JSON(http.StatusOK, rest.AdminModListResponse{Mods: []rest.AdminMod{toAdminMod(*mod)}})
+			return
+		}
+
+		mods, nextID, err := svc.ListMods(after, limit)
+		if err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to list mods")
+			return
+		}
+		out := make([]rest.AdminMod, len(mods))
+		for i, m := range mods {
+			out[i] = toAdminMod(m)
+		}
+		ctx.JSON(http.StatusOK, rest.AdminModListResponse{Mods: out, NextID: nextID})
+	})
+
+	admin.POST("/mods", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+		p, ok := auth.PrincipalFromContext(ctx)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+			return
+		}
+		var req rest.AdminCreateModRequest
+		if !httputil.ReadJSONLimited(ctx, maxAdminJSONBytes, &req) {
+			return
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.Name = strings.TrimSpace(req.Name)
+		req.Author = strings.TrimSpace(req.Author)
+		if req.Name == "" || req.Author == "" {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "name and author are required")
+			return
+		}
+		if req.ID == "" {
+			req.ID = uuid.NewV7().String()
+		}
+		if p.ModIDScope != nil && *p.ModIDScope != "" && *p.ModIDScope != req.ID {
+			httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "api key is not scoped to this mod")
+			return
+		}
+		if req.ThumbnailURI != nil && strings.TrimSpace(*req.ThumbnailURI) != "" {
+			trimmed := strings.TrimSpace(*req.ThumbnailURI)
+			if verifier != nil {
+				if err := verifier.ValidateThumbnailURL(trimmed); err != nil {
+					writeVerifierError(ctx, err)
+					return
+				}
+			}
+			req.ThumbnailURI = &trimmed
+		} else {
+			req.ThumbnailURI = nil
+		}
+
+		mod := &model.ModDetails{
+			ID:           req.ID,
+			Name:         req.Name,
+			Description:  req.Description,
+			Author:       req.Author,
+			ThumbnailURI: req.ThumbnailURI,
+			SourceRepo:   req.SourceRepo,
+			Status:       model.StatusPublished,
+		}
+		if _, err := svc.CreateMod(mod); err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod already exists", "failed to create mod")
+			return
+		}
+		recordAudit(ctx, auditStore, p, ipHashSalt, "mod.create", "mod", mod.ID, map[string]any{
+			"name":   mod.Name,
+			"author": mod.Author,
+		})
+		ctx.JSON(http.StatusCreated, toAdminMod(*mod))
+	})
+
+	admin.GET("/mods/:mod_id", auth.RequireScope("mods:read"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		if _, ok := checkModScope(ctx, modID); !ok {
+			return
+		}
+		mod, err := svc.GetModDetails(modID)
+		if err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to get mod")
+			return
+		}
+		ctx.JSON(http.StatusOK, toAdminMod(*mod))
+	})
+
+	admin.PATCH("/mods/:mod_id", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		p, ok := checkModScope(ctx, modID)
+		if !ok {
+			return
+		}
+		var req rest.AdminUpdateModRequest
+		if !httputil.ReadJSONLimited(ctx, maxAdminJSONBytes, &req) {
+			return
+		}
+		updates := make(map[string]any)
+		if req.Name != nil {
+			name := strings.TrimSpace(*req.Name)
+			if name == "" {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "name cannot be empty")
+				return
+			}
+			updates["name"] = name
+		}
+		if req.Author != nil {
+			author := strings.TrimSpace(*req.Author)
+			if author == "" {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "author cannot be empty")
+				return
+			}
+			updates["author"] = author
+		}
+		if req.Description != nil {
+			updates["description"] = *req.Description
+		}
+		if req.ClearThumbnail {
+			updates["thumbnail_uri"] = nil
+		} else if req.ThumbnailURI != nil {
+			trimmed := strings.TrimSpace(*req.ThumbnailURI)
+			if verifier != nil && trimmed != "" {
+				if err := verifier.ValidateThumbnailURL(trimmed); err != nil {
+					writeVerifierError(ctx, err)
+					return
+				}
+			}
+			updates["thumbnail_uri"] = trimmed
+		}
+		if req.ClearSourceRepo {
+			updates["source_repo"] = nil
+		} else if req.SourceRepo != nil {
+			updates["source_repo"] = strings.TrimSpace(*req.SourceRepo)
+		}
+		if req.ClearLatestVersion {
+			updates["latest_version_id"] = nil
+		} else if req.LatestVersionID != nil {
+			ver, err := svc.GetModVersionDetails(modID, strings.TrimSpace(*req.LatestVersionID))
+			if err != nil {
+				writeRepoError(ctx, err, "version not found", "version conflict", "failed to resolve latest version")
+				return
+			}
+			if ver.Status == model.StatusYanked {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "cannot set a yanked version as latest")
+				return
+			}
+			updates["latest_version_id"] = ver.ID
+		}
+		if len(updates) == 0 {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "no update fields provided")
+			return
+		}
+		if err := svc.UpdateModFields(modID, updates); err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to update mod")
+			return
+		}
+		recordAudit(ctx, auditStore, p, ipHashSalt, "mod.update", "mod", modID, updates)
+		mod, err := svc.GetModDetails(modID)
+		if err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to reload mod")
+			return
+		}
+		ctx.JSON(http.StatusOK, toAdminMod(*mod))
+	})
+
+	admin.DELETE("/mods/:mod_id", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		p, ok := checkModScope(ctx, modID)
+		if !ok {
+			return
+		}
+		if err := svc.DeleteMod(modID); err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to delete mod")
+			return
+		}
+		recordAudit(ctx, auditStore, p, ipHashSalt, "mod.delete", "mod", modID, nil)
+		ctx.Status(http.StatusNoContent)
+	})
+
+	admin.GET("/mods/:mod_id/versions", auth.RequireScope("mods:read"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		if _, ok := checkModScope(ctx, modID); !ok {
+			return
+		}
+		versions, err := svc.GetModVersionsAdmin(modID)
+		if err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to list versions")
+			return
+		}
+		out := make([]rest.AdminModVersion, len(versions))
+		for i, v := range versions {
+			out[i] = toAdminModVersion(v)
+		}
+		ctx.JSON(http.StatusOK, rest.AdminModVersionListResponse{Versions: out})
+	})
+
+	admin.POST("/mods/:mod_id/versions", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		p, ok := checkModScope(ctx, modID)
+		if !ok {
+			return
+		}
+		var req rest.AdminCreateModVersionRequest
+		if !httputil.ReadJSONLimited(ctx, maxAdminJSONBytes, &req) {
+			return
+		}
+		req.VersionID = strings.TrimSpace(req.VersionID)
+		if req.VersionID == "" {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "version_id is required")
+			return
+		}
+		if len(req.Files) > maxFilesPerVersion {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "too many files in version")
+			return
+		}
+		if verifier == nil && len(req.Files) > 0 {
+			httputil.WriteError(ctx, http.StatusInternalServerError, "", "external file verifier not configured")
+			return
+		}
+
+		// Verify mod exists before downloading external files.
+		if _, err := svc.GetModDetails(modID); err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to load mod")
+			return
+		}
+
+		verID := uuid.NewV7().String()
+		publisherID := p.AccountID
+		verFiles := make([]model.ModVersionFile, 0, len(req.Files))
+		for _, f := range req.Files {
+			if !isValidContentType(f.ContentType) {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid content_type")
+				return
+			}
+			if !isValidTargetPlatform(f.TargetPlatform) {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid target_platform")
+				return
+			}
+			if len(f.Downloads) == 0 || len(f.Downloads) > maxDownloadsPerFile {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "downloads must contain between 1 and 5 urls")
+				return
+			}
+
+			var (
+				verifiedSHA  string
+				verifiedSize int64
+				verifiedName string
+				cleanURLs    []string
+			)
+			for idx, rawURL := range f.Downloads {
+				expected := f.ExpectedSHA256
+				if idx > 0 {
+					expected = verifiedSHA
+				}
+				vf, err := verifier.VerifyExternalFile(ctx.Request.Context(), rawURL, expected)
+				if err != nil {
+					writeVerifierError(ctx, err)
+					return
+				}
+				if idx == 0 {
+					verifiedSHA = vf.SHA256
+					verifiedSize = vf.Size
+					verifiedName = vf.Filename
+				} else if vf.Size != verifiedSize || vf.SHA256 != verifiedSHA {
+					httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "mirror download urls do not match in size or sha256")
+					return
+				}
+				cleanURLs = append(cleanURLs, vf.URL)
+			}
+
+			filename := strings.TrimSpace(f.Filename)
+			if filename == "" {
+				filename = verifiedName
+			}
+			tp := f.TargetPlatform
+			if tp == "" {
+				tp = restmodel.TargetPlatformAny
+			}
+			mID := modID
+			vID := verID
+			verFiles = append(verFiles, model.ModVersionFile{
+				ID:             uuid.NewV7().String(),
+				ModID:          &mID,
+				VersionID:      &vID,
+				Filename:       filename,
+				ContentType:    model.FileType(f.ContentType),
+				Size:           verifiedSize,
+				ExtractPath:    f.ExtractPath,
+				TargetPlatform: model.TargetPlatform(tp),
+				Hashes:         model.StringMap{"sha256": verifiedSHA},
+				Downloads:      model.StringArray(cleanURLs),
+			})
+		}
+
+		deps := make(model.DependencyArray, len(req.Dependencies))
+		for i, d := range req.Dependencies {
+			deps[i] = model.ModVersionDependency{
+				ModID:          d.ModID,
+				VersionID:      d.VersionID,
+				DependencyType: model.DependencyType(d.DependencyType),
+			}
+		}
+
+		var pubPtr *string
+		if publisherID != "" {
+			pubPtr = &publisherID
+		}
+		ver := &model.ModVersionDetails{
+			ID:                   verID,
+			VersionID:            req.VersionID,
+			ModID:                modID,
+			Status:               model.StatusPublished,
+			PublishedByAccountID: pubPtr,
+			Files:                verFiles,
+			Dependencies:         deps,
+			Features:             model.Features(req.Features),
+		}
+		if _, err := svc.CreateModVersionWithLatest(modID, ver, req.SetLatest); err != nil {
+			writeRepoError(ctx, err, "mod not found", "version already exists", "failed to create mod version")
+			return
+		}
+		recordAudit(ctx, auditStore, p, ipHashSalt, "mod_version.create", "mod_version", modID+":"+ver.VersionID, map[string]any{
+			"mod_id":     modID,
+			"version_id": ver.VersionID,
+			"set_latest": req.SetLatest,
+			"file_count": len(ver.Files),
+		})
+		ctx.JSON(http.StatusCreated, toAdminModVersion(*ver))
+	})
+
+	admin.GET("/mods/:mod_id/versions/:version_id", auth.RequireScope("mods:read"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		versionID := ctx.Param("version_id")
+		if _, ok := checkModScope(ctx, modID); !ok {
+			return
+		}
+		ver, err := svc.GetModVersionDetails(modID, versionID)
+		if err != nil {
+			writeRepoError(ctx, err, "version not found", "version conflict", "failed to get version")
+			return
+		}
+		ctx.JSON(http.StatusOK, toAdminModVersion(*ver))
+	})
+
+	admin.PATCH("/mods/:mod_id/versions/:version_id", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		versionID := ctx.Param("version_id")
+		p, ok := checkModScope(ctx, modID)
+		if !ok {
+			return
+		}
+		var req rest.AdminUpdateModVersionRequest
+		if !httputil.ReadJSONLimited(ctx, maxAdminJSONBytes, &req) {
+			return
+		}
+		if req.SetLatest && req.ClearLatestVersion {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "set_latest and clear_latest_version cannot be used together")
+			return
+		}
+		ver, err := svc.GetModVersionDetails(modID, versionID)
+		if err != nil {
+			writeRepoError(ctx, err, "version not found", "version conflict", "failed to get version")
+			return
+		}
+		changed := false
+		diff := map[string]any{"mod_id": modID, "version_id": ver.VersionID}
+		updates := make(map[string]any)
+		if req.Dependencies != nil {
+			deps := make(model.DependencyArray, len(*req.Dependencies))
+			for i, d := range *req.Dependencies {
+				deps[i] = model.ModVersionDependency{
+					ModID:          d.ModID,
+					VersionID:      d.VersionID,
+					DependencyType: model.DependencyType(d.DependencyType),
+				}
+			}
+			updates["dependencies"] = deps
+			diff["dependencies_updated"] = true
+		}
+		if req.Features != nil {
+			updates["features"] = model.Features(*req.Features)
+			diff["features_updated"] = true
+		}
+		if len(updates) > 0 {
+			if err := svc.UpdateModVersionFields(modID, ver.ID, updates); err != nil {
+				writeRepoError(ctx, err, "version not found", "version conflict", "failed to update version")
+				return
+			}
+			changed = true
+		}
+		if req.SetLatest {
+			if ver.Status == model.StatusYanked {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "cannot set a yanked version as latest")
+				return
+			}
+			if err := svc.UpdateModFields(modID, map[string]any{"latest_version_id": ver.ID}); err != nil {
+				writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to set latest version")
+				return
+			}
+			diff["set_latest"] = true
+			changed = true
+		} else if req.ClearLatestVersion {
+			if err := svc.UpdateModFields(modID, map[string]any{"latest_version_id": nil}); err != nil {
+				writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to clear latest version")
+				return
+			}
+			diff["clear_latest_version"] = true
+			changed = true
+		}
+		if !changed {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "no update fields provided")
+			return
+		}
+		recordAudit(ctx, auditStore, p, ipHashSalt, "mod_version.update", "mod_version", modID+":"+ver.VersionID, diff)
+		updated, err := svc.GetModVersionDetails(modID, ver.ID)
+		if err != nil {
+			writeRepoError(ctx, err, "version not found", "version conflict", "failed to reload version")
+			return
+		}
+		ctx.JSON(http.StatusOK, toAdminModVersion(*updated))
+	})
+
+	admin.POST("/mods/:mod_id/versions/:version_id/yank", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		versionID := ctx.Param("version_id")
+		p, ok := checkModScope(ctx, modID)
+		if !ok {
+			return
+		}
+		yanked, err := svc.YankModVersion(modID, versionID, time.Now().UTC())
+		if err != nil {
+			writeRepoError(ctx, err, "version not found", "version conflict", "failed to yank version")
+			return
+		}
+		recordAudit(ctx, auditStore, p, ipHashSalt, "mod_version.yank", "mod_version", modID+":"+yanked.VersionID, map[string]any{
+			"mod_id":     modID,
+			"version_id": yanked.VersionID,
+		})
+		ctx.JSON(http.StatusOK, toAdminModVersion(*yanked))
+	})
+
+	admin.DELETE("/mods/:mod_id/versions/:version_id", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		versionID := ctx.Param("version_id")
+		p, ok := checkModScope(ctx, modID)
+		if !ok {
+			return
+		}
+		if err := svc.DeleteModVersion(modID, versionID); err != nil {
+			writeRepoError(ctx, err, "version not found", "version conflict", "failed to delete version")
+			return
+		}
+		recordAudit(ctx, auditStore, p, ipHashSalt, "mod_version.delete", "mod_version", modID+":"+versionID, nil)
+		ctx.Status(http.StatusNoContent)
+	})
+}
+
+func parsePositiveInt(raw string, out *int) (int, error) {
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < '0' || c > '9' {
+			return 0, errors.New("not a number")
+		}
+		n = n*10 + int(c-'0')
+	}
+	*out = n
+	return n, nil
+}

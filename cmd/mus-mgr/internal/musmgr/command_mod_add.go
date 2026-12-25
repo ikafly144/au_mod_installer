@@ -4,11 +4,9 @@ import (
 	"context"
 	"fmt"
 
-	"uuid"
-
 	"github.com/urfave/cli/v3"
 
-	"github.com/ikafly144/au_mod_installer/v2/server/model"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 func (f *commandFactory) newModAddCommand() *cli.Command {
@@ -20,12 +18,13 @@ func (f *commandFactory) newModAddCommand() *cli.Command {
 			&cli.StringFlag{Name: "name", Usage: "Mod name (required)"},
 			&cli.StringFlag{Name: "author", Usage: "Mod author (required)"},
 			&cli.StringFlag{Name: "desc", Usage: "Mod description"},
-			&cli.StringFlag{Name: "thumbnail-url", Usage: "Mod thumbnail URL"},
+			&cli.StringFlag{Name: "thumbnail-url", Usage: "Mod thumbnail URL (https)"},
+			&cli.StringFlag{Name: "source-repo", Usage: "Optional source repository (e.g. owner/repo)"},
 		},
 		DisableSliceFlagSeparator: true,
 		ShellComplete:             f.makeShellComplete(),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if err := requireDB(cmd); err != nil {
+			if err := requireAPI(cmd); err != nil {
 				return err
 			}
 			if cmd.String("name") == "" {
@@ -34,33 +33,29 @@ func (f *commandFactory) newModAddCommand() *cli.Command {
 			if cmd.String("author") == "" {
 				return fmt.Errorf("author required")
 			}
-
-			repo, err := f.newRepository()
+			client, err := f.newClient()
 			if err != nil {
 				return err
 			}
-
-			id := cmd.String("id")
-			if id == "" {
-				id = uuid.New().String()
-			}
-
-			mod := &model.ModDetails{
-				ID:          id,
+			req := rest.AdminCreateModRequest{
+				ID:          cmd.String("id"),
 				Name:        cmd.String("name"),
 				Author:      cmd.String("author"),
 				Description: cmd.String("desc"),
 			}
-
 			if cmd.IsSet("thumbnail-url") {
-				url := cmd.String("thumbnail-url")
-				mod.ThumbnailURI = &url
+				u := cmd.String("thumbnail-url")
+				req.ThumbnailURI = &u
 			}
-
-			if _, err := repo.CreateMod(mod); err != nil {
+			if cmd.IsSet("source-repo") {
+				r := cmd.String("source-repo")
+				req.SourceRepo = &r
+			}
+			created, err := client.createMod(ctx, req)
+			if err != nil {
 				return err
 			}
-			fmt.Printf("Created mod: %s\n", mod.ID)
+			fmt.Printf("Created mod: %s\n", created.ID)
 			return nil
 		},
 	}

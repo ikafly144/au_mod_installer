@@ -6,7 +6,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	"github.com/ikafly144/au_mod_installer/v2/server/model"
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 func (f *commandFactory) newVersionEditCommand() *cli.Command {
@@ -23,7 +23,7 @@ func (f *commandFactory) newVersionEditCommand() *cli.Command {
 		},
 		DisableSliceFlagSeparator: true,
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if err := requireDB(cmd); err != nil {
+			if err := requireAPI(cmd); err != nil {
 				return err
 			}
 			if cmd.NArg() < 2 {
@@ -32,56 +32,33 @@ func (f *commandFactory) newVersionEditCommand() *cli.Command {
 			if cmd.Bool("set-latest") && cmd.Bool("clear-latest-version") {
 				return fmt.Errorf("set-latest and clear-latest-version cannot be used together")
 			}
-
-			repo, err := f.newRepository()
+			client, err := f.newClient()
 			if err != nil {
 				return err
 			}
-
 			modID := cmd.Args().Get(0)
 			versionID := cmd.Args().Get(1)
-			changed := false
-
+			req := rest.AdminUpdateModVersionRequest{
+				SetLatest:          cmd.Bool("set-latest"),
+				ClearLatestVersion: cmd.Bool("clear-latest-version"),
+			}
+			changed := req.SetLatest || req.ClearLatestVersion
 			if cmd.IsSet("dependency") {
-				updates := map[string]any{
-					"dependencies": model.DependencyArray(parseDependencies(cmd.StringSlice("dependency"))),
-				}
-				if err := repo.UpdateModVersionFields(modID, versionID, updates); err != nil {
-					return err
-				}
+				deps := parseDependencies(cmd.StringSlice("dependency"))
+				req.Dependencies = &deps
 				changed = true
 			}
 			if cmd.IsSet("feature") {
-				updates := map[string]any{
-					"features": model.Features(parseFeatures(cmd.StringSlice("feature"))),
-				}
-				if err := repo.UpdateModVersionFields(modID, versionID, updates); err != nil {
-					return err
-				}
+				features := parseFeatures(cmd.StringSlice("feature"))
+				req.Features = &features
 				changed = true
 			}
-
-			if cmd.Bool("set-latest") {
-				verDetails, err := repo.GetModVersionDetails(modID, versionID)
-				if err != nil {
-					return fmt.Errorf("failed to get version details: %w", err)
-				}
-				update := &model.ModDetails{LatestVersionID: &verDetails.ID}
-				if err := repo.UpdateMod(modID, update); err != nil {
-					return fmt.Errorf("failed to update latest version: %w", err)
-				}
-				changed = true
-			} else if cmd.Bool("clear-latest-version") {
-				if err := repo.UpdateModFields(modID, map[string]any{"latest_version_id": nil}); err != nil {
-					return fmt.Errorf("failed to clear latest version: %w", err)
-				}
-				changed = true
-			}
-
 			if !changed {
 				return fmt.Errorf("no update fields provided")
 			}
-
+			if _, err := client.updateVersion(ctx, modID, versionID, req); err != nil {
+				return err
+			}
 			fmt.Printf("Updated version %s of mod %s\n", versionID, modID)
 			return nil
 		},

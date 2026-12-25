@@ -12,6 +12,7 @@ func (f *commandFactory) newVersionCommand() *cli.Command {
 			f.newVersionListCommand(),
 			f.newVersionInfoCommand(),
 			f.newVersionEditCommand(),
+			f.newVersionYankCommand(),
 			f.newVersionDeleteCommand(),
 		},
 	}
