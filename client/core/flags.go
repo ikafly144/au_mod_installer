@@ -144,15 +144,19 @@ func (a *App) RefreshFlags(ctx context.Context) error {
 		return nil
 	}
 	if resp == nil {
+		slog.Warn("RefreshFlags: server returned nil response")
 		return nil
 	}
 
 	next := defaultFlagSnapshot()
 	next.Loaded = true
+	slog.Debug("RefreshFlags: received flags", "etag", newETag, "flags", resp.Flags, "accountID", resp.AccountID)
 	if f, ok := resp.Flags[commonrest.FlagProximityVoiceHostEnabled]; ok {
+		slog.Debug("FlagProximityVoiceHostEnabled", "enabled", f.Enabled, "variant", f.Variant)
 		next.HostVCEnabled = f.Enabled
 	}
 	if f, ok := resp.Flags[commonrest.FlagProximityVoiceGuestJoinEnabled]; ok {
+		slog.Debug("FlagProximityVoiceGuestJoinEnabled", "enabled", f.Enabled, "variant", f.Variant)
 		next.GuestVCJoinEnabled = f.Enabled
 	}
 
