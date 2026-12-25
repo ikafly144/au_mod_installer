@@ -1,4 +1,4 @@
-package auth
+package httpapi
 
 import (
 	"encoding/json/v2"
@@ -8,13 +8,14 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 )
 
 const maxAuthBodyBytes int64 = 4096
 
 // RegisterPublicRoutes mounts /auth/anonymous, /auth/refresh, and /auth/me onto api (v2 only).
-func RegisterPublicRoutes(api *gin.RouterGroup, svc *Service) {
+func RegisterPublicRoutes(api *gin.RouterGroup, svc *auth.Service) {
 	api.POST(rest.EndpointAuthAnonymous.Route, func(ctx *gin.Context) {
 		var req rest.AuthAnonymousRequest
 		if ctx.Request.Body != nil {

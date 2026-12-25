@@ -1,4 +1,4 @@
-package catalog
+package httpapi
 
 import (
 	"bytes"
@@ -19,6 +19,8 @@ import (
 	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
+	authhttp "github.com/ikafly144/au_mod_installer/v2/server/internal/auth/httpapi"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/model"
 )
 
@@ -26,17 +28,17 @@ type stubVerifier struct {
 	files map[string][]byte
 }
 
-func (s *stubVerifier) VerifyExternalFile(_ context.Context, rawURL, expectedSHA256 string) (*VerifiedFile, error) {
+func (s *stubVerifier) VerifyExternalFile(_ context.Context, rawURL, expectedSHA256 string) (*catalog.VerifiedFile, error) {
 	data, ok := s.files[rawURL]
 	if !ok {
-		return nil, ErrDisallowedHost
+		return nil, catalog.ErrDisallowedHost
 	}
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:])
 	if expectedSHA256 != "" && expectedSHA256 != hash {
-		return nil, ErrSHA256Mismatch
+		return nil, catalog.ErrSHA256Mismatch
 	}
-	return &VerifiedFile{URL: rawURL, Filename: "mod.zip", Size: int64(len(data)), SHA256: hash}, nil
+	return &catalog.VerifiedFile{URL: rawURL, Filename: "mod.zip", Size: int64(len(data)), SHA256: hash}, nil
 }
 
 func (s *stubVerifier) ValidateThumbnailURL(rawURL string) error {
@@ -46,8 +48,8 @@ func (s *stubVerifier) ValidateThumbnailURL(rawURL string) error {
 func TestCatalogAdminRoutes_CRUDYankAndScope(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	auditStore := audit.NewMemoryStore()
-	repo := NewMemoryRepositoryWithAudit(auditStore)
-	svc := NewService(repo)
+	repo := catalog.NewMemoryRepositoryWithAudit(auditStore)
+	svc := catalog.NewService(repo)
 
 	authStore := auth.NewMemoryStore()
 	tokens, err := auth.NewTokenManager(make([]byte, 32), 20*time.Minute)
@@ -92,7 +94,7 @@ func TestCatalogAdminRoutes_CRUDYankAndScope(t *testing.T) {
 	}
 
 	r := gin.New()
-	admin := r.Group("/admin", auth.RequireAuth(authSvc))
+	admin := r.Group("/admin", authhttp.RequireAuth(authSvc))
 	RegisterAdminRoutes(admin, svc, verifier, auditStore, "salt")
 
 	doJSON := func(method, path, token string, body any) *httptest.ResponseRecorder {
@@ -254,8 +256,8 @@ func (f failingAuditStore) Record(context.Context, audit.Entry) error { return f
 
 func TestCatalogAdminRoutes_AuditFailureRollsBack(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	repo := NewMemoryRepositoryWithAudit(failingAuditStore{err: assert.AnError})
-	svc := NewService(repo)
+	repo := catalog.NewMemoryRepositoryWithAudit(failingAuditStore{err: assert.AnError})
+	svc := catalog.NewService(repo)
 	_, err := svc.CreateModAudited(context.Background(), &model.ModDetails{
 		ID: "rollback-mod", Name: "R", Author: "A",
 	}, &audit.Entry{ActorType: "api_key", Action: "mod.create", TargetType: "mod", TargetID: "rollback-mod"})

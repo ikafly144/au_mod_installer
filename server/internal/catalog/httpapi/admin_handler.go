@@ -1,4 +1,4 @@
-package catalog
+package httpapi
 
 import (
 	"errors"
@@ -16,6 +16,8 @@ import (
 	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
+	authhttp "github.com/ikafly144/au_mod_installer/v2/server/internal/auth/httpapi"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 	"github.com/ikafly144/au_mod_installer/v2/server/model"
 	"github.com/ikafly144/au_mod_installer/v2/server/repository"
@@ -93,7 +95,7 @@ func toAdminModVersion(v model.ModVersionDetails) rest.AdminModVersion {
 }
 
 func checkModScope(ctx *gin.Context, modID string) (*auth.Principal, bool) {
-	p, ok := auth.PrincipalFromContext(ctx)
+	p, ok := authhttp.PrincipalFromContext(ctx)
 	if !ok {
 		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
 		return nil, false
@@ -157,13 +159,13 @@ func validateDependencies(deps []restmodel.ModVersionDependency) error {
 
 func writeVerifierError(ctx *gin.Context, err error) {
 	switch {
-	case errors.Is(err, ErrInvalidURL),
-		errors.Is(err, ErrDisallowedHost),
-		errors.Is(err, ErrBlockedAddress),
-		errors.Is(err, ErrTooManyRedirect),
-		errors.Is(err, ErrFileTooLarge),
-		errors.Is(err, ErrSHA256Mismatch),
-		errors.Is(err, ErrInvalidSHA256):
+	case errors.Is(err, catalog.ErrInvalidURL),
+		errors.Is(err, catalog.ErrDisallowedHost),
+		errors.Is(err, catalog.ErrBlockedAddress),
+		errors.Is(err, catalog.ErrTooManyRedirect),
+		errors.Is(err, catalog.ErrFileTooLarge),
+		errors.Is(err, catalog.ErrSHA256Mismatch),
+		errors.Is(err, catalog.ErrInvalidSHA256):
 		httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, err.Error())
 	default:
 		httputil.WriteError(ctx, http.StatusBadGateway, rest.ErrorCodeInvalidRequest, err.Error())
@@ -236,9 +238,9 @@ func isValidTargetPlatform(tp restmodel.TargetPlatform) bool {
 }
 
 // RegisterAdminRoutes mounts Admin Plane catalog endpoints under admin (which must already require authentication).
-func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVerifier, auditStore audit.Store, ipHashSalt string) {
-	admin.GET("/mods", auth.RequireScope("mods:read"), func(ctx *gin.Context) {
-		p, ok := auth.PrincipalFromContext(ctx)
+func RegisterAdminRoutes(admin *gin.RouterGroup, svc *catalog.Service, verifier catalog.FileVerifier, auditStore audit.Store, ipHashSalt string) {
+	admin.GET("/mods", authhttp.RequireScope("mods:read"), func(ctx *gin.Context) {
+		p, ok := authhttp.PrincipalFromContext(ctx)
 		if !ok {
 			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
 			return
@@ -279,8 +281,8 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.JSON(http.StatusOK, rest.AdminModListResponse{Mods: out, NextID: nextID})
 	})
 
-	admin.POST("/mods", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
-		p, ok := auth.PrincipalFromContext(ctx)
+	admin.POST("/mods", authhttp.RequireScope("mods:write"), func(ctx *gin.Context) {
+		p, ok := authhttp.PrincipalFromContext(ctx)
 		if !ok {
 			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
 			return
@@ -339,7 +341,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.JSON(http.StatusCreated, toAdminMod(*mod))
 	})
 
-	admin.GET("/mods/:mod_id", auth.RequireScope("mods:read"), func(ctx *gin.Context) {
+	admin.GET("/mods/:mod_id", authhttp.RequireScope("mods:read"), func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		if _, ok := checkModScope(ctx, modID); !ok {
 			return
@@ -352,7 +354,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.JSON(http.StatusOK, toAdminMod(*mod))
 	})
 
-	admin.PATCH("/mods/:mod_id", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+	admin.PATCH("/mods/:mod_id", authhttp.RequireScope("mods:write"), func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		p, ok := checkModScope(ctx, modID)
 		if !ok {
@@ -442,7 +444,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.JSON(http.StatusOK, toAdminMod(*mod))
 	})
 
-	admin.DELETE("/mods/:mod_id", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+	admin.DELETE("/mods/:mod_id", authhttp.RequireScope("mods:write"), func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		p, ok := checkModScope(ctx, modID)
 		if !ok {
@@ -456,7 +458,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.Status(http.StatusNoContent)
 	})
 
-	admin.GET("/mods/:mod_id/versions", auth.RequireScope("mods:read"), func(ctx *gin.Context) {
+	admin.GET("/mods/:mod_id/versions", authhttp.RequireScope("mods:read"), func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		if _, ok := checkModScope(ctx, modID); !ok {
 			return
@@ -473,7 +475,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.JSON(http.StatusOK, rest.AdminModVersionListResponse{Versions: out})
 	})
 
-	admin.POST("/mods/:mod_id/versions", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+	admin.POST("/mods/:mod_id/versions", authhttp.RequireScope("mods:write"), func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		p, ok := checkModScope(ctx, modID)
 		if !ok {
@@ -619,7 +621,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.JSON(http.StatusCreated, toAdminModVersion(*ver))
 	})
 
-	admin.GET("/mods/:mod_id/versions/:version_id", auth.RequireScope("mods:read"), func(ctx *gin.Context) {
+	admin.GET("/mods/:mod_id/versions/:version_id", authhttp.RequireScope("mods:read"), func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		versionID := ctx.Param("version_id")
 		if _, ok := checkModScope(ctx, modID); !ok {
@@ -633,7 +635,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.JSON(http.StatusOK, toAdminModVersion(*ver))
 	})
 
-	admin.PATCH("/mods/:mod_id/versions/:version_id", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+	admin.PATCH("/mods/:mod_id/versions/:version_id", authhttp.RequireScope("mods:write"), func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		versionID := ctx.Param("version_id")
 		p, ok := checkModScope(ctx, modID)
@@ -688,7 +690,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.JSON(http.StatusOK, toAdminModVersion(*updated))
 	})
 
-	admin.POST("/mods/:mod_id/versions/:version_id/yank", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+	admin.POST("/mods/:mod_id/versions/:version_id/yank", authhttp.RequireScope("mods:write"), func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		versionID := ctx.Param("version_id")
 		p, ok := checkModScope(ctx, modID)
@@ -707,7 +709,7 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *Service, verifier FileVeri
 		ctx.JSON(http.StatusOK, toAdminModVersion(*yanked))
 	})
 
-	admin.DELETE("/mods/:mod_id/versions/:version_id", auth.RequireScope("mods:write"), func(ctx *gin.Context) {
+	admin.DELETE("/mods/:mod_id/versions/:version_id", authhttp.RequireScope("mods:write"), func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		versionID := ctx.Param("version_id")
 		p, ok := checkModScope(ctx, modID)

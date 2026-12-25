@@ -1,4 +1,4 @@
-package auth
+package httpapi
 
 import (
 	"errors"
@@ -9,13 +9,14 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 )
 
 const principalContextKey = "auth.principal"
 
 // PrincipalFromContext extracts the authenticated Principal stored by auth middleware.
-func PrincipalFromContext(ctx *gin.Context) (*Principal, bool) {
+func PrincipalFromContext(ctx *gin.Context) (*auth.Principal, bool) {
 	if ctx == nil {
 		return nil, false
 	}
@@ -23,7 +24,7 @@ func PrincipalFromContext(ctx *gin.Context) (*Principal, bool) {
 	if !ok {
 		return nil, false
 	}
-	p, ok := val.(*Principal)
+	p, ok := val.(*auth.Principal)
 	return p, ok && p != nil
 }
 
@@ -45,19 +46,19 @@ func extractBearerToken(header string) (string, bool) {
 
 func writeAuthError(ctx *gin.Context, err error) {
 	switch {
-	case errors.Is(err, ErrAccountSuspended):
+	case errors.Is(err, auth.ErrAccountSuspended):
 		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "account suspended")
-	case errors.Is(err, ErrTokenReuseDetected):
+	case errors.Is(err, auth.ErrTokenReuseDetected):
 		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeTokenReuseDetected, "refresh token reuse detected")
-	case errors.Is(err, ErrTokenExpired):
+	case errors.Is(err, auth.ErrTokenExpired):
 		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "token expired")
-	case errors.Is(err, ErrInvalidToken):
+	case errors.Is(err, auth.ErrInvalidToken):
 		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "invalid credentials")
-	case errors.Is(err, ErrInsufficientScope):
+	case errors.Is(err, auth.ErrInsufficientScope):
 		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "insufficient scope")
-	case errors.Is(err, ErrInvalidRotationID):
+	case errors.Is(err, auth.ErrInvalidRotationID):
 		httputil.WriteError(ctx, http.StatusBadRequest, "", "invalid rotation_id")
-	case errors.Is(err, ErrRateLimited):
+	case errors.Is(err, auth.ErrRateLimited):
 		httputil.WriteError(ctx, http.StatusTooManyRequests, rest.ErrorCodeRateLimited, "rate limited")
 	default:
 		slog.ErrorContext(ctx.Request.Context(), "Auth operation failed", "error", err)
@@ -67,7 +68,7 @@ func writeAuthError(ctx *gin.Context, err error) {
 
 // OptionalAuth validates the Authorization Bearer token when present and attaches
 // the resulting Principal to the context. Missing Authorization headers pass through.
-func OptionalAuth(svc *Service) gin.HandlerFunc {
+func OptionalAuth(svc *auth.Service) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		rawHeader := strings.TrimSpace(ctx.GetHeader("Authorization"))
 		if rawHeader == "" {
@@ -92,7 +93,7 @@ func OptionalAuth(svc *Service) gin.HandlerFunc {
 }
 
 // RequireAuth requires a valid Bearer JWT or PAT token.
-func RequireAuth(svc *Service) gin.HandlerFunc {
+func RequireAuth(svc *auth.Service) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		token, ok := extractBearerToken(ctx.GetHeader("Authorization"))
 		if !ok {

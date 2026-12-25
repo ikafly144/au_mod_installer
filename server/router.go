@@ -21,8 +21,10 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	restmodel "github.com/ikafly144/au_mod_installer/v2/common/rest/model"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
+	authhttp "github.com/ikafly144/au_mod_installer/v2/server/internal/auth/httpapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
+	flagshttp "github.com/ikafly144/au_mod_installer/v2/server/internal/flags/httpapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 )
@@ -582,9 +584,9 @@ func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.Ha
 
 	if resolvedVer == rest.APIVersionV2 {
 		if deps.Auth != nil {
-			auth.RegisterPublicRoutes(api, deps.Auth)
+			authhttp.RegisterPublicRoutes(api, deps.Auth)
 			if deps.Flags != nil {
-				flags.RegisterPublicRoutes(api, deps.Auth, deps.Flags)
+				flagshttp.RegisterPublicRoutes(api, deps.Auth, deps.Flags)
 			}
 		}
 		mountRoomVoiceRoutes(api, deps.Rooms, deps.Auth)
@@ -594,10 +596,10 @@ func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.Ha
 func mountRoomVoiceRoutes(api *gin.RouterGroup, rooms *roomlegacy.Service, authSvc *auth.Service) {
 	optionalAuth := func(ctx *gin.Context) { ctx.Next() }
 	if authSvc != nil {
-		optionalAuth = auth.OptionalAuth(authSvc)
+		optionalAuth = authhttp.OptionalAuth(authSvc)
 	}
 	callerIdentity := func(ctx *gin.Context) (accountID, clientVersion string) {
-		if p, ok := auth.PrincipalFromContext(ctx); ok {
+		if p, ok := authhttp.PrincipalFromContext(ctx); ok {
 			accountID = p.AccountID
 		}
 		clientVersion = strings.TrimSpace(ctx.GetHeader(rest.HeaderClientVersion))
