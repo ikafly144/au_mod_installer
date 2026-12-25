@@ -107,7 +107,7 @@ func lowLevelKeyboardProc(nCode, wParam, lParam uintptr) uintptr {
 			relevant = true
 		}
 		if relevant {
-			kb := (*kbdLLHookStruct)(unsafe.Pointer(lParam))
+			kb := (*kbdLLHookStruct)(unsafe.Pointer(lParam)) //nolint:govet // lParam is an OS-owned KBDLLHOOKSTRUCT pointer from Win32 hook callback
 			dispatchRawHookEvent(inputEvent{VK: kb.VkCode, Down: down})
 		}
 	}
@@ -123,7 +123,7 @@ func lowLevelMouseProc(nCode, wParam, lParam uintptr) uintptr {
 		case wmMButtonUp:
 			dispatchRawHookEvent(inputEvent{VK: vkMButton, Down: false})
 		case wmXButtonDown, wmXButtonUp:
-			ms := (*msLLHookStruct)(unsafe.Pointer(lParam))
+			ms := (*msLLHookStruct)(unsafe.Pointer(lParam)) //nolint:govet // lParam is an OS-owned MSLLHOOKSTRUCT pointer from Win32 hook callback
 			var vk uint32
 			switch uint16(ms.MouseData >> 16) {
 			case xButton1:
