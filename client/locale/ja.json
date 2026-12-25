@@ -606,5 +606,13 @@
     "sidebar.status.dnd": "取り込み中",
     "sidebar.status.offline": "オフライン",
     "sidebar.status.playing_modofus": "Mod of Us をプレイ中",
-    "topbar.you.connecting": "接続中..."
+    "topbar.you.connecting": "接続中...",
+    "dnd.overlay.profile_archive.title": "ドロップしてプロファイルをインポート",
+    "dnd.overlay.profile_archive.subtitle": "この .aupack ファイルから設定とModをインポートします。",
+    "dnd.overlay.shared_profile.title": "ドロップして共有プロファイルをインポート",
+    "dnd.overlay.shared_profile.subtitle": "この Mod of Us リンクからプロファイルをインポートします。",
+    "dnd.overlay.join_game.title": "ドロップしてルームに参加",
+    "dnd.overlay.join_game.subtitle": "Among Us を起動してこのルームに参加します。",
+    "dnd.overlay.archive_url.title": "ドロップしてURLからプロファイルをインポート",
+    "dnd.overlay.archive_url.subtitle": "このリンクからプロファイルアーカイブをダウンロードしてインポートします。"
 }
