@@ -38,7 +38,18 @@ func (p *RoomVoicePolicyAdapter) CheckHostEnable(ctx context.Context, accountID,
 	if err != nil {
 		return false, 0, err
 	}
-	return ev.Enabled, ExtractMaxActiveVCRooms(ev, DefaultMaxActiveVCRooms), nil
+	maxRooms, err := p.flags.GlobalMaxActiveVCRooms(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	return ev.Enabled, maxRooms, nil
+}
+
+func (p *RoomVoicePolicyAdapter) GlobalMaxActiveVCRooms(ctx context.Context) (int64, error) {
+	if p == nil || p.flags == nil {
+		return DefaultMaxActiveVCRooms, nil
+	}
+	return p.flags.GlobalMaxActiveVCRooms(ctx)
 }
 
 func (p *RoomVoicePolicyAdapter) CheckGuestJoin(ctx context.Context, accountID, clientVersion string) (bool, error) {
@@ -73,9 +84,9 @@ func (p *RoomVoicePolicyAdapter) AcquireActiveVCRoom(ctx context.Context, roomKe
 	return p.flags.AcquireActiveVCRoom(ctx, roomKey, maxRooms)
 }
 
-func (p *RoomVoicePolicyAdapter) TouchActiveVCRoom(ctx context.Context, roomKey string) error {
+func (p *RoomVoicePolicyAdapter) TouchActiveVCRoom(ctx context.Context, roomKey string) (bool, error) {
 	if p == nil || p.flags == nil {
-		return nil
+		return true, nil
 	}
 	return p.flags.TouchActiveVCRoom(ctx, roomKey)
 }

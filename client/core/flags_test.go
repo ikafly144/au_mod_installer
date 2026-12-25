@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
 	"github.com/ikafly144/au_mod_installer/v2/client/rest"
 	commonrest "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
@@ -36,7 +37,9 @@ func TestAppFlags_FailClosedDefaultAndRefresh(t *testing.T) {
 		},
 		etag: `W/"e1"`,
 	}
-	app := &App{Rest: stub}
+	ctrl := proximity.NewController(nil, nil)
+	defer ctrl.Close()
+	app := &App{Rest: stub, Proximity: ctrl}
 	app.initFlagsState()
 
 	// Default before first fetch is fail-closed for hosting, open for guest join.
@@ -59,10 +62,21 @@ func TestAppFlags_FailClosedDefaultAndRefresh(t *testing.T) {
 	assert.True(t, app.FlagSnapshot().Loaded)
 	require.Len(t, updates, 2)
 
-	// 304 Not Modified passes stored ETag and preserves current snapshot without firing listener.
+	// Simulate transient rejection flipping controller off; 304 must re-apply cached flags to controller.
+	ctrl.SetHostVCFlagAllowed(false)
+	ctrl.SetGuestVCJoinFlagAllowed(true)
 	stub.notModified = true
 	require.NoError(t, app.RefreshFlags(context.Background()))
 	assert.Equal(t, `W/"e1"`, stub.lastETag)
 	assert.True(t, app.IsHostVCAllowed())
 	assert.Len(t, updates, 2)
+	ctrl.SetHostRoomVoiceEnabled(true)
+	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled == false) // pendingHostEnable was set because hostVCFlagAllowed was re-applied to true
+
+	// Simulator mode keeps host/guest flags allowed even when server returns disabled flags.
+	app.SetSimulatorMode(true)
+	stub.notModified = false
+	stub.resp.Flags[commonrest.FlagProximityVoiceHostEnabled] = commonrest.EvaluatedFlag{Enabled: false, Variant: "off"}
+	require.NoError(t, app.RefreshFlags(context.Background()))
+	ctrl.SetHostRoomVoiceEnabled(true)
 }

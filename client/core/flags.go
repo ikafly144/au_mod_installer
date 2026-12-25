@@ -30,12 +30,24 @@ func defaultFlagSnapshot() FlagSnapshot {
 }
 
 type flagsState struct {
-	mu          sync.RWMutex
-	initialized bool
-	snapshot    FlagSnapshot
-	etag        string
-	listeners   map[int]func(FlagSnapshot)
-	nextID      int
+	mu            sync.RWMutex
+	initialized   bool
+	simulatorMode bool
+	snapshot      FlagSnapshot
+	etag          string
+	listeners     map[int]func(FlagSnapshot)
+	nextID        int
+}
+
+// SetSimulatorMode bypasses server flag overrides on Proximity while running the local simulator.
+func (a *App) SetSimulatorMode(enabled bool) {
+	a.flags.mu.Lock()
+	a.flags.simulatorMode = enabled
+	a.flags.mu.Unlock()
+	if enabled && a.Proximity != nil {
+		a.Proximity.SetHostVCFlagAllowed(true)
+		a.Proximity.SetGuestVCJoinFlagAllowed(true)
+	}
 }
 
 func (a *App) initFlagsState() {
@@ -114,10 +126,20 @@ func (a *App) RefreshFlags(ctx context.Context) error {
 		return err
 	}
 	if notModified {
+		a.flags.mu.Lock()
 		if newETag != "" {
-			a.flags.mu.Lock()
 			a.flags.etag = newETag
-			a.flags.mu.Unlock()
+		}
+		if !a.flags.initialized {
+			a.flags.snapshot = defaultFlagSnapshot()
+			a.flags.initialized = true
+		}
+		snap := a.flags.snapshot
+		simMode := a.flags.simulatorMode
+		a.flags.mu.Unlock()
+		if !simMode && a.Proximity != nil {
+			a.Proximity.SetHostVCFlagAllowed(snap.HostVCEnabled)
+			a.Proximity.SetGuestVCJoinFlagAllowed(snap.GuestVCJoinEnabled)
 		}
 		return nil
 	}
@@ -150,10 +172,12 @@ func (a *App) RefreshFlags(ctx context.Context) error {
 			listeners = append(listeners, cb)
 		}
 	}
+	simMode := a.flags.simulatorMode
 	a.flags.mu.Unlock()
 
-	if a.Proximity != nil {
+	if !simMode && a.Proximity != nil {
 		a.Proximity.SetHostVCFlagAllowed(next.HostVCEnabled)
+		a.Proximity.SetGuestVCJoinFlagAllowed(next.GuestVCJoinEnabled)
 	}
 	for _, cb := range listeners {
 		cb(next)

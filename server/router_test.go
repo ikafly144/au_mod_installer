@@ -1114,7 +1114,8 @@ func TestRouter_FlagsAndRoomVoiceRolloutEnforcement(t *testing.T) {
 	stCode, _ = setState(room3, h3.SessionToken, true, secondAllowedHost.AccessToken)
 	assert.Equal(t, http.StatusOK, stCode)
 
-	// Global guest_join_enabled kill switch blocks new joins with 403 feature_not_enabled.
+	// Global guest_join_enabled kill switch blocks new guest joins with 403 feature_not_enabled,
+	// while allowing idempotent join_nonce retries and authorized hosts to create sessions.
 	guestFlag, err := flagsStore.GetFlag(context.Background(), restcommon.FlagProximityVoiceGuestJoinEnabled)
 	require.NoError(t, err)
 	guestFlag.Enabled = false
@@ -1124,4 +1125,60 @@ func TestRouter_FlagsAndRoomVoiceRolloutEnforcement(t *testing.T) {
 	code, _, apiErr = joinRoom(room3, 3, 1, guest.AccessToken)
 	assert.Equal(t, http.StatusForbidden, code)
 	assert.Equal(t, restcommon.ErrorCodeFeatureNotEnabled, apiErr.Code)
+
+	// Authorized host can still create a new room session while guest_join_enabled is false.
+	room4 := strings.Repeat("4", 64)
+	hostNonce := "host_nonce_0123456789abcdef"
+	h4Body, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: room4, ClientID: 1, HostClientID: 1, JoinNonce: hostNonce})
+	require.NoError(t, err)
+	h4Req := httptest.NewRequest(http.MethodPost, "/api/v2/room_voice/sessions", bytes.NewReader(h4Body))
+	h4Req.Header.Set("Authorization", "Bearer "+allowedHost.AccessToken)
+	h4Rec := httptest.NewRecorder()
+	handler.ServeHTTP(h4Rec, h4Req)
+	require.Equal(t, http.StatusOK, h4Rec.Code)
+	var h4 restcommon.RoomVoiceSessionResponse
+	require.NoError(t, json.Unmarshal(h4Rec.Body.Bytes(), &h4))
+
+	// Idempotent retry with matching join_nonce succeeds even when guest_join_enabled is false.
+	retryReq := httptest.NewRequest(http.MethodPost, "/api/v2/room_voice/sessions", bytes.NewReader(h4Body))
+	retryRec := httptest.NewRecorder()
+	handler.ServeHTTP(retryRec, retryReq)
+	require.Equal(t, http.StatusOK, retryRec.Code)
+	var h4Retry restcommon.RoomVoiceSessionResponse
+	require.NoError(t, json.Unmarshal(retryRec.Body.Bytes(), &h4Retry))
+	assert.Equal(t, h4.SessionToken, h4Retry.SessionToken)
+
+	// Re-enable guest_join_enabled and verify lost Valkey slot detection on heartbeat:
+	// room3 is enabled (cap=1). Simulate Valkey losing room3's slot.
+	guestFlag.Enabled = true
+	require.NoError(t, flagsStore.UpsertFlag(context.Background(), *guestFlag))
+	require.NoError(t, flagsSvc.InvalidateDefinitionsCache(context.Background()))
+	require.NoError(t, flagsSvc.ReleaseActiveVCRoom(context.Background(), room3))
+
+	// When capacity is available, heartbeat re-acquires room3's slot and keeps it enabled.
+	hbBody, err := json.Marshal(restcommon.RoomVoiceSessionRequest{RoomKey: room3, ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	hbReq := httptest.NewRequest(http.MethodPut, "/api/v2/room_voice/sessions", bytes.NewReader(hbBody))
+	hbReq.Header.Set(restcommon.HeaderRoomVoiceToken, h3.SessionToken)
+	hbRec := httptest.NewRecorder()
+	handler.ServeHTTP(hbRec, hbReq)
+	require.Equal(t, http.StatusOK, hbRec.Code)
+	var hbRS restcommon.RoomVoiceSessionResponse
+	require.NoError(t, json.Unmarshal(hbRec.Body.Bytes(), &hbRS))
+	assert.True(t, hbRS.Enabled)
+
+	// Simulate Valkey losing room3 again AND another room taking the sole slot (cap=1).
+	require.NoError(t, flagsSvc.ReleaseActiveVCRoom(context.Background(), room3))
+	ok, err := flagsSvc.AcquireActiveVCRoom(context.Background(), room4, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	hbReq2 := httptest.NewRequest(http.MethodPut, "/api/v2/room_voice/sessions", bytes.NewReader(hbBody))
+	hbReq2.Header.Set(restcommon.HeaderRoomVoiceToken, h3.SessionToken)
+	hbRec2 := httptest.NewRecorder()
+	handler.ServeHTTP(hbRec2, hbReq2)
+	require.Equal(t, http.StatusOK, hbRec2.Code)
+	var hbRS2 restcommon.RoomVoiceSessionResponse
+	require.NoError(t, json.Unmarshal(hbRec2.Body.Bytes(), &hbRS2))
+	assert.False(t, hbRS2.Enabled, "room with lost slot must stop when global cap is full")
 }

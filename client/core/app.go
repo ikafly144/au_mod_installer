@@ -403,6 +403,7 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 	if activityService != nil {
 		a.Proximity = proximity.NewController(activityService, activityService.Voice())
 		a.Proximity.SetHostVCFlagAllowed(false)
+		a.Proximity.SetGuestVCJoinFlagAllowed(true)
 		a.Proximity.SetRoomVoiceBackend(restRoomVoiceBackend{client: restClient})
 		a.Proximity.SetLauncherVersion(version)
 		activityService.AddNoAudioInputCallback(func(inputDetected bool) {

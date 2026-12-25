@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -561,4 +562,149 @@ func TestRoomVoiceManager_JoinNonceIdempotentRetry(t *testing.T) {
 		JoinNonce:    nonce,
 	})
 	assert.ErrorIs(t, err, ErrRoomVoiceDuplicateClient)
+}
+
+type fakeVoicePolicy struct {
+	mu             sync.Mutex
+	activeSlots    map[string]bool
+	checkHostAllow bool
+	maxRooms       int64
+	onAcquire      func(roomKey string)
+	releaseCalls   []string
+}
+
+func newFakeVoicePolicy(maxRooms int64) *fakeVoicePolicy {
+	return &fakeVoicePolicy{
+		activeSlots:    make(map[string]bool),
+		checkHostAllow: true,
+		maxRooms:       maxRooms,
+	}
+}
+
+func (f *fakeVoicePolicy) CheckHostEnable(context.Context, string, string) (bool, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.checkHostAllow, f.maxRooms, nil
+}
+
+func (f *fakeVoicePolicy) CheckGuestJoin(context.Context, string, string) (bool, error) {
+	return true, nil
+}
+
+func (f *fakeVoicePolicy) GlobalMaxActiveVCRooms(context.Context) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.maxRooms, nil
+}
+
+func (f *fakeVoicePolicy) AcquireActiveVCRoom(_ context.Context, roomKey string, maxRooms int64) (bool, error) {
+	f.mu.Lock()
+	cb := f.onAcquire
+	f.mu.Unlock()
+	if cb != nil {
+		cb(roomKey)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.activeSlots[roomKey] {
+		return true, nil
+	}
+	if int64(len(f.activeSlots)) >= maxRooms {
+		return false, nil
+	}
+	f.activeSlots[roomKey] = true
+	return true, nil
+}
+
+func (f *fakeVoicePolicy) TouchActiveVCRoom(_ context.Context, roomKey string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.activeSlots[roomKey], nil
+}
+
+func (f *fakeVoicePolicy) ReleaseActiveVCRoom(_ context.Context, roomKey string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releaseCalls = append(f.releaseCalls, roomKey)
+	delete(f.activeSlots, roomKey)
+	return nil
+}
+
+func TestRoomVoiceManager_SlotSerializationAndRollbackSafety(t *testing.T) {
+	t.Run("rate-limited enable releases own slot when disabled and never deletes active slot", func(t *testing.T) {
+		mgr := newRoomVoiceManager()
+		defer mgr.close()
+		policy := newFakeVoicePolicy(1)
+		mgr.setPolicy(policy)
+		now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		mgr.now = func() time.Time { return now }
+
+		roomKey := strings.Repeat("7", 64)
+		host, err := mgr.joinSession(context.Background(), "10.0.0.1", "acc-host", "v2.0.0", restcommon.RoomVoiceSessionRequest{
+			RoomKey: roomKey, ClientID: 1, HostClientID: 1,
+		})
+		require.NoError(t, err)
+
+		// Exhaust 60 state writes with room disabled at the end (59 on/off toggles leave room enabled at 59 -> turn off at 60).
+		mgr.mu.Lock()
+		r := mgr.rooms[roomKey]
+		s := r.SessionsByToken[host.SessionToken]
+		s.StateRate = ipRateState{WindowStart: now, Count: roomVoiceMaxStateWritesPerWindow}
+		mgr.mu.Unlock()
+
+		// Attempted enable while disabled hits rate limit after AcquireActiveVCRoom -> slot MUST be released (not leaked).
+		_, err = mgr.setState(context.Background(), "10.0.0.1", host.SessionToken, "acc-host", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
+			RoomKey: roomKey, Enabled: true,
+		})
+		assert.ErrorIs(t, err, ErrRoomVoiceRateLimited)
+		policy.mu.Lock()
+		assert.Empty(t, policy.activeSlots, "failed enable on disabled room must release its acquired slot")
+		policy.mu.Unlock()
+
+		// Now reset state rate window cleanly (without expiring the 90s session TTL), enable,
+		// then simulate a rate-limited re-enable -> slot MUST stay held.
+		mgr.mu.Lock()
+		s.StateRate = ipRateState{}
+		mgr.mu.Unlock()
+		_, err = mgr.setState(context.Background(), "10.0.0.1", host.SessionToken, "acc-host", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
+			RoomKey: roomKey, Enabled: true,
+		})
+		require.NoError(t, err)
+		mgr.mu.Lock()
+		s.StateRate = ipRateState{WindowStart: now, Count: roomVoiceMaxStateWritesPerWindow}
+		mgr.mu.Unlock()
+		_, err = mgr.setState(context.Background(), "10.0.0.1", host.SessionToken, "acc-host", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
+			RoomKey: roomKey, Enabled: true,
+		})
+		assert.ErrorIs(t, err, ErrRoomVoiceRateLimited)
+		policy.mu.Lock()
+		assert.True(t, policy.activeSlots[roomKey], "failed enable on already-enabled room must keep active slot")
+		policy.mu.Unlock()
+	})
+
+	t.Run("stale release skips re-activated room slot", func(t *testing.T) {
+		mgr := newRoomVoiceManager()
+		defer mgr.close()
+		policy := newFakeVoicePolicy(1)
+		mgr.setPolicy(policy)
+		now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		mgr.now = func() time.Time { return now }
+
+		roomKey := strings.Repeat("8", 64)
+		host, err := mgr.joinSession(context.Background(), "10.0.0.1", "acc-host", "v2.0.0", restcommon.RoomVoiceSessionRequest{
+			RoomKey: roomKey, ClientID: 1, HostClientID: 1,
+		})
+		require.NoError(t, err)
+		_, err = mgr.setState(context.Background(), "10.0.0.1", host.SessionToken, "acc-host", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
+			RoomKey: roomKey, Enabled: true,
+		})
+		require.NoError(t, err)
+
+		// Even if an old reaper passes roomKey to releaseRoomsBestEffort, the active room's slot is preserved.
+		mgr.releaseRoomsBestEffort([]string{roomKey})
+		policy.mu.Lock()
+		assert.True(t, policy.activeSlots[roomKey])
+		assert.Empty(t, policy.releaseCalls)
+		policy.mu.Unlock()
+	})
 }

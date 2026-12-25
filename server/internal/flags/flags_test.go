@@ -181,11 +181,43 @@ func TestService_CacheETagAndActiveVCRooms(t *testing.T) {
 	assert.False(t, ok)
 
 	// Touch keeps room-1 alive; releasing frees slot for room-2.
-	require.NoError(t, svc.TouchActiveVCRoom(ctx, "room-1"))
+	touched, err := svc.TouchActiveVCRoom(ctx, "room-1")
+	require.NoError(t, err)
+	assert.True(t, touched)
 	require.NoError(t, svc.ReleaseActiveVCRoom(ctx, "room-1"))
+	touched, err = svc.TouchActiveVCRoom(ctx, "room-1")
+	require.NoError(t, err)
+	assert.False(t, touched)
 	ok, err = svc.AcquireActiveVCRoom(ctx, "room-2", 1)
 	require.NoError(t, err)
 	assert.True(t, ok)
+
+	// GlobalMaxActiveVCRooms reads the single global cap from the "on" variant regardless of A/B variant payloads.
+	hostFlag, err := store.GetFlag(ctx, rest.FlagProximityVoiceHostEnabled)
+	require.NoError(t, err)
+	hostFlag.Variants["on"] = VariantDefinition{Enabled: true, Payload: map[string]any{"max_active_vc_rooms": float64(7)}}
+	hostFlag.Variants["canary"] = VariantDefinition{Enabled: true, Payload: map[string]any{"max_active_vc_rooms": float64(99)}}
+	require.NoError(t, store.UpsertFlag(ctx, *hostFlag))
+	require.NoError(t, svc.InvalidateDefinitionsCache(ctx))
+
+	globalMax, err := svc.GlobalMaxActiveVCRooms(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), globalMax)
+
+	// Deterministic ETag stays stable across repeated evaluations with multi-key payloads.
+	hostFlag.Variants["on"] = VariantDefinition{
+		Enabled: true,
+		Payload: map[string]any{"z_key": 1, "a_key": 2, "m_key": 3, "max_active_vc_rooms": float64(7)},
+	}
+	require.NoError(t, store.UpsertFlag(ctx, *hostFlag))
+	require.NoError(t, svc.InvalidateDefinitionsCache(ctx))
+	_, detETag1, err := svc.EvaluateAll(ctx, acc, "v2.0.0")
+	require.NoError(t, err)
+	for range 20 {
+		_, detETagN, err := svc.EvaluateAll(ctx, acc, "v2.0.0")
+		require.NoError(t, err)
+		assert.Equal(t, detETag1, detETagN)
+	}
 }
 
 func TestHandler_GetFlags_AuthAndNotModified(t *testing.T) {
@@ -240,4 +272,14 @@ func TestHandler_GetFlags_AuthAndNotModified(t *testing.T) {
 	r.ServeHTTP(rec304, req304)
 	assert.Equal(t, http.StatusNotModified, rec304.Code)
 	assert.Empty(t, rec304.Body.Bytes())
+
+	// Multi-line If-None-Match headers are all inspected.
+	reqMulti := httptest.NewRequest(http.MethodGet, "/v2/flags", nil)
+	reqMulti.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	reqMulti.Header.Add("If-None-Match", `W/"stale-etag"`)
+	reqMulti.Header.Add("If-None-Match", etag)
+	recMulti := httptest.NewRecorder()
+	r.ServeHTTP(recMulti, reqMulti)
+	assert.Equal(t, http.StatusNotModified, recMulti.Code)
+	assert.Empty(t, recMulti.Body.Bytes())
 }

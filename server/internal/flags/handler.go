@@ -67,9 +67,11 @@ func RegisterPublicRoutes(api *gin.RouterGroup, authSvc *auth.Service, flagsSvc 
 		ctx.Header("Cache-Control", "private, no-cache")
 		if etag != "" {
 			ctx.Header("ETag", etag)
-			if etagMatches(ctx.GetHeader("If-None-Match"), etag) {
-				ctx.Status(http.StatusNotModified)
-				return
+			for _, candidate := range ctx.Request.Header.Values("If-None-Match") {
+				if etagMatches(candidate, etag) {
+					ctx.Status(http.StatusNotModified)
+					return
+				}
 			}
 		}
 		ctx.JSON(http.StatusOK, resp)

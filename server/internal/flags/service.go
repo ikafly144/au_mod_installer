@@ -95,7 +95,7 @@ func computeFlagsETag(accountID string, evaluated map[string]rest.EvaluatedFlag)
 		AccountID: accountID,
 		Flags:     items,
 	}
-	raw, err := json.Marshal(payload)
+	raw, err := json.Marshal(payload, json.Deterministic(true))
 	if err != nil {
 		return ""
 	}
@@ -165,6 +165,29 @@ func (s *Service) EvaluateOne(ctx context.Context, acc *auth.Account, key, clien
 	return EvaluateFlag(*target, overrides, accountID, bucketSeed, clientVersion, s.now().UTC()), nil
 }
 
+// GlobalMaxActiveVCRooms returns the single global concurrent active VC room limit
+// from proximity_voice.host_enabled's "on" variant definition (independent of caller A/B variant).
+func (s *Service) GlobalMaxActiveVCRooms(ctx context.Context) (int64, error) {
+	defs, err := s.loadDefinitions(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("load feature flags: %w", err)
+	}
+	for i := range defs {
+		if defs[i].Key != rest.FlagProximityVoiceHostEnabled {
+			continue
+		}
+		if onDef, ok := defs[i].Variants["on"]; ok {
+			return ExtractMaxActiveVCRooms(rest.EvaluatedFlag{
+				Enabled: onDef.Enabled,
+				Variant: "on",
+				Payload: onDef.Payload,
+			}, DefaultMaxActiveVCRooms), nil
+		}
+		break
+	}
+	return DefaultMaxActiveVCRooms, nil
+}
+
 // AcquireActiveVCRoom attempts to reserve or refresh a slot in the global active VC room ZSET.
 func (s *Service) AcquireActiveVCRoom(ctx context.Context, roomKey string, maxRooms int64) (bool, error) {
 	roomKey = strings.TrimSpace(roomKey)
@@ -181,13 +204,15 @@ func (s *Service) AcquireActiveVCRoom(ctx context.Context, roomKey string, maxRo
 	return s.valkey.ZAcquireWithLimit(ctx, vcActiveRoomsKey, roomKey, now.Unix(), now.Add(vcActiveRoomTTL).Unix(), maxRooms)
 }
 
-// TouchActiveVCRoom extends an existing active VC room's expiration score in Valkey.
-func (s *Service) TouchActiveVCRoom(ctx context.Context, roomKey string) error {
+// TouchActiveVCRoom extends an existing live active VC room's expiration score in Valkey.
+// Returns false if the slot is missing or already expired.
+func (s *Service) TouchActiveVCRoom(ctx context.Context, roomKey string) (bool, error) {
 	roomKey = strings.TrimSpace(roomKey)
 	if roomKey == "" || s.valkey == nil {
-		return nil
+		return true, nil
 	}
-	return s.valkey.ZTouch(ctx, vcActiveRoomsKey, roomKey, s.now().UTC().Add(vcActiveRoomTTL).Unix())
+	now := s.now().UTC()
+	return s.valkey.ZTouch(ctx, vcActiveRoomsKey, roomKey, now.Unix(), now.Add(vcActiveRoomTTL).Unix())
 }
 
 // ReleaseActiveVCRoom removes a room from the active VC room ZSET.

@@ -123,15 +123,23 @@ func (m *MemoryStore) ZAcquireWithLimit(_ context.Context, key string, member st
 	return true, nil
 }
 
-func (m *MemoryStore) ZTouch(_ context.Context, key string, member string, expireUnix int64) error {
+func (m *MemoryStore) ZTouch(_ context.Context, key string, member string, nowUnix, expireUnix int64) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if z := m.zsets[key]; z != nil {
-		if _, exists := z[member]; exists {
-			z[member] = expireUnix
-		}
+	z := m.zsets[key]
+	if z == nil {
+		return false, nil
 	}
-	return nil
+	score, exists := z[member]
+	if !exists {
+		return false, nil
+	}
+	if score <= nowUnix {
+		delete(z, member)
+		return false, nil
+	}
+	z[member] = expireUnix
+	return true, nil
 }
 
 func (m *MemoryStore) ZRem(_ context.Context, key string, members ...string) error {

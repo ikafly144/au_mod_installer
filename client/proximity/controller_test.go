@@ -713,6 +713,7 @@ func TestControllerDebugModeHostGated(t *testing.T) {
 
 	// Local host toggling DefaultHostConfig updates activeConfig and stages metadata sync.
 	ctrl.OnGameExited()
+	ctrl.SetRoomVoiceBackend(nil)
 	hostSnap := *guestSnap
 	hostSnap.HostClientID = 1
 	ctrl.OnGameSnapshot(&hostSnap)
@@ -4201,5 +4202,112 @@ func TestControllerHostVCFlagEnforcementAndErrorRevert(t *testing.T) {
 				ctrl.mu.Unlock()
 			})
 		}
+	})
+
+	t.Run("SetHostVCFlagAllowed false clears pendingHostEnable", func(t *testing.T) {
+		ctrl := NewController(&mockLobbyBackend{loggedIn: true, uid: 100}, &mockVoiceBackend{status: CallStatusDisconnected})
+		stopControllerLoop(ctrl)
+		defer ctrl.Close()
+
+		ctrl.SetHostRoomVoiceEnabled(true)
+		ctrl.mu.Lock()
+		assert.True(t, ctrl.pendingHostEnable)
+		ctrl.mu.Unlock()
+
+		ctrl.SetHostVCFlagAllowed(false)
+		ctrl.mu.Lock()
+		assert.False(t, ctrl.pendingHostEnable)
+		ctrl.mu.Unlock()
+	})
+
+	t.Run("stale denial does not clear newer pendingHostVCGen OFF intent", func(t *testing.T) {
+		for _, errVal := range []error{ErrRoomVoiceFeatureNotEnabled, ErrRoomVoiceVCCapacityReached} {
+			t.Run(errVal.Error(), func(t *testing.T) {
+				rv := newMockRoomVoiceBackend()
+				rv.setErr = errVal
+				ctrl := NewController(&mockLobbyBackend{loggedIn: true, uid: 100}, &mockVoiceBackend{status: CallStatusDisconnected})
+				stopControllerLoop(ctrl)
+				ctrl.SetRoomVoiceBackend(rv)
+				defer ctrl.Close()
+
+				roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "FLGGEN")
+				ctrl.mu.Lock()
+				ctrl.roomKey = roomKey
+				ctrl.roomVCEnabled = false
+				ctrl.roomSessionToken = "tok-1"
+				ctrl.roomSessionAuthorizedHost = true
+				newerOff := false
+				ctrl.pendingHostVCIntent = &newerOff
+				ctrl.pendingHostVCGen = 2
+				gen := ctrl.roomStateGen
+				ctrl.mu.Unlock()
+
+				ctrl.syncRoomVoiceStateAsync(roomKey, "tok-1", true, 1, gen)
+				require.Eventually(t, func() bool {
+					ctrl.mu.Lock()
+					defer ctrl.mu.Unlock()
+					return !ctrl.roomVCSyncInFlight
+				}, 2*time.Second, 10*time.Millisecond)
+
+				ctrl.mu.Lock()
+				require.NotNil(t, ctrl.pendingHostVCIntent, "newer OFF intent must be preserved")
+				assert.False(t, *ctrl.pendingHostVCIntent)
+				assert.Equal(t, uint64(2), ctrl.pendingHostVCGen)
+				ctrl.mu.Unlock()
+			})
+		}
+	})
+
+	t.Run("server-backed host waits for server approval before joining Discord lobby", func(t *testing.T) {
+		rv := newMockRoomVoiceBackend()
+		rv.setErr = ErrRoomVoiceFeatureNotEnabled
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 555}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		stopControllerLoop(ctrl)
+		ctrl.SetRoomVoiceBackend(rv)
+		defer ctrl.Close()
+
+		ctrl.OnGameSnapshot(&GameSnapshot{
+			Version: 2, Connected: true, LobbyCode: "APRV01", ServerIP: "10.0.0.1", ServerPort: 22023,
+			Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+		})
+		ctrl.SetHostRoomVoiceEnabled(true)
+		ctrl.reconcileMembership(time.Now(), true)
+
+		lobby.mu.Lock()
+		assert.Zero(t, lobby.joinCount, "must not join Discord lobby before server confirms Enabled=true")
+		lobby.mu.Unlock()
+	})
+
+	t.Run("guest_join_enabled false blocks AcceptRoomVoice and hides CanReconnectVC", func(t *testing.T) {
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 556}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		stopControllerLoop(ctrl)
+		defer ctrl.Close()
+
+		roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "GSTOFF")
+		ctrl.OnGameSnapshot(&GameSnapshot{
+			Version: 2, Connected: true, LobbyCode: "GSTOFF", ServerIP: "10.0.0.1", ServerPort: 22023,
+			Phase: PhaseLobby, HostClientID: 2, LocalClientID: 1, LocalPlayerID: 0,
+		})
+		ctrl.mu.Lock()
+		ctrl.roomKey = roomKey
+		ctrl.roomVCEnabled = true
+		ctrl.userOptedIn = false
+		ctrl.mu.Unlock()
+
+		ctrl.SetGuestVCJoinFlagAllowed(false)
+		assert.False(t, ctrl.SnapshotViewState().CanReconnectVC)
+
+		ctrl.AcceptRoomVoice()
+		assert.False(t, ctrl.SnapshotViewState().UserOptedIn)
+		assert.False(t, ctrl.AcceptRoomVoiceForRoom(roomKey))
+
+		ctrl.SetGuestVCJoinFlagAllowed(true)
+		assert.True(t, ctrl.SnapshotViewState().CanReconnectVC)
+		assert.True(t, ctrl.AcceptRoomVoiceForRoom(roomKey))
+		assert.True(t, ctrl.SnapshotViewState().UserOptedIn)
 	})
 }
