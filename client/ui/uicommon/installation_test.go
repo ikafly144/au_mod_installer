@@ -3,14 +3,14 @@ package uicommon
 import (
 	"testing"
 
-	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
+	"github.com/ikafly144/au_mod_installer/v2/client/core"
 )
 
 func TestFormatInstallOptions(t *testing.T) {
 	t.Run("distinct launchers use clean names", func(t *testing.T) {
-		installs := []aumgr.DetectedInstallation{
-			{Path: `C:\Steam\steamapps\common\Among Us`, Launcher: aumgr.LauncherSteam},
-			{Path: `C:\Program Files\Epic Games\AmongUs`, Launcher: aumgr.LauncherEpicGames},
+		installs := []core.DetectedInstallation{
+			{Path: `C:\Steam\steamapps\common\Among Us`, Launcher: core.LauncherSteam},
+			{Path: `C:\Program Files\Epic Games\AmongUs`, Launcher: core.LauncherEpicGames},
 		}
 		opts, mapping := formatInstallOptions(installs, "Manual Selection")
 		if len(opts) != 3 {
@@ -25,9 +25,9 @@ func TestFormatInstallOptions(t *testing.T) {
 	})
 
 	t.Run("duplicate launcher types include path disambiguator", func(t *testing.T) {
-		installs := []aumgr.DetectedInstallation{
-			{Path: `C:\Steam\steamapps\common\Among Us`, Launcher: aumgr.LauncherSteam},
-			{Path: `D:\Games\Among Us`, Launcher: aumgr.LauncherSteam},
+		installs := []core.DetectedInstallation{
+			{Path: `C:\Steam\steamapps\common\Among Us`, Launcher: core.LauncherSteam},
+			{Path: `D:\Games\Among Us`, Launcher: core.LauncherSteam},
 		}
 		opts, mapping := formatInstallOptions(installs, "Manual Selection")
 		if len(opts) != 3 {

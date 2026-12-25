@@ -47,6 +47,37 @@ func TestDetectLauncherTypeFromFilesInCustomLocation(t *testing.T) {
 		}
 	})
 
+	t.Run("epic via .eg_store directory beats bundled steam_api64.dll", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "CustomEpicWithSteamDLL")
+		if err := os.MkdirAll(filepath.Join(dir, ".eg_store"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		dllPath := filepath.Join(dir, "Among Us_Data", "Plugins", "x86_64", "steam_api64.dll")
+		if err := os.MkdirAll(filepath.Dir(dllPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dllPath, []byte("stub"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectLauncherType(dir); got != LauncherEpicGames {
+			t.Fatalf("DetectLauncherType(%q) = %v, want %v", dir, got, LauncherEpicGames)
+		}
+	})
+
+	t.Run("epic path heuristic beats bundled steam_api64.dll when no .egstore exists", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "Epic Games", "AmongUs")
+		dllPath := filepath.Join(dir, "Among Us_Data", "Plugins", "x86_64", "steam_api64.dll")
+		if err := os.MkdirAll(filepath.Dir(dllPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dllPath, []byte("stub"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectLauncherType(dir); got != LauncherEpicGames {
+			t.Fatalf("DetectLauncherType(%q) = %v, want %v", dir, got, LauncherEpicGames)
+		}
+	})
+
 	t.Run("microsoft via AppxManifest.xml in parent or dir", func(t *testing.T) {
 		parent := filepath.Join(t.TempDir(), "CustomXbox")
 		contentDir := filepath.Join(parent, "Content")
@@ -61,9 +92,16 @@ func TestDetectLauncherTypeFromFilesInCustomLocation(t *testing.T) {
 		}
 	})
 
-	t.Run("itch via .itch directory in custom dir", func(t *testing.T) {
+	t.Run("itch via .itch directory beats bundled steam_api.dll", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "PortableItch")
 		if err := os.MkdirAll(filepath.Join(dir, ".itch"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		dllPath := filepath.Join(dir, "Among Us_Data", "Plugins", "x86", "steam_api.dll")
+		if err := os.MkdirAll(filepath.Dir(dllPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dllPath, []byte("stub"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if got := DetectLauncherType(dir); got != LauncherItch {

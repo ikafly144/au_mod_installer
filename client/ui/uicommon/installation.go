@@ -8,15 +8,15 @@ import (
 
 	"fyne.io/fyne/v2/lang"
 
-	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
+	"github.com/ikafly144/au_mod_installer/v2/client/core"
 )
 
 func manualSelectLabel() string {
 	return lang.LocalizeKey("installer.manual_select", "Manual Selection")
 }
 
-func formatInstallOptions(installations []aumgr.DetectedInstallation, manualLabel string) ([]string, map[string]string) {
-	counts := make(map[aumgr.LauncherType]int, len(installations))
+func formatInstallOptions(installations []core.DetectedInstallation, manualLabel string) ([]string, map[string]string) {
+	counts := make(map[core.LauncherType]int, len(installations))
 	for _, inst := range installations {
 		counts[inst.Launcher]++
 	}
@@ -26,7 +26,7 @@ func formatInstallOptions(installations []aumgr.DetectedInstallation, manualLabe
 	for _, inst := range installations {
 		base := inst.Launcher.String()
 		if base == "" {
-			base = aumgr.LauncherUnknown.String()
+			base = core.LauncherUnknown.String()
 		}
 		label := base
 		if counts[inst.Launcher] > 1 || label == manualLabel {
@@ -42,9 +42,9 @@ func formatInstallOptions(installations []aumgr.DetectedInstallation, manualLabe
 	return options, labelToPath
 }
 
-func (i *State) configureInstallOptions(installations []aumgr.DetectedInstallation, selectedPath string) {
+func (i *State) configureInstallOptions(installations []core.DetectedInstallation, selectedPath string) {
 	if len(installations) == 0 && strings.TrimSpace(selectedPath) != "" {
-		installations = []aumgr.DetectedInstallation{
+		installations = []core.DetectedInstallation{
 			{
 				Path:     filepath.Clean(selectedPath),
 				Launcher: i.Core.DetectLauncherType(selectedPath),
@@ -76,14 +76,14 @@ func (i *State) labelForPath(path string) (string, bool) {
 	return "", false
 }
 
-func (i *State) ensureOptionForPath(dir string, launcher aumgr.LauncherType) string {
+func (i *State) ensureOptionForPath(dir string, launcher core.LauncherType) string {
 	if label, ok := i.labelForPath(dir); ok {
 		return label
 	}
 	manualLabel := manualSelectLabel()
 	base := launcher.String()
 	if base == "" {
-		base = aumgr.LauncherUnknown.String()
+		base = core.LauncherUnknown.String()
 	}
 	label := base
 	if _, exists := i.InstallOptions[label]; exists || label == manualLabel {

@@ -46,18 +46,24 @@ func DetectLauncherType(amongUsDir string) LauncherType {
 	}
 	amongUsDir = filepath.Clean(amongUsDir)
 
-	// 1. Inspect files/folders inside the installation directory (works in custom locations).
-	if lt := detectLauncherFromFiles(amongUsDir); lt != LauncherUnknown {
+	// 1. Inspect store-exclusive files/folders inside the installation directory (works in custom locations).
+	if lt := detectLauncherFromStrongFiles(amongUsDir); lt != LauncherUnknown {
 		return lt
 	}
 
-	// 2. Match against launcher metadata (Steam libraryfolders.vdf, Epic manifests, AppModel).
+	// 2. Match against launcher metadata (Epic manifests, Microsoft AppModel, Steam libraryfolders.vdf).
 	if lt := detectLauncherFromMetadata(amongUsDir); lt != LauncherUnknown {
 		return lt
 	}
 
 	// 3. Fallback to case-insensitive path heuristics.
-	return detectLauncherFromPath(amongUsDir)
+	if lt := detectLauncherFromPath(amongUsDir); lt != LauncherUnknown {
+		return lt
+	}
+
+	// 4. Last-resort fallback for moved Steam installs that only retain Steamworks plugin DLLs.
+	// Checked last because non-Steam Unity builds (e.g. Epic Games) may also bundle steam_api DLLs.
+	return detectLauncherFromWeakFiles(amongUsDir)
 }
 
 func detectLauncherFromPath(amongUsDir string) LauncherType {

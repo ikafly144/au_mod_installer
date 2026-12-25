@@ -72,16 +72,20 @@ func deduplicateInstallations(items []DetectedInstallation) []DetectedInstallati
 	return out
 }
 
-func detectLauncherFromFiles(dir string) LauncherType {
+// detectLauncherFromStrongFiles checks store-exclusive files/directories that do not
+// collide across platforms (e.g., Epic Games builds can bundle steam_api DLLs).
+func detectLauncherFromStrongFiles(dir string) LauncherType {
 	if dir == "" {
 		return LauncherUnknown
 	}
+	parentDir := filepath.Dir(dir)
 
 	// Microsoft Store / Xbox (MSIX / GDK packaging)
 	msMarkers := []string{
 		filepath.Join(dir, "AppxManifest.xml"),
 		filepath.Join(dir, "MicrosoftGame.config"),
-		filepath.Join(filepath.Dir(dir), "AppxManifest.xml"),
+		filepath.Join(parentDir, "AppxManifest.xml"),
+		filepath.Join(parentDir, "MicrosoftGame.config"),
 	}
 	for _, marker := range msMarkers {
 		if fileExists(marker) {
@@ -89,31 +93,65 @@ func detectLauncherFromFiles(dir string) LauncherType {
 		}
 	}
 
-	// Steam (Steamworks DLLs or steam_appid.txt)
-	steamMarkers := []string{
+	// Epic Games (.egstore / .eg_store metadata directory created by Epic Games Launcher)
+	epicMarkers := []string{
+		filepath.Join(dir, ".egstore"),
+		filepath.Join(dir, ".eg_store"),
+		filepath.Join(parentDir, ".egstore"),
+		filepath.Join(parentDir, ".eg_store"),
+	}
+	for _, marker := range epicMarkers {
+		if pathExists(marker) {
+			return LauncherEpicGames
+		}
+	}
+
+	// itch.io (.itch directory created by itch app)
+	itchMarkers := []string{
+		filepath.Join(dir, ".itch"),
+		filepath.Join(parentDir, ".itch"),
+	}
+	for _, marker := range itchMarkers {
+		if dirExists(marker) {
+			return LauncherItch
+		}
+	}
+
+	// Steam (steam_appid.txt or Steam appmanifest_945360.acf in ../../steamapps)
+	if fileExists(filepath.Join(dir, "steam_appid.txt")) {
+		return LauncherSteam
+	}
+	steamAppsDir := filepath.Dir(parentDir)
+	if fileExists(filepath.Join(steamAppsDir, "appmanifest_945360.acf")) {
+		return LauncherSteam
+	}
+
+	return LauncherUnknown
+}
+
+// detectLauncherFromWeakFiles checks plugin DLLs that may be bundled in non-Steam builds,
+// so it must only run after strong file markers, launcher metadata, and path heuristics.
+func detectLauncherFromWeakFiles(dir string) LauncherType {
+	if dir == "" {
+		return LauncherUnknown
+	}
+	steamDLLMarkers := []string{
 		filepath.Join(dir, "Among Us_Data", "Plugins", "x86", "steam_api.dll"),
 		filepath.Join(dir, "Among Us_Data", "Plugins", "x86_64", "steam_api64.dll"),
 		filepath.Join(dir, "Among Us_Data", "Plugins", "steam_api.dll"),
 		filepath.Join(dir, "Among Us_Data", "Plugins", "steam_api64.dll"),
-		filepath.Join(dir, "steam_appid.txt"),
 	}
-	for _, marker := range steamMarkers {
+	for _, marker := range steamDLLMarkers {
 		if fileExists(marker) {
 			return LauncherSteam
 		}
 	}
-
-	// Epic Games (.egstore directory created by Epic Games Launcher)
-	if dirExists(filepath.Join(dir, ".egstore")) {
-		return LauncherEpicGames
-	}
-
-	// itch.io (.itch directory created by itch app)
-	if dirExists(filepath.Join(dir, ".itch")) {
-		return LauncherItch
-	}
-
 	return LauncherUnknown
+}
+
+func pathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func fileExists(path string) bool {
