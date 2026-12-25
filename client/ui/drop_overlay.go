@@ -9,6 +9,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/lang"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -29,7 +30,7 @@ func newDropOverlay(w fyne.Window) *dropOverlay {
 	backdrop := canvas.NewRectangle(color.NRGBA{R: 0, G: 0, B: 0, A: 145})
 
 	cardMinSize := canvas.NewRectangle(color.Transparent)
-	cardMinSize.SetMinSize(fyne.NewSize(360, 150))
+	cardMinSize.SetMinSize(fyne.NewSize(400, 160))
 
 	cardBg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
 	cardBg.StrokeColor = theme.Color(theme.ColorNamePrimary)
@@ -47,12 +48,14 @@ func newDropOverlay(w fyne.Window) *dropOverlay {
 
 	cardContent := container.NewPadded(
 		container.NewVBox(
+			layout.NewSpacer(),
 			container.NewCenter(iconHolder),
 			title,
 			subtitle,
+			layout.NewSpacer(),
 		),
 	)
-	card := container.NewStack(cardMinSize, cardBg, container.NewCenter(cardContent))
+	card := container.NewStack(cardMinSize, cardBg, cardContent)
 	root := container.NewStack(backdrop, container.NewCenter(card))
 
 	return &dropOverlay{
