@@ -8,17 +8,105 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"uuid"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/bundled/lobbyutils"
 	"github.com/ikafly144/au_mod_installer/v2/client/bundled/profileisolation"
 	"github.com/ikafly144/au_mod_installer/v2/common/rest/model"
+	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
 	"github.com/ikafly144/au_mod_installer/v2/pkg/modmgr"
 	"github.com/ikafly144/au_mod_installer/v2/pkg/profile"
 	"github.com/ikafly144/au_mod_installer/v2/pkg/progress"
 )
+
+var (
+	// ErrBundledLobbyUtilsMissing indicates the bundled LobbyUtils.dll asset is unavailable.
+	ErrBundledLobbyUtilsMissing = errors.New("bundled LobbyUtils.dll not found")
+	// ErrBundledProfileIsolationMissing indicates the bundled ProfileIsolationPatcher.dll asset is unavailable.
+	ErrBundledProfileIsolationMissing = errors.New("bundled ProfileIsolationPatcher.dll not found")
+)
+
+// GameVersionMismatchError reports a mismatch between the room's and installed Among Us versions.
+type GameVersionMismatchError struct {
+	RoomVersion string
+	GameVersion string
+}
+
+func (e *GameVersionMismatchError) Error() string {
+	return fmt.Sprintf("game version mismatch: room=%s installed=%s", e.RoomVersion, e.GameVersion)
+}
+
+// LauncherVersionMismatchError reports a mismatch between the room's and local launcher versions.
+type LauncherVersionMismatchError struct {
+	RoomVersion     string
+	LauncherVersion string
+}
+
+func (e *LauncherVersionMismatchError) Error() string {
+	return fmt.Sprintf("launcher version mismatch: room=%s local=%s", e.RoomVersion, e.LauncherVersion)
+}
+
+// IsKnownLauncherName reports whether name matches a recognized game launcher.
+func (a *App) IsKnownLauncherName(name string) bool {
+	return aumgr.LauncherFromString(name) != aumgr.LauncherUnknown
+}
+
+// NeedsEpicLogin reports whether launching gamePath requires authenticating with Epic Games.
+func (a *App) NeedsEpicLogin(gamePath string) bool {
+	if a.DetectLauncherType(gamePath) != aumgr.LauncherEpicGames {
+		return false
+	}
+	return a.Epic == nil || !a.Epic.HasValidSession()
+}
+
+// ValidateJoinLaunch checks installed game and launcher versions against joinInfo.
+func (a *App) ValidateJoinLaunch(gamePath string, joinInfo *LaunchJoinInfo) error {
+	if joinInfo == nil {
+		return nil
+	}
+	if joinInfo.GameVersion != "" {
+		gameVersion, err := aumgr.GetVersion(gamePath)
+		if err == nil && gameVersion != "" && joinInfo.GameVersion != gameVersion {
+			return &GameVersionMismatchError{
+				RoomVersion: joinInfo.GameVersion,
+				GameVersion: gameVersion,
+			}
+		}
+	}
+	if matched, normRoom, normLocal := versioning.CheckLauncherVersionMatch(joinInfo.LauncherVersion, a.Version); !matched {
+		return &LauncherVersionMismatchError{
+			RoomVersion:     normRoom,
+			LauncherVersion: normLocal,
+		}
+	}
+	return nil
+}
+
+// UpdateProfileLaunchMetrics records play duration and last launch timestamp for profileID.
+func (a *App) UpdateProfileLaunchMetrics(profileID uuid.UUID, startedAt, finishedAt time.Time) error {
+	prof, found := a.ProfileManager.Get(profileID)
+	if !found {
+		return nil
+	}
+	if startedAt.IsZero() {
+		startedAt = finishedAt
+	}
+	if finishedAt.After(startedAt) {
+		prof.AddPlayDuration(finishedAt.Sub(startedAt))
+	}
+	prof.LastLaunchedAt = finishedAt
+	prof.UpdatedAt = finishedAt
+	if err := a.ProfileManager.Add(prof); err != nil {
+		return fmt.Errorf("failed to save profile launch metrics: %w", err)
+	}
+	if a.OnProfileMetricsUpdated != nil {
+		a.OnProfileMetricsUpdated(profileID)
+	}
+	return nil
+}
 
 type LaunchJoinInfo struct {
 	LobbyCode       string
@@ -109,6 +197,9 @@ func (a *App) bundledFilesForProfile(prof profile.Profile, resolvedVersions []mo
 	if prof.IsLobbyUtilsEnabled() {
 		asset, err := a.ResolveBundledLobbyUtils()
 		if err != nil {
+			if errors.Is(err, lobbyutils.ErrNotAvailable) {
+				return nil, fmt.Errorf("%w: %w", ErrBundledLobbyUtilsMissing, err)
+			}
 			return nil, err
 		}
 		files = append(files, modmgr.BundledFile{
@@ -125,6 +216,9 @@ func (a *App) bundledFilesForProfile(prof profile.Profile, resolvedVersions []mo
 	if HasBepInExDependency(resolvedVersions) {
 		asset, err := a.ResolveBundledProfileIsolation()
 		if err != nil {
+			if errors.Is(err, profileisolation.ErrNotAvailable) {
+				return nil, fmt.Errorf("%w: %w", ErrBundledProfileIsolationMissing, err)
+			}
 			return nil, err
 		}
 		files = append(files, modmgr.BundledFile{

@@ -16,8 +16,6 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/v2/client/core"
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
-	"github.com/ikafly144/au_mod_installer/v2/client/hotkey"
-	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
 	"github.com/ikafly144/au_mod_installer/v2/client/rest"
 	"github.com/ikafly144/au_mod_installer/v2/pkg/profile"
 )
@@ -141,6 +139,11 @@ func NewState(w fyne.Window, version string, options ...Option) (*State, error) 
 			s.OnLobbyInfoUpdated(info)
 		}
 	}
+	app.OnProfileMetricsUpdated = func(profileID uuid.UUID) {
+		if s.OnProfileMetricsUpdated != nil {
+			s.OnProfileMetricsUpdated(profileID)
+		}
+	}
 
 	return &s, nil
 }
@@ -169,15 +172,9 @@ type State struct {
 	Rest           rest.Client
 	ProfileManager *profile.Manager
 
-	HotkeyManager       *hotkey.Manager
-	VoiceSim            *proximity.Simulator
 	ProximitySimEnabled bool
-	voiceCleanupMu      sync.Mutex
-	voiceCleanups       []func()
 	voiceTestStopMu     sync.Mutex
 	voiceTestStoppers   []func()
-	voicePrefsChangedMu sync.Mutex
-	voicePrefsChanged   []func(VoicePreferences)
 
 	ModInstalledInfo *widget.Label
 	InstallSelect    *widget.Select
@@ -220,36 +217,6 @@ func (s *State) AddOnGameExitedListener(listener func(uuid.UUID)) {
 	s.gameExitedMu.Lock()
 	s.onGameExitedListeners = append(s.onGameExitedListeners, listener)
 	s.gameExitedMu.Unlock()
-}
-
-// RegisterVoiceCleanup registers a callback invoked during ShutdownVoiceSubsystem.
-func (s *State) RegisterVoiceCleanup(fn func()) {
-	if fn == nil {
-		return
-	}
-	s.voiceCleanupMu.Lock()
-	s.voiceCleanups = append(s.voiceCleanups, fn)
-	s.voiceCleanupMu.Unlock()
-}
-
-// RegisterVoicePrefsChanged registers a listener invoked when persisted voice preferences change outside settings.
-func (s *State) RegisterVoicePrefsChanged(fn func(VoicePreferences)) {
-	if fn == nil {
-		return
-	}
-	s.voicePrefsChangedMu.Lock()
-	s.voicePrefsChanged = append(s.voicePrefsChanged, fn)
-	s.voicePrefsChangedMu.Unlock()
-}
-
-// NotifyVoicePrefsChanged notifies registered listeners about updated voice preferences.
-func (s *State) NotifyVoicePrefsChanged(vp VoicePreferences) {
-	s.voicePrefsChangedMu.Lock()
-	cbs := append([]func(VoicePreferences){}, s.voicePrefsChanged...)
-	s.voicePrefsChangedMu.Unlock()
-	for _, fn := range cbs {
-		fn(vp)
-	}
 }
 
 // RegisterVoiceTestStopper registers a callback invoked when voice settings leave view or hide to tray.
