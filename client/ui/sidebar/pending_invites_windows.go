@@ -3,8 +3,6 @@
 package sidebar
 
 import (
-	"strings"
-
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
@@ -12,63 +10,19 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
-	discordsdk "github.com/ikafly144/discord_social_sdk"
-
+	"github.com/ikafly144/au_mod_installer/v2/client/core/invites"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
 )
-
-// EnqueueInvite takes ownership of invite and displays it in the top pending section.
-// The invite is automatically dropped on duplicate, dismiss, expiry (5 min), or Close().
-func (s *FriendsSidebar) EnqueueInvite(invite *discordsdk.ActivityInvite, senderName string) {
-	if invite == nil {
-		return
-	}
-	added := s.pendingStore.Add(PendingEntry[*discordsdk.ActivityInvite]{
-		Kind:       PendingKindInvite,
-		MessageID:  invite.MessageId(),
-		SenderID:   invite.SenderId(),
-		SenderName: strings.TrimSpace(senderName),
-		PartyID:    strings.TrimSpace(invite.PartyId()),
-		Payload:    invite,
-	})
-	if added {
-		fyne.Do(s.renderPending)
-	}
-}
-
-// EnqueueJoinRequest takes ownership of invite and displays it in the top pending section.
-// The invite is automatically dropped on duplicate/replacement, dismiss, room leave, expiry (5 min), or Close().
-func (s *FriendsSidebar) EnqueueJoinRequest(invite *discordsdk.ActivityInvite, senderName string) {
-	if invite == nil {
-		return
-	}
-	added := s.pendingStore.Add(PendingEntry[*discordsdk.ActivityInvite]{
-		Kind:       PendingKindJoinRequest,
-		MessageID:  invite.MessageId(),
-		SenderID:   invite.SenderId(),
-		SenderName: strings.TrimSpace(senderName),
-		PartyID:    strings.TrimSpace(invite.PartyId()),
-		Payload:    invite,
-	})
-	if added {
-		fyne.Do(s.renderPending)
-	}
-}
-
-// ClearPendingJoinRequests removes and drops all unanswered incoming join requests
-// (for example, when the host leaves or unpublishes a room).
-func (s *FriendsSidebar) ClearPendingJoinRequests() {
-	if s.pendingStore.ClearByKind(PendingKindJoinRequest) > 0 {
-		fyne.Do(s.renderPending)
-	}
-}
 
 func (s *FriendsSidebar) renderPending() {
 	if s.pendingContainer == nil || s.pendingListBox == nil {
 		return
 	}
-	entries := s.pendingStore.Snapshot()
+	var entries []invites.PendingInvite
+	if s.state != nil && s.state.Core != nil && s.state.Core.Invites != nil {
+		entries = s.state.Core.Invites.Snapshot()
+	}
 	if len(entries) == 0 {
 		s.pendingListBox.Objects = nil
 		s.pendingListBox.Refresh()
@@ -85,7 +39,7 @@ func (s *FriendsSidebar) renderPending() {
 	s.pendingContainer.Show()
 }
 
-func (s *FriendsSidebar) buildPendingCard(snap PendingEntrySnapshot) fyne.CanvasObject {
+func (s *FriendsSidebar) buildPendingCard(snap invites.PendingInvite) fyne.CanvasObject {
 	nameText := snap.SenderName
 	if nameText == "" {
 		nameText = lang.LocalizeKey("topbar.you.guest", "Guest")
@@ -95,7 +49,7 @@ func (s *FriendsSidebar) buildPendingCard(snap PendingEntrySnapshot) fyne.Canvas
 	nameLabel.Truncation = fyne.TextTruncateEllipsis
 
 	kindText := lang.LocalizeKey("sidebar.pending.kind_invite", "Room Invite")
-	if snap.Kind == PendingKindJoinRequest {
+	if snap.Kind == invites.KindJoinRequest {
 		kindText = lang.LocalizeKey("sidebar.pending.kind_join_request", "Join Request")
 	}
 	kindLabel := uitheme.NewSecondaryLabel(kindText)
@@ -106,36 +60,31 @@ func (s *FriendsSidebar) buildPendingCard(snap PendingEntrySnapshot) fyne.Canvas
 	kind := snap.Kind
 
 	acceptBtn := widget.NewButtonWithIcon("", theme.ConfirmIcon(), func() {
-		entry, ok := s.pendingStore.Take(id)
-		if !ok {
-			s.renderPending()
-			return
-		}
-		s.renderPending()
 		switch kind {
-		case PendingKindInvite:
+		case invites.KindInvite:
 			if s.cb.OnAcceptInvite != nil {
-				s.cb.OnAcceptInvite(entry.Payload)
-			} else if entry.Payload != nil {
-				entry.Payload.Drop()
+				s.cb.OnAcceptInvite(id)
+			} else if s.state != nil && s.state.Core != nil && s.state.Core.Invites != nil {
+				s.state.Core.Invites.Dismiss(id)
 			}
-		case PendingKindJoinRequest:
+		case invites.KindJoinRequest:
 			if s.cb.OnAcceptJoinRequest != nil {
-				s.cb.OnAcceptJoinRequest(entry.Payload)
-			} else if entry.Payload != nil {
-				entry.Payload.Drop()
+				s.cb.OnAcceptJoinRequest(id)
+			} else if s.state != nil && s.state.Core != nil && s.state.Core.Invites != nil {
+				s.state.Core.Invites.Dismiss(id)
 			}
 		default:
-			if entry.Payload != nil {
-				entry.Payload.Drop()
+			if s.state != nil && s.state.Core != nil && s.state.Core.Invites != nil {
+				s.state.Core.Invites.Dismiss(id)
 			}
 		}
 	})
 	acceptBtn.Importance = widget.HighImportance
 
 	rejectBtn := widget.NewButtonWithIcon("", theme.CancelIcon(), func() {
-		s.pendingStore.Dismiss(id)
-		s.renderPending()
+		if s.state != nil && s.state.Core != nil && s.state.Core.Invites != nil {
+			s.state.Core.Invites.Dismiss(id)
+		}
 	})
 	rejectBtn.Importance = widget.LowImportance
 

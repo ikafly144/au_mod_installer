@@ -21,7 +21,7 @@ type UserProfileSnapshot struct {
 	DisplayName string
 	Username    string
 	AvatarURL   string
-	Status      discord.StatusType
+	Status      PresenceStatus
 }
 
 // CurrentUserProfile returns the signed-in Discord user's profile snapshot without leaking UserHandle.
@@ -39,7 +39,7 @@ func (s *DiscordService) CurrentUserProfile() (UserProfileSnapshot, bool) {
 		DisplayName: displayNameForUser(&user),
 		Username:    strings.TrimSpace(user.Username()),
 		AvatarURL:   avatarURLForUser(&user),
-		Status:      user.Status(),
+		Status:      presenceStatusFromSDK(user.Status()),
 	}, true
 }
 
@@ -66,15 +66,13 @@ type RelationshipEntry struct {
 	DisplayName     string
 	Username        string
 	AvatarURL       string
-	Status          discord.StatusType
+	Status          PresenceStatus
 	PlayingModOfUs  bool
 	ActivityDetails string
 	PartyID         string
 	CanJoin         bool
 	InSameSession   bool
 	IsDiscordFriend bool
-	DiscordType     discord.RelationshipType
-	GameType        discord.RelationshipType
 	IsSpam          bool
 }
 
@@ -120,9 +118,7 @@ func buildRelationshipEntry(rel *discord.RelationshipHandle, user *discord.UserH
 		DisplayName:     displayNameForUser(user),
 		Username:        strings.TrimSpace(user.Username()),
 		AvatarURL:       avatarURLForUser(user),
-		Status:          user.Status(),
-		DiscordType:     rel.DiscordRelationshipType(),
-		GameType:        rel.GameRelationshipType(),
+		Status:          presenceStatusFromSDK(user.Status()),
 		IsDiscordFriend: rel.DiscordRelationshipType() == discord.RelationshipTypeFriend,
 		IsSpam:          rel.IsSpamRequest(),
 	}

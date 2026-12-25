@@ -19,8 +19,6 @@ import (
 
 	"uuid"
 
-	discordsdk "github.com/ikafly144/discord_social_sdk"
-
 	"github.com/ikafly144/au_mod_installer/v2/client/core"
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
 	"github.com/ikafly144/au_mod_installer/v2/client/platform/notify"
@@ -473,41 +471,26 @@ func (l *Launcher) GetMyLobbyContext() (lobbyHash string, shareURL string) {
 	return lobbyHash, shareURL
 }
 
-// AcceptPendingActivityInvite takes ownership of invite, accepts it via Discord SDK,
+// AcceptPendingActivityInvite accepts the pending invite via Core.Invites
 // and forwards the resolved join secret to the standard join/VC prompt flow.
-func (l *Launcher) AcceptPendingActivityInvite(invite *discordsdk.ActivityInvite) {
-	if invite == nil {
+func (l *Launcher) AcceptPendingActivityInvite(inviteID string) {
+	if l.state == nil || l.state.Core == nil || l.state.Core.Invites == nil {
 		return
 	}
-	if l.state == nil || l.state.Core == nil || l.state.Core.DiscordService == nil {
-		invite.Drop()
-		return
-	}
-	client := l.state.Core.DiscordService.Client()
-	if client == nil {
-		invite.Drop()
-		return
-	}
-	client.AcceptActivityInvite(invite, func(result *discordsdk.ClientResult, secret string) {
-		defer invite.Drop()
-		if result == nil || !result.Successful() || secret == "" {
+	l.state.Core.Invites.AcceptInvite(inviteID, func(secret string, err error) {
+		if err != nil || secret == "" {
 			return
 		}
 		l.handleJoinLinkWithVoiceDecision(secret, proximity.RoomDecisionUndecided, false)
 	})
 }
 
-// AcceptPendingJoinRequest takes ownership of invite and sends approval via Discord SDK.
-func (l *Launcher) AcceptPendingJoinRequest(invite *discordsdk.ActivityInvite) {
-	if invite == nil {
+// AcceptPendingJoinRequest sends approval for the pending join request via Core.Invites.
+func (l *Launcher) AcceptPendingJoinRequest(inviteID string) {
+	if l.state == nil || l.state.Core == nil || l.state.Core.Invites == nil {
 		return
 	}
-	if l.state == nil || l.state.Core == nil || l.state.Core.DiscordService == nil {
-		invite.Drop()
-		return
-	}
-	l.state.Core.DiscordService.SendActivityJoinRequestReply(invite, func(err error) {
-		defer invite.Drop()
+	l.state.Core.Invites.AcceptJoinRequest(inviteID, func(err error) {
 		if err != nil {
 			fyne.Do(func() {
 				l.state.ShowErrorDialog(err)

@@ -25,8 +25,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
 
-	discordsdk "github.com/ikafly144/discord_social_sdk"
-
+	"github.com/ikafly144/au_mod_installer/v2/client/discord"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
 )
 
@@ -48,15 +47,15 @@ var (
 )
 
 // DiscordStatusColor maps a Discord presence status to its indicator color.
-func DiscordStatusColor(status discordsdk.StatusType) color.Color {
+func DiscordStatusColor(status discord.PresenceStatus) color.Color {
 	switch status {
-	case discordsdk.StatusTypeOnline:
+	case discord.PresenceOnline:
 		return discordStatusOnlineColor
-	case discordsdk.StatusTypeIdle, discordsdk.StatusTypeStreaming:
+	case discord.PresenceIdle, discord.PresenceStreaming:
 		return discordStatusIdleColor
-	case discordsdk.StatusTypeDnd:
+	case discord.PresenceDnd:
 		return discordStatusDndColor
-	case discordsdk.StatusTypeOffline, discordsdk.StatusTypeInvisible:
+	case discord.PresenceOffline, discord.PresenceInvisible:
 		return discordStatusOfflineColor
 	default:
 		return discordStatusOfflineColor
@@ -64,7 +63,7 @@ func DiscordStatusColor(status discordsdk.StatusType) color.Color {
 }
 
 // DiscordStatusPriority sorts playing/joinable Mod of Us friends above other online and offline friends.
-func DiscordStatusPriority(status discordsdk.StatusType, isPlayingModOfUs, canJoin, inSameSession bool) int {
+func DiscordStatusPriority(status discord.PresenceStatus, isPlayingModOfUs, canJoin, inSameSession bool) int {
 	if isPlayingModOfUs {
 		if inSameSession {
 			return 0
@@ -75,13 +74,13 @@ func DiscordStatusPriority(status discordsdk.StatusType, isPlayingModOfUs, canJo
 		return 2
 	}
 	switch status {
-	case discordsdk.StatusTypeOnline:
+	case discord.PresenceOnline:
 		return 3
-	case discordsdk.StatusTypeIdle, discordsdk.StatusTypeStreaming:
+	case discord.PresenceIdle, discord.PresenceStreaming:
 		return 4
-	case discordsdk.StatusTypeDnd:
+	case discord.PresenceDnd:
 		return 5
-	case discordsdk.StatusTypeOffline, discordsdk.StatusTypeInvisible:
+	case discord.PresenceOffline, discord.PresenceInvisible:
 		return 6
 	default:
 		return 7
@@ -269,7 +268,7 @@ func (c *DiscordAvatarCache) ensureLoadedURL(userID uint64, safeURL string, onLo
 }
 
 // NewDiscordAvatarWidget builds a square Discord avatar with a bottom-right status indicator dot.
-func NewDiscordAvatarWidget(cache *DiscordAvatarCache, userID uint64, avatarURL string, status discordsdk.StatusType, avatarSize, statusSize float32) fyne.CanvasObject {
+func NewDiscordAvatarWidget(cache *DiscordAvatarCache, userID uint64, avatarURL string, status discord.PresenceStatus, avatarSize, statusSize float32) fyne.CanvasObject {
 	avatarBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
 	avatarBg.CornerRadius = uitheme.IconCornerRadius
 	avatarBg.SetMinSize(fyne.NewSquareSize(avatarSize))

@@ -26,8 +26,6 @@ import (
 
 	"uuid"
 
-	discordsdk "github.com/ikafly144/discord_social_sdk"
-
 	"github.com/ikafly144/au_mod_installer/v2/client/core"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/profiles"
 	"github.com/ikafly144/au_mod_installer/v2/client/platform/notify"
@@ -81,8 +79,6 @@ type Launcher struct {
 	profileIconFetched map[uuid.UUID]bool
 
 	callbackMu              sync.RWMutex
-	onPendingInvite         func(invite *discordsdk.ActivityInvite, senderName string)
-	onPendingJoinRequest    func(invite *discordsdk.ActivityInvite, senderName string)
 	onRoomShareStateChanged func(hasActiveShare bool)
 
 	canLaunchListener binding.DataListener
@@ -178,9 +174,26 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 }
 
 func (l *Launcher) init() {
-	client := l.state.Core.DiscordService.Client()
-	client.SetActivityJoinCallback(l.HandleJoinLink)
-	l.state.Core.DiscordService.AddActivityInviteCallback(l.handleActivityInvite)
+	l.state.Core.BindDiscordActivityHandlers(l.HandleJoinLink, core.InviteEventHandlers{
+		OnInviteReceived: func(senderName string) {
+			notify.Notify(
+				lang.LocalizeKey("notification.invite.title", "Game Invite Received"),
+				lang.LocalizeKey("notification.invite.message_from_user", "{{.Name}} has invited you to join their game.", map[string]any{"Name": senderName}),
+			)
+		},
+		OnJoinRequestReceived: func(senderName string) {
+			notify.Notify(
+				lang.LocalizeKey("notification.join_request.title", "Join Request Received"),
+				lang.LocalizeKey("notification.join_request.message", "{{.Name}} has requested to join your game.", map[string]any{"Name": senderName}),
+			)
+		},
+		OnJoinRequestAutoAccepted: func(senderName string) {
+			notify.Notify(
+				lang.LocalizeKey("notification.join_request_auto_accepted.title", "Join Request Auto-Accepted"),
+				lang.LocalizeKey("notification.join_request_auto_accepted.message", "Automatically accepted {{.Name}}'s join request.", map[string]any{"Name": senderName}),
+			)
+		},
+	})
 
 	l.state.OnSharedURIReceived = func(uri string) {
 		l.state.SharedURI = uri
