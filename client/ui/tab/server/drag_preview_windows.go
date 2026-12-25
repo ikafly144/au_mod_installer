@@ -132,7 +132,7 @@ func (p *serverDragPreview) Hide() {
 		return
 	}
 	if p.window != nil && p.window.Canvas() != nil && p.root != nil {
-		p.window.Canvas().Overlays().Remove(p.root)
+		removeOverlayPreservingAbove(p.window.Canvas().Overlays(), p.root)
 	}
 	p.window = nil
 	p.root = nil

@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/widget"
 )
 
 func TestComputeCropRect(t *testing.T) {
@@ -152,5 +154,48 @@ func TestComputeDropDestination(t *testing.T) {
 					tc.from, tc.slot, tc.count, to, moved, tc.wantTo, tc.wantMoved)
 			}
 		})
+	}
+}
+
+func TestClampFloat32(t *testing.T) {
+	if got := clampFloat32(5, 10, 20); got != 10 {
+		t.Fatalf("clampFloat32(5,10,20) = %v, want 10", got)
+	}
+	if got := clampFloat32(25, 10, 20); got != 20 {
+		t.Fatalf("clampFloat32(25,10,20) = %v, want 20", got)
+	}
+	if got := clampFloat32(15, 10, 20); got != 15 {
+		t.Fatalf("clampFloat32(15,10,20) = %v, want 15", got)
+	}
+	if got := clampFloat32(15, 20, 10); got != 15 {
+		t.Fatalf("clampFloat32(15,20,10) = %v, want 15", got)
+	}
+}
+
+func TestRemoveOverlayPreservingAbove(t *testing.T) {
+	app := test.NewTempApp(t)
+	w := app.NewWindow("test")
+	w.Resize(fyne.NewSize(800, 600))
+
+	previewObj := widget.NewLabel("preview")
+	topObj := widget.NewLabel("top-dialog")
+	wantPos := fyne.NewPos(140, 80)
+	wantSize := fyne.NewSize(300, 160)
+
+	overlays := w.Canvas().Overlays()
+	overlays.Add(previewObj)
+	overlays.Add(topObj)
+	topObj.Move(wantPos)
+	topObj.Resize(wantSize)
+
+	removeOverlayPreservingAbove(overlays, previewObj)
+
+	list := overlays.List()
+	if len(list) != 1 || list[0] != topObj {
+		t.Fatalf("expected only topObj to remain, got %d overlays", len(list))
+	}
+	if list[0].Position() != wantPos || list[0].Size() != wantSize {
+		t.Fatalf("topObj geometry = (pos=%v, size=%v), want (pos=%v, size=%v)",
+			list[0].Position(), list[0].Size(), wantPos, wantSize)
 	}
 }

@@ -113,3 +113,54 @@ func computeDropDestination(from, slot, count int) (to int, moved bool) {
 	}
 	return slot, true
 }
+
+func clampFloat32(v, minV, maxV float32) float32 {
+	if maxV < minV {
+		return v
+	}
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
+}
+
+// removeOverlayPreservingAbove removes target from overlays while restoring any
+// overlays that were stacked above it (with their original position and size).
+func removeOverlayPreservingAbove(overlays fyne.OverlayStack, target fyne.CanvasObject) {
+	if overlays == nil || target == nil {
+		return
+	}
+	list := overlays.List()
+	targetIdx := -1
+	for i, item := range list {
+		if item == target {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return
+	}
+	type savedOverlay struct {
+		obj  fyne.CanvasObject
+		pos  fyne.Position
+		size fyne.Size
+	}
+	above := make([]savedOverlay, 0, len(list)-targetIdx-1)
+	for _, item := range list[targetIdx+1:] {
+		above = append(above, savedOverlay{
+			obj:  item,
+			pos:  item.Position(),
+			size: item.Size(),
+		})
+	}
+	overlays.Remove(target)
+	for _, s := range above {
+		overlays.Add(s.obj)
+		s.obj.Resize(s.size)
+		s.obj.Move(s.pos)
+	}
+}

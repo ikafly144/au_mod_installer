@@ -644,7 +644,7 @@ func (s *ServerTab) collectVisibleRowBounds() ([]rowVerticalBounds, float32, flo
 	lineWidth := listSize.Width
 	hasRowRect := false
 	for id, obj := range s.visibleRows {
-		if id < 0 || id >= len(s.regions) || obj == nil {
+		if id < 0 || id >= len(s.regions) || obj == nil || !obj.Visible() {
 			continue
 		}
 		pos := driver.AbsolutePositionForObject(obj)
@@ -670,7 +670,7 @@ func (s *ServerTab) collectVisibleRowBounds() ([]rowVerticalBounds, float32, flo
 }
 
 func (s *ServerTab) startDragReorder(index int, rowObj, handleObj fyne.CanvasObject, ev *fyne.DragEvent) {
-	if index < 0 || index >= len(s.regions) || ev == nil {
+	if len(s.regions) <= 1 || index < 0 || index >= len(s.regions) || ev == nil {
 		return
 	}
 	pointerY, ok := s.pointerCanvasY(handleObj, ev)
@@ -700,7 +700,8 @@ func (s *ServerTab) updateDragReorder(handleObj fyne.CanvasObject, ev *fyne.Drag
 	}
 	if s.dragPreview != nil {
 		maxY := listBottom - s.dragPreview.PreviewSize().Height
-		s.dragPreview.Update(pointerY, listTop, maxY, lineX, lineWidth, lineY, hasSlot)
+		clampedLineY := clampFloat32(lineY, listTop, listBottom)
+		s.dragPreview.Update(pointerY, listTop, maxY, lineX, lineWidth, clampedLineY, hasSlot)
 	}
 }
 
