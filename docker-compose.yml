@@ -1,7 +1,7 @@
 services:
   # PostgreSQL データベース（Docker 内部ネットワーク限定・ホスト公開なし）
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     restart: unless-stopped
     networks:
       - default
