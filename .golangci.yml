@@ -47,6 +47,16 @@ linters:
               desc: "Server domain/service/store packages must not import gin; place HTTP handlers in internal/<domain>/httpapi"
             - pkg: "gorm.io/gorm"
               desc: "Server internal domain packages must not import GORM directly"
+        no-sdk-or-infra-in-ui:
+          files:
+            - "**/client/ui/**"
+          deny:
+            - pkg: "github.com/ikafly144/discord_social_sdk"
+              desc: "UI packages must access Discord features via client/core or client/discord domain types"
+            - pkg: "github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
+              desc: "UI packages must invoke game management through client/core"
+            - pkg: "github.com/ikafly144/au_mod_installer/v2/client/bundled"
+              desc: "UI packages must access bundled DLLs through client/core"
     unused:
       exported-fields-are-used: true
       generated-is-used: true
