@@ -25,6 +25,7 @@ type Store interface {
 	LookupAPIKeyByHash(ctx context.Context, keyHash []byte, now time.Time) (*APIKey, *Account, error)
 	TouchAPIKeyLastUsed(ctx context.Context, keyID string, now time.Time) error
 	ListAPIKeys(ctx context.Context) ([]APIKey, error)
+	GetAPIKeyByID(ctx context.Context, keyID string) (*APIKey, error)
 	CreateAPIKey(ctx context.Context, key APIKey) error
 	CreateAPIKeyWithAudit(ctx context.Context, key APIKey, auditEntry *audit.Entry) error
 	RevokeAPIKey(ctx context.Context, keyID string, now time.Time) error
@@ -405,6 +406,46 @@ func (s *SQLStore) TouchAPIKeyLastUsed(ctx context.Context, keyID string, now ti
 	return err
 }
 
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanAPIKeyMetadata(scanner rowScanner) (APIKey, error) {
+	var (
+		k          APIKey
+		scopesRaw  []byte
+		modIDScope sql.NullString
+		expiresAt  sql.NullTime
+		lastUsedAt sql.NullTime
+		revokedAt  sql.NullTime
+	)
+	if err := scanner.Scan(&k.ID, &k.AccountID, &k.Name, &k.KeyPrefix, &scopesRaw, &modIDScope, &expiresAt, &lastUsedAt, &k.CreatedAt, &revokedAt); err != nil {
+		return APIKey{}, err
+	}
+	if modIDScope.Valid {
+		v := modIDScope.String
+		k.ModIDScope = &v
+	}
+	if expiresAt.Valid {
+		t := expiresAt.Time
+		k.ExpiresAt = &t
+	}
+	if lastUsedAt.Valid {
+		t := lastUsedAt.Time
+		k.LastUsedAt = &t
+	}
+	if revokedAt.Valid {
+		t := revokedAt.Time
+		k.RevokedAt = &t
+	}
+	if len(scopesRaw) > 0 {
+		if err := json.Unmarshal(scopesRaw, &k.Scopes); err != nil {
+			return APIKey{}, fmt.Errorf("unmarshal api key scopes: %w", err)
+		}
+	}
+	return k, nil
+}
+
 func (s *SQLStore) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("auth store database not initialized")
@@ -421,41 +462,31 @@ func (s *SQLStore) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 
 	keys := make([]APIKey, 0)
 	for rows.Next() {
-		var (
-			k          APIKey
-			scopesRaw  []byte
-			modIDScope sql.NullString
-			expiresAt  sql.NullTime
-			lastUsedAt sql.NullTime
-			revokedAt  sql.NullTime
-		)
-		if err := rows.Scan(&k.ID, &k.AccountID, &k.Name, &k.KeyPrefix, &scopesRaw, &modIDScope, &expiresAt, &lastUsedAt, &k.CreatedAt, &revokedAt); err != nil {
+		k, err := scanAPIKeyMetadata(rows)
+		if err != nil {
 			return nil, err
-		}
-		if modIDScope.Valid {
-			v := modIDScope.String
-			k.ModIDScope = &v
-		}
-		if expiresAt.Valid {
-			t := expiresAt.Time
-			k.ExpiresAt = &t
-		}
-		if lastUsedAt.Valid {
-			t := lastUsedAt.Time
-			k.LastUsedAt = &t
-		}
-		if revokedAt.Valid {
-			t := revokedAt.Time
-			k.RevokedAt = &t
-		}
-		if len(scopesRaw) > 0 {
-			if err := json.Unmarshal(scopesRaw, &k.Scopes); err != nil {
-				return nil, fmt.Errorf("unmarshal api key scopes: %w", err)
-			}
 		}
 		keys = append(keys, k)
 	}
 	return keys, rows.Err()
+}
+
+func (s *SQLStore) GetAPIKeyByID(ctx context.Context, keyID string) (*APIKey, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("auth store database not initialized")
+	}
+	k, err := scanAPIKeyMetadata(s.db.QueryRowContext(ctx, `
+		SELECT id, account_id, name, key_prefix, scopes, mod_id_scope, expires_at, last_used_at, created_at, revoked_at
+		FROM api_keys
+		WHERE id = $1
+	`, keyID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrAPIKeyNotFound
+		}
+		return nil, err
+	}
+	return &k, nil
 }
 
 func (s *SQLStore) CreateAPIKey(ctx context.Context, key APIKey) error {
@@ -809,6 +840,17 @@ func (m *MemoryStore) TouchAPIKeyLastUsed(_ context.Context, keyID string, now t
 		m.apiKeys[keyID] = k
 	}
 	return nil
+}
+
+func (m *MemoryStore) GetAPIKeyByID(_ context.Context, keyID string) (*APIKey, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.apiKeys[keyID]
+	if !ok {
+		return nil, ErrAPIKeyNotFound
+	}
+	cp := cloneAPIKey(k)
+	return &cp, nil
 }
 
 func (m *MemoryStore) ListAPIKeys(_ context.Context) ([]APIKey, error) {

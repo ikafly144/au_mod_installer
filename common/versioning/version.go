@@ -51,6 +51,9 @@ outer:
 			}
 			if semver.Compare(tag.GetName(), currentVersion) <= 0 {
 				slog.Info("no newer version found", "current", currentVersion, "found", tag.GetName())
+				if releaseTag != "" || latestStable != "" {
+					break outer
+				}
 				return "", "", nil
 			}
 			if semver.Prerelease(tag.GetName()) != "" && semver.Compare(tag.GetName(), releaseTag) <= 0 {

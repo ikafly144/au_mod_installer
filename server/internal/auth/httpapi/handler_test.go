@@ -308,8 +308,32 @@ func TestAdminAPIKeys_AuthorizationOwnershipAndModScope(t *testing.T) {
 		Scopes:    []string{"apikeys:read"},
 		CreatedAt: *now,
 	})
+	_, bobModAPrefix, bobModAHash, err := auth.GeneratePAT()
+	require.NoError(t, err)
+	store.AddAPIKey(auth.APIKey{
+		ID:         "01950000-0000-7000-8000-000000000004",
+		AccountID:  "acc-bob",
+		Name:       "bob-mod-a",
+		KeyPrefix:  bobModAPrefix,
+		KeyHash:    bobModAHash,
+		Scopes:     []string{"apikeys:read"},
+		ModIDScope: &modA,
+		CreatedAt:  *now,
+	})
+	scopedAdminPlain, scopedAdminPrefix, scopedAdminHash, err := auth.GeneratePAT()
+	require.NoError(t, err)
+	store.AddAPIKey(auth.APIKey{
+		ID:         "01950000-0000-7000-8000-000000000005",
+		AccountID:  "acc-admin",
+		Name:       "admin-mod-a",
+		KeyPrefix:  scopedAdminPrefix,
+		KeyHash:    scopedAdminHash,
+		Scopes:     []string{"admin:*"},
+		ModIDScope: &modA,
+		CreatedAt:  *now,
+	})
 
-	// Mod-scoped Alice only sees her mod-a key.
+	// Mod-scoped Alice only sees her own mod-a key (not Bob's mod-a key, proving AccountID check independently).
 	listReq := httptest.NewRequest(http.MethodGet, "/v2/admin/api-keys", nil)
 	listReq.Header.Set("Authorization", "Bearer "+aliceModAPlain)
 	listRec := httptest.NewRecorder()
@@ -320,8 +344,12 @@ func TestAdminAPIKeys_AuthorizationOwnershipAndModScope(t *testing.T) {
 	require.Len(t, listResp.APIKeys, 1)
 	assert.Equal(t, "01950000-0000-7000-8000-000000000001", listResp.APIKeys[0].ID)
 
-	// Alice cannot revoke Bob's key or her own mod-b key.
-	for _, forbiddenID := range []string{"01950000-0000-7000-8000-000000000002", "01950000-0000-7000-8000-000000000003"} {
+	// Alice cannot revoke her own mod-b key, Bob's unscoped key, or Bob's same-scope mod-a key.
+	for _, forbiddenID := range []string{
+		"01950000-0000-7000-8000-000000000002",
+		"01950000-0000-7000-8000-000000000003",
+		"01950000-0000-7000-8000-000000000004",
+	} {
 		delReq := httptest.NewRequest(http.MethodDelete, "/v2/admin/api-keys/"+forbiddenID, nil)
 		delReq.Header.Set("Authorization", "Bearer "+aliceModAPlain)
 		delRec := httptest.NewRecorder()
@@ -329,7 +357,38 @@ func TestAdminAPIKeys_AuthorizationOwnershipAndModScope(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, delRec.Code)
 	}
 
-	// Admin sees all keys and can revoke Bob's key.
+	// Mod-scoped admin:* PAT stays strictly restricted to mod-a across GET and DELETE.
+	scopedAdminListReq := httptest.NewRequest(http.MethodGet, "/v2/admin/api-keys", nil)
+	scopedAdminListReq.Header.Set("Authorization", "Bearer "+scopedAdminPlain)
+	scopedAdminListRec := httptest.NewRecorder()
+	router.ServeHTTP(scopedAdminListRec, scopedAdminListReq)
+	require.Equal(t, http.StatusOK, scopedAdminListRec.Code)
+	var scopedAdminListResp rest.AdminAPIKeysListResponse
+	require.NoError(t, json.Unmarshal(scopedAdminListRec.Body.Bytes(), &scopedAdminListResp))
+	assert.Len(t, scopedAdminListResp.APIKeys, 3)
+	for _, k := range scopedAdminListResp.APIKeys {
+		require.NotNil(t, k.ModIDScope)
+		assert.Equal(t, modA, *k.ModIDScope)
+	}
+	for _, forbiddenID := range []string{
+		"01950000-0000-7000-8000-000000000002",
+		"01950000-0000-7000-8000-000000000003",
+	} {
+		delReq := httptest.NewRequest(http.MethodDelete, "/v2/admin/api-keys/"+forbiddenID, nil)
+		delReq.Header.Set("Authorization", "Bearer "+scopedAdminPlain)
+		delRec := httptest.NewRecorder()
+		router.ServeHTTP(delRec, delReq)
+		assert.Equal(t, http.StatusForbidden, delRec.Code)
+	}
+	scopedAdminPostBody := `{"name":"escape","scopes":["mods:read"],"mod_id_scope":"mod-b"}`
+	scopedAdminPostReq := httptest.NewRequest(http.MethodPost, "/v2/admin/api-keys", bytes.NewBufferString(scopedAdminPostBody))
+	scopedAdminPostReq.Header.Set("Authorization", "Bearer "+scopedAdminPlain)
+	scopedAdminPostReq.Header.Set("Content-Type", "application/json")
+	scopedAdminPostRec := httptest.NewRecorder()
+	router.ServeHTTP(scopedAdminPostRec, scopedAdminPostReq)
+	assert.Equal(t, http.StatusForbidden, scopedAdminPostRec.Code)
+
+	// Unrestricted admin sees all keys and can revoke using an uppercase UUID.
 	adminJWT, _, err := tokens.SignAccessToken("acc-admin", auth.RoleAdmin, 1, *now)
 	require.NoError(t, err)
 	adminListReq := httptest.NewRequest(http.MethodGet, "/v2/admin/api-keys", nil)
@@ -339,11 +398,27 @@ func TestAdminAPIKeys_AuthorizationOwnershipAndModScope(t *testing.T) {
 	require.Equal(t, http.StatusOK, adminListRec.Code)
 	var adminListResp rest.AdminAPIKeysListResponse
 	require.NoError(t, json.Unmarshal(adminListRec.Body.Bytes(), &adminListResp))
-	assert.Len(t, adminListResp.APIKeys, 3)
+	assert.Len(t, adminListResp.APIKeys, 5)
 
 	adminDelReq := httptest.NewRequest(http.MethodDelete, "/v2/admin/api-keys/01950000-0000-7000-8000-000000000003", nil)
 	adminDelReq.Header.Set("Authorization", "Bearer "+adminJWT)
 	adminDelRec := httptest.NewRecorder()
 	router.ServeHTTP(adminDelRec, adminDelReq)
 	assert.Equal(t, http.StatusNoContent, adminDelRec.Code)
+
+	// Uppercase hex characters in UUID still match canonical lowercase stored key IDs.
+	store.AddAPIKey(auth.APIKey{
+		ID:        "01950000-0000-7000-8000-abcdef000001",
+		AccountID: "acc-bob",
+		Name:      "bob-upper-test",
+		KeyPrefix: "mus_uppe",
+		KeyHash:   []byte("upper-hash"),
+		Scopes:    []string{"apikeys:read"},
+		CreatedAt: *now,
+	})
+	hexUpperDelReq := httptest.NewRequest(http.MethodDelete, "/v2/admin/api-keys/01950000-0000-7000-8000-ABCDEF000001", nil)
+	hexUpperDelReq.Header.Set("Authorization", "Bearer "+adminJWT)
+	hexUpperDelRec := httptest.NewRecorder()
+	router.ServeHTTP(hexUpperDelRec, hexUpperDelReq)
+	assert.Equal(t, http.StatusNoContent, hexUpperDelRec.Code)
 }

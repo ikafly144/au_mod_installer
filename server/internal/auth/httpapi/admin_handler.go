@@ -54,16 +54,15 @@ func canManageAPIKey(p *auth.Principal, k auth.APIKey) bool {
 	if p == nil {
 		return false
 	}
+	if p.ModIDScope != nil && *p.ModIDScope != "" {
+		if k.ModIDScope == nil || strings.TrimSpace(*k.ModIDScope) != *p.ModIDScope {
+			return false
+		}
+	}
 	if p.HasScope("admin:*") {
 		return true
 	}
-	if k.AccountID != p.AccountID {
-		return false
-	}
-	if p.ModIDScope != nil && *p.ModIDScope != "" {
-		return k.ModIDScope != nil && strings.TrimSpace(*k.ModIDScope) == *p.ModIDScope
-	}
-	return true
+	return k.AccountID == p.AccountID
 }
 
 // RegisterAdminRoutes mounts Admin Plane API key routes under admin (which must already require authentication).
@@ -151,25 +150,20 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *auth.Service, auditStore a
 			return
 		}
 		keyID := strings.TrimSpace(ctx.Param("key_id"))
-		if _, err := uuid.Parse(keyID); err != nil {
+		parsedKeyID, err := uuid.Parse(keyID)
+		if err != nil {
 			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "key_id must be a valid UUID")
 			return
 		}
-		keys, err := svc.ListAPIKeys(ctx.Request.Context())
+		keyID = parsedKeyID.String()
+		target, err := svc.GetAPIKeyByID(ctx.Request.Context(), keyID)
 		if err != nil {
-			slog.ErrorContext(ctx.Request.Context(), "Failed to load api keys", "error", err)
-			httputil.WriteError(ctx, http.StatusInternalServerError, "", "failed to revoke api key")
-			return
-		}
-		var target *auth.APIKey
-		for i := range keys {
-			if keys[i].ID == keyID {
-				target = &keys[i]
-				break
+			if errors.Is(err, auth.ErrAPIKeyNotFound) {
+				httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, "api key not found")
+				return
 			}
-		}
-		if target == nil {
-			httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, "api key not found")
+			slog.ErrorContext(ctx.Request.Context(), "Failed to load api key", "error", err)
+			httputil.WriteError(ctx, http.StatusInternalServerError, "", "failed to revoke api key")
 			return
 		}
 		if !canManageAPIKey(p, *target) {
