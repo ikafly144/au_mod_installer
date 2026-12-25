@@ -15,37 +15,44 @@ import (
 )
 
 const (
-	DefaultAddr            = ":8080"
-	DefaultPathPrefix      = "/api"
-	DefaultAPISchemas      = "v1,v2"
-	DefaultVersionInfoTT   = time.Duration(0)
-	DefaultJWTAccessTTL    = 20 * time.Minute
-	DefaultRefreshTokenTTL = 90 * 24 * time.Hour
-	DefaultMaxModFileBytes = int64(256 << 20)
-	maxAllowedModFileBytes = int64(2 << 30)
-	minJWTSigningKeyBytes  = 32
-	ipHashSaltDomain       = "modofus:ip-hash-salt:v1"
+	DefaultAddr             = ":8080"
+	DefaultPathPrefix       = "/api"
+	DefaultAPISchemas       = "v1,v2"
+	DefaultVersionInfoTT    = time.Duration(0)
+	DefaultJWTAccessTTL     = 20 * time.Minute
+	DefaultRefreshTokenTTL  = 90 * 24 * time.Hour
+	DefaultMaxModFileBytes  = int64(256 << 20)
+	DefaultGitHubOIDCIssuer = "https://token.actions.githubusercontent.com"
+	maxAllowedModFileBytes  = int64(2 << 30)
+	minJWTSigningKeyBytes   = 32
+	ipHashSaltDomain        = "modofus:ip-hash-salt:v1"
 )
 
 // Config holds runtime configuration for the Mod of Us server.
 type Config struct {
-	Addr            string
-	AdminAddr       string
-	MetricsAddr     string
-	PathPrefix      string
-	APISchemas      string
-	DatabaseURL     string
-	ValkeyURL       string
-	AutoMigrate     bool
-	GitHubToken     string
-	VersionInfoTTL  time.Duration
-	TrustedProxies  []string
-	IPHashSalt      string
-	JWTSigningKey   []byte
-	JWTAccessTTL    time.Duration
-	RefreshTokenTTL time.Duration
-	AllowedModHosts []string
-	MaxModFileBytes int64
+	Addr                string
+	AdminAddr           string
+	MetricsAddr         string
+	PathPrefix          string
+	APISchemas          string
+	DatabaseURL         string
+	ValkeyURL           string
+	AutoMigrate         bool
+	GitHubToken         string
+	VersionInfoTTL      time.Duration
+	TrustedProxies      []string
+	IPHashSalt          string
+	JWTSigningKey       []byte
+	JWTAccessTTL        time.Duration
+	RefreshTokenTTL     time.Duration
+	AllowedModHosts     []string
+	MaxModFileBytes     int64
+	DiscordAppID        uint64
+	DiscordBotToken     string
+	DiscordClientSecret string
+	DiscordRedirectURI  string
+	GitHubOIDCIssuer    string
+	GitHubOIDCAudience  string
 }
 
 // ResolveDatabaseURL returns the PostgreSQL connection string.
@@ -117,13 +124,14 @@ func Load(ov Overrides) (Config, []string, error) {
 	var warnings []string
 
 	cfg := Config{
-		Addr:            DefaultAddr,
-		PathPrefix:      DefaultPathPrefix,
-		APISchemas:      DefaultAPISchemas,
-		AutoMigrate:     ov.AutoMigrate,
-		JWTAccessTTL:    DefaultJWTAccessTTL,
-		RefreshTokenTTL: DefaultRefreshTokenTTL,
-		MaxModFileBytes: DefaultMaxModFileBytes,
+		Addr:             DefaultAddr,
+		PathPrefix:       DefaultPathPrefix,
+		APISchemas:       DefaultAPISchemas,
+		AutoMigrate:      ov.AutoMigrate,
+		JWTAccessTTL:     DefaultJWTAccessTTL,
+		RefreshTokenTTL:  DefaultRefreshTokenTTL,
+		MaxModFileBytes:  DefaultMaxModFileBytes,
+		GitHubOIDCIssuer: DefaultGitHubOIDCIssuer,
 	}
 
 	if strings.TrimSpace(ov.Addr) != "" {
@@ -247,6 +255,41 @@ func Load(ov Overrides) (Config, []string, error) {
 		}
 		cfg.MaxModFileBytes = parsed
 	}
+
+	if rawDiscordAppID := strings.TrimSpace(os.Getenv("DISCORD_APP_ID")); rawDiscordAppID != "" {
+		parsed, err := strconv.ParseUint(rawDiscordAppID, 10, 64)
+		if err != nil || parsed == 0 {
+			return Config{}, warnings, fmt.Errorf("invalid DISCORD_APP_ID %q: must be a positive unsigned integer", rawDiscordAppID)
+		}
+		cfg.DiscordAppID = parsed
+	}
+	cfg.DiscordBotToken = strings.TrimSpace(os.Getenv("DISCORD_BOT_TOKEN"))
+	cfg.DiscordClientSecret = strings.TrimSpace(os.Getenv("DISCORD_CLIENT_SECRET"))
+	if rawRedirect := strings.TrimSpace(os.Getenv("DISCORD_REDIRECT_URI")); rawRedirect != "" {
+		parsed, err := url.Parse(rawRedirect)
+		if err != nil || parsed.Scheme == "" {
+			return Config{}, warnings, fmt.Errorf("invalid DISCORD_REDIRECT_URI %q: must be a valid URI with scheme", rawRedirect)
+		}
+		if (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host == "" {
+			return Config{}, warnings, fmt.Errorf("invalid DISCORD_REDIRECT_URI %q: http(s) URI must include host", rawRedirect)
+		}
+		if parsed.Host == "" && parsed.Path == "" && parsed.Opaque == "" {
+			return Config{}, warnings, fmt.Errorf("invalid DISCORD_REDIRECT_URI %q: URI must include host or path", rawRedirect)
+		}
+		if strings.Contains(rawRedirect, "#") {
+			return Config{}, warnings, fmt.Errorf("invalid DISCORD_REDIRECT_URI %q: URI must not include fragment", rawRedirect)
+		}
+		cfg.DiscordRedirectURI = rawRedirect
+	}
+	if rawIssuer := strings.TrimSpace(os.Getenv("GITHUB_OIDC_ISSUER")); rawIssuer != "" {
+		parsed, err := url.Parse(rawIssuer)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
+			parsed.User != nil || strings.ContainsAny(rawIssuer, "?#") {
+			return Config{}, warnings, fmt.Errorf("invalid GITHUB_OIDC_ISSUER %q: must be a valid http(s) URL without userinfo, query, or fragment", rawIssuer)
+		}
+		cfg.GitHubOIDCIssuer = strings.TrimRight(rawIssuer, "/")
+	}
+	cfg.GitHubOIDCAudience = strings.TrimSpace(os.Getenv("GITHUB_OIDC_AUDIENCE"))
 
 	return cfg, warnings, nil
 }
