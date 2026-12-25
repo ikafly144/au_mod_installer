@@ -4386,11 +4386,10 @@ func TestControllerHostVCFlagEnforcementAndErrorRevert(t *testing.T) {
 		assert.Equal(t, 1, rv.joinCount, "ErrRoomVoiceFeatureNotEnabled must not retry every 3 seconds")
 		rv.mu.Unlock()
 
-		// Flag flipping back to true clears roomSessionFeatureBlocked and immediately retries.
+		// Re-applying the same true flag after a refresh clears roomSessionFeatureBlocked and immediately retries.
 		rv.mu.Lock()
 		rv.joinErr = nil
 		rv.mu.Unlock()
-		ctrl.SetGuestVCJoinFlagAllowed(false)
 		ctrl.SetGuestVCJoinFlagAllowed(true)
 		ctrl.reconcileMembership(time.Now(), false)
 		require.Eventually(t, func() bool {
@@ -4398,6 +4397,16 @@ func TestControllerHostVCFlagEnforcementAndErrorRevert(t *testing.T) {
 			defer rv.mu.Unlock()
 			return rv.joinCount == 2
 		}, 2*time.Second, 10*time.Millisecond)
+
+		// Re-applying SetHostVCFlagAllowed(true) with the same value also clears roomSessionFeatureBlocked.
+		ctrl.mu.Lock()
+		ctrl.hostVCFlagAllowed = true
+		ctrl.roomSessionFeatureBlocked = true
+		ctrl.mu.Unlock()
+		ctrl.SetHostVCFlagAllowed(true)
+		ctrl.mu.Lock()
+		assert.False(t, ctrl.roomSessionFeatureBlocked)
+		ctrl.mu.Unlock()
 	})
 
 	t.Run("pendingHostEnable does not queue pendingHostVCIntent when host flag is false", func(t *testing.T) {

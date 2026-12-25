@@ -291,13 +291,13 @@ func TestHandler_GetFlags_AuthAndNotModified(t *testing.T) {
 	r.ServeHTTP(recQuotedStar, reqQuotedStar)
 	assert.Equal(t, http.StatusOK, recQuotedStar.Code)
 
-	// Comma-separated list with quoted comma and escaped quote still matches valid ETag.
-	reqQuotedList := httptest.NewRequest(http.MethodGet, "/v2/flags", nil)
-	reqQuotedList.Header.Set("Authorization", "Bearer "+tok.AccessToken)
-	reqQuotedList.Header.Set("If-None-Match", `"foo\",*,bar", `+etag)
-	recQuotedList := httptest.NewRecorder()
-	r.ServeHTTP(recQuotedList, reqQuotedList)
-	assert.Equal(t, http.StatusNotModified, recQuotedList.Code)
+	// Quoted entity tag ending in "\" followed by current ETag must split cleanly per RFC 9110 section 8.8.3.
+	reqBackslash := httptest.NewRequest(http.MethodGet, "/v2/flags", nil)
+	reqBackslash.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	reqBackslash.Header.Set("If-None-Match", `"old\", `+etag)
+	recBackslash := httptest.NewRecorder()
+	r.ServeHTTP(recBackslash, reqBackslash)
+	assert.Equal(t, http.StatusNotModified, recBackslash.Code)
 
 	// Unquoted wildcard "*" matches and returns 304.
 	reqWild := httptest.NewRequest(http.MethodGet, "/v2/flags", nil)
@@ -309,11 +309,11 @@ func TestHandler_GetFlags_AuthAndNotModified(t *testing.T) {
 }
 
 func TestSplitEntityTagsAndMatch(t *testing.T) {
-	assert.Equal(t, []string{`"a,*,b"`, ` W/"c\"d,e"`}, splitEntityTags(`"a,*,b", W/"c\"d,e"`))
+	assert.Equal(t, []string{`"a,*,b"`, ` "old\"`, ` W/"c,d"`}, splitEntityTags(`"a,*,b", "old\", W/"c,d"`))
 	assert.False(t, etagMatches(`"a,*,b"`, `W/"abc"`))
 	assert.False(t, etagMatches(`"foo", "bar,*,baz"`, `W/"abc"`))
 	assert.True(t, etagMatches(`"foo", *`, `W/"abc"`))
-	assert.True(t, etagMatches(`"foo\",*", W/"abc"`, `W/"abc"`))
+	assert.True(t, etagMatches(`"old\", "abc"`, `W/"abc"`))
 	assert.True(t, etagMatches(`"abc"`, `W/"abc"`))
 	assert.False(t, etagMatches(`""`, `W/"abc"`))
 }

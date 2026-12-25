@@ -572,6 +572,7 @@ type fakeVoicePolicy struct {
 	globalMaxErr   error
 	acquireErr     error
 	onAcquire      func(roomKey string)
+	onRelease      func(roomKey string)
 	releaseCalls   []string
 }
 
@@ -633,9 +634,13 @@ func (f *fakeVoicePolicy) TouchActiveVCRoom(_ context.Context, roomKey string) (
 
 func (f *fakeVoicePolicy) ReleaseActiveVCRoom(_ context.Context, roomKey string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	cb := f.onRelease
 	f.releaseCalls = append(f.releaseCalls, roomKey)
 	delete(f.activeSlots, roomKey)
+	f.mu.Unlock()
+	if cb != nil {
+		cb(roomKey)
+	}
 	return nil
 }
 
@@ -717,102 +722,114 @@ func TestRoomVoiceManager_SlotSerializationAndRollbackSafety(t *testing.T) {
 		policy.mu.Unlock()
 	})
 
-	t.Run("concurrent setState cleaning up mutual expired rooms does not deadlock", func(t *testing.T) {
+	t.Run("setState releases other expired room after releasing own room lock", func(t *testing.T) {
 		mgr := newRoomVoiceManager()
 		defer mgr.close()
 		policy := newFakeVoicePolicy(10)
 		mgr.setPolicy(policy)
 		base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
-		nowMu := sync.Mutex{}
 		now := base
-		mgr.now = func() time.Time {
-			nowMu.Lock()
-			defer nowMu.Unlock()
-			return now
-		}
+		mgr.now = func() time.Time { return now }
 
 		roomA := strings.Repeat("a", 64)
-		roomB := strings.Repeat("b", 64)
 		expA := strings.Repeat("c", 64)
-		expB := strings.Repeat("d", 64)
 		hostA, err := mgr.joinSession(context.Background(), "10.0.0.1", "acc-a", "v2.0.0", restcommon.RoomVoiceSessionRequest{
 			RoomKey: roomA, ClientID: 1, HostClientID: 1,
-		})
-		require.NoError(t, err)
-		hostB, err := mgr.joinSession(context.Background(), "10.0.0.2", "acc-b", "v2.0.0", restcommon.RoomVoiceSessionRequest{
-			RoomKey: roomB, ClientID: 1, HostClientID: 1,
 		})
 		require.NoError(t, err)
 		expHostA, err := mgr.joinSession(context.Background(), "10.0.0.3", "acc-ea", "v2.0.0", restcommon.RoomVoiceSessionRequest{
 			RoomKey: expA, ClientID: 1, HostClientID: 1,
 		})
 		require.NoError(t, err)
-		expHostB, err := mgr.joinSession(context.Background(), "10.0.0.4", "acc-eb", "v2.0.0", restcommon.RoomVoiceSessionRequest{
-			RoomKey: expB, ClientID: 1, HostClientID: 1,
-		})
-		require.NoError(t, err)
 		_, err = mgr.setState(context.Background(), "10.0.0.3", expHostA.SessionToken, "acc-ea", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
 			RoomKey: expA, Enabled: true,
 		})
 		require.NoError(t, err)
-		_, err = mgr.setState(context.Background(), "10.0.0.4", expHostB.SessionToken, "acc-eb", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
-			RoomKey: expB, Enabled: true,
-		})
-		require.NoError(t, err)
 
-		// Advance clock past TTL of expA/expB and mark roomA/roomB active right before calling setState.
-		// Manually refresh hostA/hostB expiry so only expA/expB are expired.
-		nowMu.Lock()
+		// Expire expA while keeping hostA alive.
 		now = base.Add(roomVoiceSessionTTL + time.Second)
 		mgr.mu.Lock()
 		mgr.rooms[roomA].SessionsByToken[hostA.SessionToken].ExpiresAt = now.Add(roomVoiceSessionTTL)
+		mgr.mu.Unlock()
+
+		// Verify lockRoom(roomA) is NOT held while releasing expA (nested lock order would time out).
+		lockAcquired := make(chan bool, 1)
+		policy.mu.Lock()
+		policy.onRelease = func(roomKey string) {
+			if roomKey != expA {
+				return
+			}
+			done := make(chan struct{})
+			go func() {
+				unlock := mgr.lockRoom(roomA)
+				unlock()
+				close(done)
+			}()
+			select {
+			case <-done:
+				lockAcquired <- true
+			case <-time.After(time.Second):
+				lockAcquired <- false
+			}
+		}
+		policy.mu.Unlock()
+
+		_, err = mgr.setState(context.Background(), "10.0.0.1", hostA.SessionToken, "acc-a", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
+			RoomKey: roomA, Enabled: false,
+		})
+		require.NoError(t, err)
+		select {
+		case ok := <-lockAcquired:
+			assert.True(t, ok, "lockRoom(roomA) must be acquirable while releasing other expired room expA")
+		case <-time.After(2 * time.Second):
+			t.Fatal("onRelease hook was not called for expired room expA")
+		}
+		policy.mu.Lock()
+		assert.False(t, policy.activeSlots[expA])
+		policy.mu.Unlock()
+	})
+
+	t.Run("setState enable releases expired other room before capacity check", func(t *testing.T) {
+		mgr := newRoomVoiceManager()
+		defer mgr.close()
+		policy := newFakeVoicePolicy(1)
+		mgr.setPolicy(policy)
+		base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		now := base
+		mgr.now = func() time.Time { return now }
+
+		expA := strings.Repeat("c", 64)
+		roomB := strings.Repeat("b", 64)
+		expHostA, err := mgr.joinSession(context.Background(), "10.0.0.1", "acc-ea", "v2.0.0", restcommon.RoomVoiceSessionRequest{
+			RoomKey: expA, ClientID: 1, HostClientID: 1,
+		})
+		require.NoError(t, err)
+		_, err = mgr.setState(context.Background(), "10.0.0.1", expHostA.SessionToken, "acc-ea", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
+			RoomKey: expA, Enabled: true,
+		})
+		require.NoError(t, err)
+
+		// Join roomB first, then advance past expA session TTL (90s) while keeping roomB alive
+		// so expA is still present when setState(Enabled: true) runs.
+		hostB, err := mgr.joinSession(context.Background(), "10.0.0.2", "acc-b", "v2.0.0", restcommon.RoomVoiceSessionRequest{
+			RoomKey: roomB, ClientID: 1, HostClientID: 1,
+		})
+		require.NoError(t, err)
+		now = base.Add(roomVoiceSessionTTL + time.Second)
+		mgr.mu.Lock()
 		mgr.rooms[roomB].SessionsByToken[hostB.SessionToken].ExpiresAt = now.Add(roomVoiceSessionTTL)
 		mgr.mu.Unlock()
-		nowMu.Unlock()
 
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			_, _ = mgr.setState(context.Background(), "10.0.0.1", hostA.SessionToken, "acc-a", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
-				RoomKey: roomA, Enabled: false,
-			})
-		}()
-		go func() {
-			defer wg.Done()
-			_, _ = mgr.setState(context.Background(), "10.0.0.2", hostB.SessionToken, "acc-b", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
-				RoomKey: roomB, Enabled: false,
-			})
-		}()
-		// Also trigger concurrent setState directly on expired rooms expA/expB.
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			_, _ = mgr.setState(context.Background(), "10.0.0.3", expHostA.SessionToken, "acc-ea", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
-				RoomKey: expA, Enabled: false,
-			})
-		}()
-		go func() {
-			defer wg.Done()
-			_, _ = mgr.setState(context.Background(), "10.0.0.4", expHostB.SessionToken, "acc-eb", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
-				RoomKey: expB, Enabled: false,
-			})
-		}()
-
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatal("deadlock detected in concurrent setState cleanup")
-		}
+		resp, err := mgr.setState(context.Background(), "10.0.0.2", hostB.SessionToken, "acc-b", "v2.0.0", restcommon.SetRoomVoiceStateRequest{
+			RoomKey: roomB, Enabled: true,
+		})
+		require.NoError(t, err)
+		assert.True(t, resp.Enabled)
 
 		policy.mu.Lock()
 		assert.False(t, policy.activeSlots[expA])
-		assert.False(t, policy.activeSlots[expB])
+		assert.True(t, policy.activeSlots[roomB])
+		assert.Contains(t, policy.releaseCalls, expA)
 		policy.mu.Unlock()
 	})
 

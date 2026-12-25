@@ -718,6 +718,19 @@ func (m *roomVoiceManager) setState(ctx context.Context, ip, token, accountID, c
 		return nil, ErrRoomVoiceInvalidSession
 	}
 
+	policy := m.getPolicy()
+	if req.Enabled && policy != nil {
+		if accountID == "" {
+			return nil, ErrRoomVoiceAuthRequired
+		}
+		// Prune expired rooms and release their Valkey slots before lockRoom(key)
+		// so freed capacity is visible to AcquireActiveVCRoom without nested room locks.
+		m.mu.Lock()
+		preReleased := m.cleanupLocked(m.now())
+		m.mu.Unlock()
+		m.releaseRoomsBestEffort(preReleased)
+	}
+
 	// Release other expired rooms after unlock() (LIFO defer order) to avoid lock-order deadlocks.
 	var deferredRelease []string
 	defer func() {
@@ -739,12 +752,7 @@ func (m *roomVoiceManager) setState(ctx context.Context, ip, token, accountID, c
 		}
 	}
 
-	policy := m.getPolicy()
 	if req.Enabled && policy != nil {
-		if accountID == "" {
-			return nil, ErrRoomVoiceAuthRequired
-		}
-
 		// Verify host authority before hitting external DB/Valkey policy checks.
 		now := m.now()
 		m.mu.Lock()

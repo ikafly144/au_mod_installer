@@ -14,20 +14,16 @@ import (
 )
 
 // splitEntityTags splits an RFC 9110 If-None-Match header value on commas outside double quotes.
+// Per RFC 9110 section 8.8.3, entity-tag etagc characters do not support backslash escaping.
 func splitEntityTags(header string) []string {
 	var tags []string
 	var cur strings.Builder
 	inQuotes := false
-	escaped := false
 	for i := 0; i < len(header); i++ {
 		ch := header[i]
 		if inQuotes {
 			cur.WriteByte(ch)
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
+			if ch == '"' {
 				inQuotes = false
 			}
 			continue

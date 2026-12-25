@@ -483,21 +483,23 @@ func (c *Controller) resetPerRoomStateLocked(newRoomKey string, isHost bool) (ol
 
 // SetHostVCFlagAllowed controls whether this account is allowed by server feature flags
 // to enable proximity VC as host. Disabling suppresses host VC prompts, auto-enable, and pending reservations.
+// Re-applying allowed=true after a successful flag refresh also clears a prior roomSessionFeatureBlocked state.
 func (c *Controller) SetHostVCFlagAllowed(allowed bool) {
 	c.mu.Lock()
 	changed := c.hostVCFlagAllowed != allowed
+	clearBlock := allowed && c.roomSessionFeatureBlocked
 	becameAllowed := !c.hostVCFlagAllowed && allowed
 	c.hostVCFlagAllowed = allowed
 	if !allowed && c.pendingHostEnable {
 		c.pendingHostEnable = false
 		changed = true
 	}
-	if becameAllowed {
+	if becameAllowed || clearBlock {
 		c.roomSessionFeatureBlocked = false
 		c.roomSessionNextAttemptAt = time.Time{}
 	}
 	c.mu.Unlock()
-	if becameAllowed {
+	if becameAllowed || clearBlock {
 		c.wakeRunLoop(true)
 	}
 	if changed {
@@ -507,23 +509,28 @@ func (c *Controller) SetHostVCFlagAllowed(allowed bool) {
 
 // SetGuestVCJoinFlagAllowed controls whether non-host guests are allowed by the global server flag
 // to start new VC lobby/call joins. Existing active calls are unaffected.
+// Re-applying allowed=true after a successful flag refresh also clears a prior roomSessionFeatureBlocked state.
 func (c *Controller) SetGuestVCJoinFlagAllowed(allowed bool) {
 	c.mu.Lock()
-	if c.guestVCJoinFlagAllowed == allowed {
+	changed := c.guestVCJoinFlagAllowed != allowed
+	clearBlock := allowed && c.roomSessionFeatureBlocked
+	if !changed && !clearBlock {
 		c.mu.Unlock()
 		return
 	}
 	becameAllowed := !c.guestVCJoinFlagAllowed && allowed
 	c.guestVCJoinFlagAllowed = allowed
-	if becameAllowed {
+	if becameAllowed || clearBlock {
 		c.roomSessionFeatureBlocked = false
 		c.roomSessionNextAttemptAt = time.Time{}
 	}
 	c.mu.Unlock()
-	if becameAllowed {
+	if becameAllowed || clearBlock {
 		c.wakeRunLoop(true)
 	}
-	c.notifyUI(true)
+	if changed {
+		c.notifyUI(true)
+	}
 }
 
 // SetHostDefaultConfig sets the persisted host default proximity VC preference and whether
