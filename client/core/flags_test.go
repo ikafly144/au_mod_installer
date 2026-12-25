@@ -70,13 +70,68 @@ func TestAppFlags_FailClosedDefaultAndRefresh(t *testing.T) {
 	assert.Equal(t, `W/"e1"`, stub.lastETag)
 	assert.True(t, app.IsHostVCAllowed())
 	assert.Len(t, updates, 2)
+
+	// Host snapshot: re-applied HostVCEnabled=true allows enabling room VC.
+	ctrl.OnGameSnapshot(&proximity.GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "ABCD",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         proximity.PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+	})
 	ctrl.SetHostRoomVoiceEnabled(true)
-	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled == false) // pendingHostEnable was set because hostVCFlagAllowed was re-applied to true
+	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled)
+
+	// Guest snapshot in a room with VC enabled: re-applied GuestVCJoinEnabled=false blocks accept/reconnect.
+	guestRoomKey := proximity.ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "GSTS")
+	ctrl.OnGameSnapshot(&proximity.GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "GSTS",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         proximity.PhaseLobby,
+		HostClientID:  2,
+		LocalClientID: 2,
+		LocalPlayerID: 1,
+	})
+	ctrl.SetHostRoomVoiceEnabled(true)
+	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled)
+	ctrl.DeclineRoomVoice()
+	ctrl.OnGameSnapshot(&proximity.GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "GSTS",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         proximity.PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 2,
+		LocalPlayerID: 1,
+	})
+	assert.False(t, ctrl.SnapshotViewState().CanReconnectVC)
+	assert.False(t, ctrl.AcceptRoomVoiceForRoom(guestRoomKey))
 
 	// Simulator mode keeps host/guest flags allowed even when server returns disabled flags.
 	app.SetSimulatorMode(true)
 	stub.notModified = false
 	stub.resp.Flags[commonrest.FlagProximityVoiceHostEnabled] = commonrest.EvaluatedFlag{Enabled: false, Variant: "off"}
 	require.NoError(t, app.RefreshFlags(context.Background()))
+	ctrl.OnGameSnapshot(&proximity.GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "SIM1",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         proximity.PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+	})
 	ctrl.SetHostRoomVoiceEnabled(true)
+	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled)
 }

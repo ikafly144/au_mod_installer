@@ -13,12 +13,46 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/httputil"
 )
 
+// splitEntityTags splits an RFC 9110 If-None-Match header value on commas outside double quotes.
+func splitEntityTags(header string) []string {
+	var tags []string
+	var cur strings.Builder
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(header); i++ {
+		ch := header[i]
+		if inQuotes {
+			cur.WriteByte(ch)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inQuotes = true
+			cur.WriteByte(ch)
+		case ',':
+			tags = append(tags, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	tags = append(tags, cur.String())
+	return tags
+}
+
 func etagMatches(ifNoneMatch, etag string) bool {
 	if ifNoneMatch == "" || etag == "" {
 		return false
 	}
 	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
-	for part := range strings.SplitSeq(ifNoneMatch, ",") {
+	for _, part := range splitEntityTags(ifNoneMatch) {
 		candidate := strings.TrimSpace(part)
 		if candidate == "*" {
 			return true

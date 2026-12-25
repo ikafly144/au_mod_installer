@@ -3135,29 +3135,62 @@ func TestControllerHostToggleGenerationSurvivesOppositeInFlightAndStaleSSE(t *te
 	assert.True(t, ctrl.SnapshotViewState().RoomVCEnabled)
 }
 
-func TestControllerLegacyIPCFallsBackToLocalOnlyWithoutTimeoutRollback(t *testing.T) {
+func TestControllerLegacyIPCBlockedWhenRoomVoiceConfigured(t *testing.T) {
 	rv := newMockRoomVoiceBackend()
 	lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 983}
-	voice := &mockVoiceBackend{status: CallStatusConnected}
+	voice := &mockVoiceBackend{status: CallStatusDisconnected}
 	ctrl := NewController(lobby, voice)
 	stopControllerLoop(ctrl)
 	defer ctrl.Close()
 
 	ctrl.SetRoomVoiceBackend(rv)
+	ctrl.SetHostDefaultConfig(true, true)
 	ctrl.OnLegacyLobbyInfo(true, "LEG001", "10.0.0.1", 22023, "", 0, "NotStarted", true)
-	ctrl.SetHostRoomVoiceEnabled(true)
+	ctrl.reconcileMembership(time.Now().Add(roomPromptSettleDelay+time.Second), true)
 
-	ctrl.mu.Lock()
-	assert.Nil(t, ctrl.pendingHostVCIntent)
-	ctrl.mu.Unlock()
+	// Host enable, auto-enable, prompt, and reconnect are all blocked in legacy IPC when roomVoice is configured.
+	ctrl.SetHostRoomVoiceEnabled(true)
+	roomKey := ComputeRoomVoiceKey("", 0, "10.0.0.1", 22023, "LEG001")
+	assert.False(t, ctrl.SetHostRoomVoiceEnabledForRoom(roomKey, true))
+	ctrl.AcceptRoomVoice()
+	assert.False(t, ctrl.AcceptRoomVoiceForRoom(roomKey))
 
 	ctrl.reconcileMembership(time.Now().Add(roomVCHandoverTimeout+5*time.Second), true)
 	vs := ctrl.SnapshotViewState()
-	assert.True(t, vs.RoomVCEnabled)
+	assert.False(t, vs.RoomVCEnabled)
+	assert.False(t, vs.NeedsHostEnablePrompt)
+	assert.False(t, vs.CanReconnectVC)
 	assert.Empty(t, vs.LastError)
+	ctrl.mu.Lock()
+	assert.Nil(t, ctrl.pendingHostVCIntent)
+	assert.False(t, ctrl.pendingHostEnable)
+	ctrl.mu.Unlock()
 	rv.mu.Lock()
 	assert.Equal(t, 0, rv.joinCount)
 	rv.mu.Unlock()
+	lobby.mu.Lock()
+	assert.Equal(t, 0, lobby.joinCount)
+	lobby.mu.Unlock()
+
+	// Once a v2 GameSnapshot arrives, normal server-authorized session join proceeds.
+	ctrl.OnGameSnapshot(&GameSnapshot{
+		Version:       2,
+		Connected:     true,
+		LobbyCode:     "LEG001",
+		ServerIP:      "10.0.0.1",
+		ServerPort:    22023,
+		Phase:         PhaseLobby,
+		HostClientID:  1,
+		LocalClientID: 1,
+		LocalPlayerID: 0,
+		Players:       []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}},
+	})
+	ctrl.reconcileMembership(time.Now(), true)
+	require.Eventually(t, func() bool {
+		rv.mu.Lock()
+		defer rv.mu.Unlock()
+		return rv.joinCount > 0
+	}, 2*time.Second, 20*time.Millisecond)
 }
 
 func TestControllerJoinRoomVoiceReusesJoinNonceOnRetry(t *testing.T) {
@@ -4309,5 +4342,106 @@ func TestControllerHostVCFlagEnforcementAndErrorRevert(t *testing.T) {
 		assert.True(t, ctrl.SnapshotViewState().CanReconnectVC)
 		assert.True(t, ctrl.AcceptRoomVoiceForRoom(roomKey))
 		assert.True(t, ctrl.SnapshotViewState().UserOptedIn)
+	})
+
+	t.Run("guest flag false suppresses session join and feature_not_enabled stops retries until re-allowed", func(t *testing.T) {
+		rv := newMockRoomVoiceBackend()
+		lobby := &mockLobbyBackend{loggedIn: true, uid: 100, nextLobbyID: 557}
+		voice := &mockVoiceBackend{status: CallStatusDisconnected}
+		ctrl := NewController(lobby, voice)
+		stopControllerLoop(ctrl)
+		ctrl.SetRoomVoiceBackend(rv)
+		defer ctrl.Close()
+
+		ctrl.SetGuestVCJoinFlagAllowed(false)
+		ctrl.OnGameSnapshot(&GameSnapshot{
+			Version: 2, Connected: true, LobbyCode: "NOGST1", ServerIP: "10.0.0.1", ServerPort: 22023,
+			Phase: PhaseLobby, HostClientID: 2, LocalClientID: 1, LocalPlayerID: 0,
+		})
+		ctrl.reconcileMembership(time.Now(), true)
+		rv.mu.Lock()
+		assert.Equal(t, 0, rv.joinCount, "non-host guest must not call JoinRoomVoiceSession while guest flag is false")
+		rv.mu.Unlock()
+
+		// Re-allowing guest flag clears block and lets server reject with feature_not_enabled.
+		rv.mu.Lock()
+		rv.joinErr = ErrRoomVoiceFeatureNotEnabled
+		rv.mu.Unlock()
+		ctrl.SetGuestVCJoinFlagAllowed(true)
+		ctrl.reconcileMembership(time.Now(), true)
+		require.Eventually(t, func() bool {
+			rv.mu.Lock()
+			c := rv.joinCount
+			rv.mu.Unlock()
+			ctrl.mu.Lock()
+			blocked := ctrl.roomSessionFeatureBlocked
+			inFlight := ctrl.roomSessionJoinInFlight
+			ctrl.mu.Unlock()
+			return c == 1 && blocked && !inFlight
+		}, 2*time.Second, 10*time.Millisecond)
+
+		// Even after roomSessionRetryInterval elapses, no retry is attempted while feature-blocked.
+		ctrl.reconcileMembership(time.Now().Add(roomSessionRetryInterval+time.Second), true)
+		rv.mu.Lock()
+		assert.Equal(t, 1, rv.joinCount, "ErrRoomVoiceFeatureNotEnabled must not retry every 3 seconds")
+		rv.mu.Unlock()
+
+		// Flag flipping back to true clears roomSessionFeatureBlocked and immediately retries.
+		rv.mu.Lock()
+		rv.joinErr = nil
+		rv.mu.Unlock()
+		ctrl.SetGuestVCJoinFlagAllowed(false)
+		ctrl.SetGuestVCJoinFlagAllowed(true)
+		ctrl.reconcileMembership(time.Now(), false)
+		require.Eventually(t, func() bool {
+			rv.mu.Lock()
+			defer rv.mu.Unlock()
+			return rv.joinCount == 2
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("pendingHostEnable does not queue pendingHostVCIntent when host flag is false", func(t *testing.T) {
+		for _, sameRoom := range []bool{false, true} {
+			name := "switched room"
+			if sameRoom {
+				name = "same room"
+			}
+			t.Run(name, func(t *testing.T) {
+				rv := newMockRoomVoiceBackend()
+				ctrl := NewController(&mockLobbyBackend{loggedIn: true, uid: 100}, &mockVoiceBackend{status: CallStatusDisconnected})
+				stopControllerLoop(ctrl)
+				ctrl.SetRoomVoiceBackend(rv)
+				defer ctrl.Close()
+
+				if sameRoom {
+					ctrl.OnGameSnapshot(&GameSnapshot{
+						Version: 2, Connected: true, LobbyCode: "PND001", ServerIP: "10.0.0.1", ServerPort: 22023,
+						Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+					})
+					ctrl.reconcileMembership(time.Now(), false)
+					ctrl.mu.Lock()
+					ctrl.hostVCFlagAllowed = false
+					ctrl.pendingHostEnable = true
+					ctrl.mu.Unlock()
+					ctrl.reconcileMembership(time.Now(), false)
+				} else {
+					ctrl.mu.Lock()
+					ctrl.hostVCFlagAllowed = false
+					ctrl.pendingHostEnable = true
+					ctrl.mu.Unlock()
+					ctrl.OnGameSnapshot(&GameSnapshot{
+						Version: 2, Connected: true, LobbyCode: "PND002", ServerIP: "10.0.0.1", ServerPort: 22023,
+						Phase: PhaseLobby, HostClientID: 1, LocalClientID: 1, LocalPlayerID: 0,
+					})
+					ctrl.reconcileMembership(time.Now(), false)
+				}
+
+				ctrl.mu.Lock()
+				assert.False(t, ctrl.pendingHostEnable)
+				assert.False(t, ctrl.roomVCEnabled)
+				assert.Nil(t, ctrl.pendingHostVCIntent)
+				ctrl.mu.Unlock()
+			})
+		}
 	})
 }
