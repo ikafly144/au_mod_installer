@@ -188,6 +188,7 @@ type State struct {
 	OnSharedURIReceived     func(uri string)
 	OnSharedArchiveReceived func(path string)
 	OnActivateReceived      func()
+	OnDragStateChanged      func(preview DropPreview)
 	OnDroppedURIs           func([]fyne.URI)
 	OnGameStarted           func(profileID uuid.UUID, pid int)
 	OnGameExited            func(profileID uuid.UUID)
@@ -253,6 +254,21 @@ func (s *State) NotifyActivate() {
 	s.ipcMu.RUnlock()
 	if fn != nil {
 		fn()
+	}
+}
+
+func (s *State) SetOnDragStateChanged(fn func(preview DropPreview)) {
+	s.ipcMu.Lock()
+	s.OnDragStateChanged = fn
+	s.ipcMu.Unlock()
+}
+
+func (s *State) NotifyDragStateChanged(preview DropPreview) {
+	s.ipcMu.RLock()
+	fn := s.OnDragStateChanged
+	s.ipcMu.RUnlock()
+	if fn != nil {
+		fn(preview)
 	}
 }
 

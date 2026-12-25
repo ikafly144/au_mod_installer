@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
@@ -20,10 +19,12 @@ import (
 )
 
 type oleTextDropTarget struct {
-	lpVtbl      *oleTextDropTargetVtbl
-	refCount    int32
-	onDropText  func(string)
-	onDropFiles func([]string)
+	lpVtbl             *oleTextDropTargetVtbl
+	refCount           int32
+	currentEffect      uint32
+	onDropText         func(string)
+	onDropFiles        func([]string)
+	onDragStateChanged func(DropPreview)
 }
 
 type oleTextDropTargetVtbl struct {
@@ -70,6 +71,9 @@ func (s *State) EnableNativeTextDrop() (func(), error) {
 		onDropFiles: func(files []string) {
 			s.handleOLEDroppedFiles(files)
 		},
+		onDragStateChanged: func(preview DropPreview) {
+			s.NotifyDragStateChanged(preview)
+		},
 	}
 	hr = win32.RegisterDragDrop(win32.HWND(hwnd), (*win32.IDropTarget)(unsafe.Pointer(target)))
 	if hr < 0 {
@@ -79,6 +83,7 @@ func (s *State) EnableNativeTextDrop() (func(), error) {
 
 	cleanup := func() {
 		_ = target // keep target alive while registered
+		s.NotifyDragStateChanged(DropPreview{Kind: DropPreviewNone})
 		_ = win32.RevokeDragDrop(win32.HWND(hwnd))
 		win32.OleUninitialize()
 	}
@@ -121,102 +126,21 @@ func (s *State) handleOLEDroppedText(text string) {
 	}
 }
 
-func parseDroppedArchivePath(token string) (string, bool) {
-	token = normalizeDroppedToken(token)
-	if token == "" {
-		return "", false
-	}
-	if strings.HasPrefix(strings.ToLower(token), "http://") || strings.HasPrefix(strings.ToLower(token), "https://") {
-		return "", false
-	}
-
-	if strings.HasPrefix(strings.ToLower(token), "file://") {
-		u, err := url.Parse(token)
-		if err != nil {
-			return "", false
-		}
-		decodedPath, err := url.PathUnescape(u.Path)
-		if err != nil {
-			decodedPath = u.Path
-		}
-
-		var candidate string
-		switch {
-		case u.Host != "" && !strings.EqualFold(u.Host, "localhost"):
-			p := filepath.FromSlash(decodedPath)
-			p = strings.TrimPrefix(p, `\`)
-			candidate = `\\` + u.Host + `\` + p
-		default:
-			p := filepath.FromSlash(decodedPath)
-			if len(p) >= 3 && p[0] == '\\' && p[2] == ':' {
-				p = p[1:]
-			}
-			candidate = p
-		}
-		if strings.EqualFold(filepath.Ext(candidate), ".aupack") {
-			if absPath, err := filepath.Abs(candidate); err == nil {
-				return absPath, true
-			}
-			return candidate, true
-		}
-		return "", false
-	}
-
-	if !strings.EqualFold(filepath.Ext(token), ".aupack") {
-		return "", false
-	}
-	if absPath, err := filepath.Abs(token); err == nil {
-		return absPath, true
-	}
-	return token, true
-}
-
-func parseDroppedURI(token string) (string, bool) {
-	token = normalizeDroppedToken(token)
-	if token == "" {
-		return "", false
-	}
-	u, err := url.Parse(token)
-	if err != nil {
-		return "", false
-	}
-	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "mod-of-us") {
-		return "", false
-	}
-	if u.Host == "" && u.Scheme != "mod-of-us" {
-		return "", false
-	}
-	return u.String(), true
-}
-
-func normalizeDroppedToken(token string) string {
-	token = strings.TrimSpace(strings.Trim(token, "\""))
-	if len(token) >= 4 && strings.EqualFold(token[:4], "URL=") {
-		token = strings.TrimSpace(token[4:])
-	}
-	return token
-}
-
-func dataObjectHasSupportedData(dataObj *win32.IDataObject) bool {
+func previewFromDataObject(dataObj *win32.IDataObject) DropPreview {
 	if dataObj == nil {
-		return false
+		return DropPreview{Kind: DropPreviewNone}
 	}
-	if queryDataObjectByFormat(dataObj, uint16(win32.CF_HDROP)) {
-		return true
+	if files, ok := extractFilesFromDataObject(dataObj); ok && len(files) > 0 {
+		if preview := ClassifyDroppedFiles(files); preview.IsSupported() {
+			return preview
+		}
 	}
-	if queryDataObjectByFormat(dataObj, uint16(win32.CF_UNICODETEXT)) {
-		return true
+	if text, ok := extractTextFromDataObject(dataObj); ok && text != "" {
+		if preview := ClassifyDroppedText(text); preview.IsSupported() {
+			return preview
+		}
 	}
-	if cf := registerClipboardFormatID("UniformResourceLocatorW"); cf != 0 && queryDataObjectByFormat(dataObj, cf) {
-		return true
-	}
-	if cf := registerClipboardFormatID("UniformResourceLocator"); cf != 0 && queryDataObjectByFormat(dataObj, cf) {
-		return true
-	}
-	if cf := registerClipboardFormatID("text/x-moz-url"); cf != 0 && queryDataObjectByFormat(dataObj, cf) {
-		return true
-	}
-	return false
+	return DropPreview{Kind: DropPreviewNone}
 }
 
 func extractFilesFromDataObject(dataObj *win32.IDataObject) ([]string, bool) {
@@ -333,40 +257,73 @@ func oleDropTargetRelease(this uintptr) uintptr {
 	return uintptr(atomic.AddInt32(&target.refCount, -1))
 }
 
-//nolint:govet // COM callback receives effect/data pointers as uintptr from Win32.
+//nolint:govet // COM callback receives object/effect/data pointers as uintptr from Win32.
 func oleDropTargetDragEnter(this, dataObjPtr, _, _, effectPtr uintptr) uintptr {
 	defer recoverOleDropCallback()
 	if effectPtr == 0 {
 		return hresultToUintptr(win32.S_OK)
 	}
 	effect := (*uint32)(unsafe.Pointer(effectPtr))
-	if dataObjectHasSupportedData((*win32.IDataObject)(unsafe.Pointer(dataObjPtr))) {
-		*effect = uint32(win32.DROPEFFECT_COPY)
+	*effect = uint32(win32.DROPEFFECT_NONE)
+
+	if this == 0 {
 		return hresultToUintptr(win32.S_OK)
 	}
-	*effect = uint32(win32.DROPEFFECT_NONE)
+
+	target := (*oleTextDropTarget)(unsafe.Pointer(this))
+	preview := previewFromDataObject((*win32.IDataObject)(unsafe.Pointer(dataObjPtr)))
+	if preview.IsSupported() {
+		atomic.StoreUint32(&target.currentEffect, uint32(win32.DROPEFFECT_COPY))
+		*effect = uint32(win32.DROPEFFECT_COPY)
+	} else {
+		atomic.StoreUint32(&target.currentEffect, uint32(win32.DROPEFFECT_NONE))
+	}
+	if target.onDragStateChanged != nil {
+		previewCopy := preview
+		go target.onDragStateChanged(previewCopy)
+	}
 	return hresultToUintptr(win32.S_OK)
 }
 
-//nolint:govet // COM callback receives effect pointer as uintptr from Win32.
-func oleDropTargetDragOver(_, _, _, effectPtr uintptr) uintptr {
+//nolint:govet // COM callback receives object/effect pointers as uintptr from Win32.
+func oleDropTargetDragOver(this, _, _, effectPtr uintptr) uintptr {
 	defer recoverOleDropCallback()
 	if effectPtr == 0 {
 		return hresultToUintptr(win32.S_OK)
 	}
 	effect := (*uint32)(unsafe.Pointer(effectPtr))
-	*effect = uint32(win32.DROPEFFECT_COPY)
+	if this == 0 {
+		*effect = uint32(win32.DROPEFFECT_NONE)
+		return hresultToUintptr(win32.S_OK)
+	}
+	target := (*oleTextDropTarget)(unsafe.Pointer(this))
+	*effect = atomic.LoadUint32(&target.currentEffect)
 	return hresultToUintptr(win32.S_OK)
 }
 
-func oleDropTargetDragLeave(uintptr) uintptr {
+//nolint:govet // COM callback receives object pointer as uintptr from Win32.
+func oleDropTargetDragLeave(this uintptr) uintptr {
 	defer recoverOleDropCallback()
+	if this != 0 {
+		target := (*oleTextDropTarget)(unsafe.Pointer(this))
+		atomic.StoreUint32(&target.currentEffect, uint32(win32.DROPEFFECT_NONE))
+		if target.onDragStateChanged != nil {
+			go target.onDragStateChanged(DropPreview{Kind: DropPreviewNone})
+		}
+	}
 	return hresultToUintptr(win32.S_OK)
 }
 
 //nolint:govet // COM callback receives object/effect/data pointers as uintptr from Win32.
 func oleDropTargetDrop(this, dataObjPtr, _, _, effectPtr uintptr) uintptr {
 	defer recoverOleDropCallback()
+	if this != 0 {
+		target := (*oleTextDropTarget)(unsafe.Pointer(this))
+		atomic.StoreUint32(&target.currentEffect, uint32(win32.DROPEFFECT_NONE))
+		if target.onDragStateChanged != nil {
+			go target.onDragStateChanged(DropPreview{Kind: DropPreviewNone})
+		}
+	}
 	if effectPtr == 0 {
 		return hresultToUintptr(win32.S_OK)
 	}
@@ -410,19 +367,6 @@ func oleDropTargetDrop(this, dataObjPtr, _, _, effectPtr uintptr) uintptr {
 
 func hresultToUintptr(hr win32.HRESULT) uintptr {
 	return uintptr(uint32(hr))
-}
-
-func queryDataObjectByFormat(dataObj *win32.IDataObject, format uint16) bool {
-	if dataObj == nil {
-		return false
-	}
-	formatEtc := win32.FORMATETC{
-		CfFormat: format,
-		DwAspect: uint32(win32.DVASPECT_CONTENT),
-		Lindex:   -1,
-		Tymed:    uint32(win32.TYMED_HGLOBAL),
-	}
-	return dataObj.QueryGetData(&formatEtc) >= 0
 }
 
 func extractUTF16TextFromDataObject(dataObj *win32.IDataObject, format uint16) (string, bool) {
