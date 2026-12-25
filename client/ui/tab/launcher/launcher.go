@@ -1724,7 +1724,7 @@ func (l *Launcher) importProfileFromArchiveURL(archiveURL string) {
 
 	bar := widget.NewProgressBar()
 	bar.SetValue(0)
-	loadingProgress := progress.NewFyneProgress(bar)
+	loadingProgress := uicommon.NewFyneProgress(bar)
 
 	content := container.NewVBox(
 		widget.NewLabel(lang.LocalizeKey("profile.import_url_loading", "Downloading archive...")),
@@ -2359,7 +2359,7 @@ func (l *Launcher) runLaunch() {
 	}()
 }
 
-func (l *Launcher) newLaunchProgressDialog() (*dialog.CustomDialog, *progress.FyneProgress) {
+func (l *Launcher) newLaunchProgressDialog() (*dialog.CustomDialog, *uicommon.FyneProgress) {
 	return l.newProgressDialog(
 		"launcher.launch.title",
 		"Launching",
@@ -2513,7 +2513,7 @@ func (l *Launcher) syncProfile(prof profile.Profile) {
 	}()
 }
 
-func (l *Launcher) newSyncProgressDialog() (*dialog.CustomDialog, *progress.FyneProgress) {
+func (l *Launcher) newSyncProgressDialog() (*dialog.CustomDialog, *uicommon.FyneProgress) {
 	return l.newProgressDialog(
 		"launcher.sync.title",
 		"Syncing Profile",
@@ -2522,10 +2522,10 @@ func (l *Launcher) newSyncProgressDialog() (*dialog.CustomDialog, *progress.Fyne
 	)
 }
 
-func (l *Launcher) newProgressDialog(titleKey, titleDefault, messageKey, messageDefault string) (*dialog.CustomDialog, *progress.FyneProgress) {
+func (l *Launcher) newProgressDialog(titleKey, titleDefault, messageKey, messageDefault string) (*dialog.CustomDialog, *uicommon.FyneProgress) {
 	bar := widget.NewProgressBar()
 	bar.SetValue(0)
-	progressBar := progress.NewFyneProgress(bar)
+	progressBar := uicommon.NewFyneProgress(bar)
 	content := container.NewVBox(
 		widget.NewLabel(lang.LocalizeKey(messageKey, messageDefault)),
 		bar,
