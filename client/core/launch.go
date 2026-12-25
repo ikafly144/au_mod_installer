@@ -27,7 +27,113 @@ var (
 	ErrBundledLobbyUtilsMissing = errors.New("bundled LobbyUtils.dll not found")
 	// ErrBundledProfileIsolationMissing indicates the bundled ProfileIsolationPatcher.dll asset is unavailable.
 	ErrBundledProfileIsolationMissing = errors.New("bundled ProfileIsolationPatcher.dll not found")
+	// ErrResolveDependencies indicates mod dependency resolution failed.
+	ErrResolveDependencies = errors.New("failed to resolve dependencies")
 )
+
+// GameVersion returns the installed Among Us version at gamePath.
+func (a *App) GameVersion(gamePath string) (string, error) {
+	return aumgr.GetVersion(gamePath)
+}
+
+// ValidateGameBinary verifies that the game binary at gamePath can be inspected.
+func (a *App) ValidateGameBinary(gamePath string) error {
+	_, err := aumgr.GetBinaryType(gamePath)
+	return err
+}
+
+// HasLegacyLobbyUtilsInstalled reports whether prof references the legacy LobbyUtils mod
+// or has the bundled LobbyUtils.dll plugin already present in its profile directory.
+func (a *App) HasLegacyLobbyUtilsInstalled(prof profile.Profile) bool {
+	for _, v := range prof.Versions() {
+		if v.ModID == modmgr.ModIDLobbyUtils {
+			return true
+		}
+	}
+	if a != nil && a.ConfigDir != "" {
+		pluginPath := filepath.Join(a.ConfigDir, "profiles", prof.ID.String(), filepath.FromSlash(lobbyutils.PluginRelPath))
+		if stat, err := os.Stat(pluginPath); err == nil && !stat.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) modCacheDir() (string, error) {
+	if a != nil && a.ConfigDir != "" {
+		return filepath.Join(a.ConfigDir, "mods"), nil
+	}
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(configDir, "au_mod_installer", "mods"), nil
+}
+
+func (a *App) resolveAndValidateBundledMods(prof profile.Profile) ([]modmgr.ModVersion, error) {
+	resolvedVersions, err := a.ResolveDependenciesForProfile(prof)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrResolveDependencies, err)
+	}
+	if prof.IsLobbyUtilsEnabled() {
+		if _, err := a.ResolveBundledLobbyUtils(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrBundledLobbyUtilsMissing, err)
+		}
+	}
+	if HasBepInExDependency(resolvedVersions) {
+		if _, err := a.ResolveBundledProfileIsolation(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrBundledProfileIsolationMissing, err)
+		}
+	}
+	return resolvedVersions, nil
+}
+
+// PrepareProfileModsForLaunch resolves dependencies, verifies required bundled assets,
+// and downloads profile mods into the local mod cache.
+func (a *App) PrepareProfileModsForLaunch(gamePath string, prof profile.Profile, prog progress.Progress) ([]modmgr.ModVersion, error) {
+	binaryType, err := aumgr.GetBinaryType(gamePath)
+	if err != nil {
+		return nil, err
+	}
+	resolvedVersions, err := a.resolveAndValidateBundledMods(prof)
+	if err != nil {
+		return nil, err
+	}
+	cacheDir, err := a.modCacheDir()
+	if err != nil {
+		return nil, err
+	}
+	if err := modmgr.DownloadMods(cacheDir, resolvedVersions, binaryType, prog, false); err != nil {
+		return nil, err
+	}
+	return resolvedVersions, nil
+}
+
+// ResyncProfile re-downloads all profile mods and re-syncs the profile directory.
+func (a *App) ResyncProfile(gamePath string, prof profile.Profile, prog progress.Progress) error {
+	binaryType, err := aumgr.GetBinaryType(gamePath)
+	if err != nil {
+		return err
+	}
+	gameVersion, err := aumgr.GetVersion(gamePath)
+	if err != nil {
+		return err
+	}
+	resolvedVersions, err := a.resolveAndValidateBundledMods(prof)
+	if err != nil {
+		return err
+	}
+	cacheDir, err := a.modCacheDir()
+	if err != nil {
+		return err
+	}
+	downloadProgress := progress.NewPhaseProgress(prog, 0.0, 0.5)
+	if err := modmgr.DownloadMods(cacheDir, resolvedVersions, binaryType, downloadProgress, true); err != nil {
+		return err
+	}
+	copyProgress := progress.NewPhaseProgress(prog, 0.5, 0.5)
+	return a.SyncProfile(prof.ID, binaryType, gameVersion, copyProgress)
+}
 
 // GameVersionMismatchError reports a mismatch between the room's and installed Among Us versions.
 type GameVersionMismatchError struct {
