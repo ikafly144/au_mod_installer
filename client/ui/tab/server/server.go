@@ -31,7 +31,6 @@ const regionInfoFileName = "regioninfo.json"
 const regionTypeStatic = "StaticHttpRegionInfo, Assembly-CSharp"
 const regionTypeDNS = "DnsRegionInfo, Assembly-CSharp"
 const serverIconSize = float32(32)
-const serverRowDragStepFallback = float32(36)
 
 const globeIconSVG = `<svg xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 0 24 24" width="24"><path d="M0 0h24v24H0V0z" fill="none"/><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zM4 12c0-.61.08-1.21.21-1.78L8.99 15v1c0 1.1.9 2 2 2v1.93C7.06 19.43 4 16.07 4 12zm13.89 5.4c-.26-.81-1-1.4-1.9-1.4h-1v-3c0-.55-.45-1-1-1h-6v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41C17.92 5.77 20 8.65 20 12c0 2.08-.81 3.98-2.11 5.4z"/></svg>`
 const buildCircleIconSVG = `<svg xmlns="http://www.w3.org/2000/svg" enable-background="new 0 0 24 24" height="24" viewBox="0 0 24 24" width="24"><g><rect fill="none" height="24" width="24"/></g><g><g><path d="M12,2C6.48,2,2,6.48,2,12c0,5.52,4.48,10,10,10s10-4.48,10-10 C22,6.48,17.52,2,12,2z M12,20c-4.41,0-8-3.59-8-8c0-4.41,3.59-8,8-8s8,3.59,8,8C20,16.41,16.41,20,12,20z" fill-rule="evenodd"/><path d="M13.49,11.38c0.43-1.22,0.17-2.64-0.81-3.62c-1.11-1.11-2.79-1.3-4.1-0.59 l2.35,2.35l-1.41,1.41L7.17,8.58c-0.71,1.32-0.52,2.99,0.59,4.1c0.98,0.98,2.4,1.24,3.62,0.81l3.41,3.41c0.2,0.2,0.51,0.2,0.71,0 l1.4-1.4c0.2-0.2,0.2-0.51,0-0.71L13.49,11.38z" fill-rule="evenodd"/></g></g></svg>`
@@ -97,10 +96,11 @@ type ServerTab struct {
 	currentRegionIdx int
 	regionInfoPath   string
 
-	draggingIndex   int
-	dragAccumulated float32
-	dragStep        float32
-	dragMoved       bool
+	draggingIndex  int
+	dragTargetSlot int
+	dragPreview    *serverDragPreview
+	visibleRows    map[int]fyne.CanvasObject
+	rowToIndex     map[fyne.CanvasObject]int
 }
 
 func NewServerTab(state *uicommon.State) *ServerTab {
@@ -108,6 +108,10 @@ func NewServerTab(state *uicommon.State) *ServerTab {
 		state:            state,
 		currentRegionIdx: 0,
 		draggingIndex:    -1,
+		dragTargetSlot:   -1,
+		dragPreview:      newServerDragPreview(),
+		visibleRows:      make(map[int]fyne.CanvasObject),
+		rowToIndex:       make(map[fyne.CanvasObject]int),
 	}
 	s.addButton = widget.NewButtonWithIcon(lang.LocalizeKey("server.add", "Add"), theme.ContentAddIcon(), s.showAddDialog)
 	s.addButton.Importance = widget.HighImportance
@@ -154,6 +158,16 @@ func NewServerTab(state *uicommon.State) *ServerTab {
 				return
 			}
 			rowStack := obj.(*fyne.Container)
+			s.trackVisibleRow(id, rowStack)
+			bg := rowStack.Objects[0].(*canvas.Rectangle)
+			if s.draggingIndex == id {
+				bg.FillColor = theme.Color(theme.ColorNameSelection)
+				bg.StrokeColor = theme.Color(theme.ColorNamePrimary)
+			} else {
+				bg.FillColor = color.Transparent
+				bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
+			}
+			bg.Refresh()
 			row := rowStack.Objects[1].(*fyne.Container).Objects[0].(*fyne.Container)
 			current := s.regions[id]
 			iconHolder := row.Objects[0].(*fyne.Container)
@@ -176,11 +190,11 @@ func NewServerTab(state *uicommon.State) *ServerTab {
 			deleteBtn := actions.Objects[1].(*widget.Button)
 			dragHandle := actions.Objects[2].(*serverRowDragHandle)
 			dragHandle.SetCallbacks(
-				func() {
-					s.startDragReorder(id)
+				func(ev *fyne.DragEvent) {
+					s.startDragReorder(id, rowStack, dragHandle, ev)
 				},
 				func(ev *fyne.DragEvent) {
-					s.updateDragReorder(ev.Dragged.DY)
+					s.updateDragReorder(dragHandle, ev)
 				},
 				s.endDragReorder,
 			)
@@ -202,12 +216,6 @@ func NewServerTab(state *uicommon.State) *ServerTab {
 			}
 		},
 	)
-	if template := createRow(); template != nil {
-		s.dragStep = template.MinSize().Height * 0.6
-	}
-	if s.dragStep < serverRowDragStepFallback {
-		s.dragStep = serverRowDragStepFallback
-	}
 	s.list.HideSeparators = true
 	if err := s.loadFromDisk(); err != nil {
 		s.state.ShowErrorDialog(err)
@@ -598,52 +606,102 @@ func (r regionEntry) plainName() string {
 	return unityrichtext.PlainText(r.Name)
 }
 
-func (s *ServerTab) startDragReorder(index int) {
-	if index < 0 || index >= len(s.regions) {
+func (s *ServerTab) trackVisibleRow(id int, rowObj fyne.CanvasObject) {
+	if prevID, ok := s.rowToIndex[rowObj]; ok && prevID != id {
+		if s.visibleRows[prevID] == rowObj {
+			delete(s.visibleRows, prevID)
+		}
+	}
+	s.visibleRows[id] = rowObj
+	s.rowToIndex[rowObj] = id
+}
+
+func (s *ServerTab) pointerCanvasY(handleObj fyne.CanvasObject, ev *fyne.DragEvent) (float32, bool) {
+	if handleObj == nil || ev == nil {
+		return 0, false
+	}
+	app := fyne.CurrentApp()
+	if app == nil || app.Driver() == nil {
+		return 0, false
+	}
+	handlePos := app.Driver().AbsolutePositionForObject(handleObj)
+	return handlePos.Y + ev.Position.Y, true
+}
+
+func (s *ServerTab) collectVisibleRowBounds() ([]rowVerticalBounds, float32, float32, float32, float32) {
+	app := fyne.CurrentApp()
+	if app == nil || app.Driver() == nil || s.list == nil {
+		return nil, 0, 0, 0, 0
+	}
+	driver := app.Driver()
+	listPos := driver.AbsolutePositionForObject(s.list)
+	listSize := s.list.Size()
+	listTop := listPos.Y
+	listBottom := listPos.Y + listSize.Height
+
+	rows := make([]rowVerticalBounds, 0, len(s.visibleRows))
+	lineX := listPos.X
+	lineWidth := listSize.Width
+	hasRowRect := false
+	for id, obj := range s.visibleRows {
+		if id < 0 || id >= len(s.regions) || obj == nil {
+			continue
+		}
+		pos := driver.AbsolutePositionForObject(obj)
+		size := obj.Size()
+		if size.Height <= 0 || size.Width <= 0 {
+			continue
+		}
+		if pos.Y+size.Height < listTop || pos.Y > listBottom {
+			continue
+		}
+		if !hasRowRect {
+			lineX = pos.X
+			lineWidth = size.Width
+			hasRowRect = true
+		}
+		rows = append(rows, rowVerticalBounds{
+			Index:  id,
+			Top:    pos.Y,
+			Height: size.Height,
+		})
+	}
+	return rows, listTop, listBottom, lineX, lineWidth
+}
+
+func (s *ServerTab) startDragReorder(index int, rowObj, handleObj fyne.CanvasObject, ev *fyne.DragEvent) {
+	if index < 0 || index >= len(s.regions) || ev == nil {
 		return
+	}
+	pointerY, ok := s.pointerCanvasY(handleObj, ev)
+	if !ok {
+		return
+	}
+	if s.dragPreview != nil && s.state != nil {
+		s.dragPreview.Start(s.state.Window, rowObj, pointerY)
 	}
 	s.draggingIndex = index
-	s.dragAccumulated = 0
-	s.dragMoved = false
+	s.dragTargetSlot = index
+	s.list.RefreshItem(index)
 }
 
-func (s *ServerTab) updateDragReorder(deltaY float32) {
-	if s.draggingIndex < 0 || s.draggingIndex >= len(s.regions) {
+func (s *ServerTab) updateDragReorder(handleObj fyne.CanvasObject, ev *fyne.DragEvent) {
+	if s.draggingIndex < 0 || s.draggingIndex >= len(s.regions) || ev == nil {
 		return
 	}
-	if deltaY == 0 {
+	pointerY, ok := s.pointerCanvasY(handleObj, ev)
+	if !ok {
 		return
 	}
-	s.dragAccumulated += deltaY
-	for s.dragAccumulated >= s.dragStep {
-		if !s.moveDraggedRegion(1) {
-			s.dragAccumulated = 0
-			break
-		}
-		s.dragAccumulated -= s.dragStep
+	rows, listTop, listBottom, lineX, lineWidth := s.collectVisibleRowBounds()
+	slot, lineY, hasSlot := findInsertionSlot(pointerY, rows, len(s.regions))
+	if hasSlot {
+		s.dragTargetSlot = slot
 	}
-	for s.dragAccumulated <= -s.dragStep {
-		if !s.moveDraggedRegion(-1) {
-			s.dragAccumulated = 0
-			break
-		}
-		s.dragAccumulated += s.dragStep
+	if s.dragPreview != nil {
+		maxY := listBottom - s.dragPreview.PreviewSize().Height
+		s.dragPreview.Update(pointerY, listTop, maxY, lineX, lineWidth, lineY, hasSlot)
 	}
-}
-
-func (s *ServerTab) moveDraggedRegion(direction int) bool {
-	from := s.draggingIndex
-	to := from + direction
-	if to < 0 || to >= len(s.regions) {
-		return false
-	}
-	if !s.moveRegion(from, to) {
-		return false
-	}
-	s.draggingIndex = to
-	s.dragMoved = true
-	s.list.Refresh()
-	return true
 }
 
 func (s *ServerTab) moveRegion(from, to int) bool {
@@ -676,13 +734,24 @@ func (s *ServerTab) endDragReorder() {
 	if s.draggingIndex < 0 {
 		return
 	}
-	changed := s.dragMoved
+	from := s.draggingIndex
+	slot := s.dragTargetSlot
 	s.draggingIndex = -1
-	s.dragAccumulated = 0
-	s.dragMoved = false
-	if !changed {
+	s.dragTargetSlot = -1
+	if s.dragPreview != nil {
+		s.dragPreview.Hide()
+	}
+
+	to, moved := computeDropDestination(from, slot, len(s.regions))
+	if !moved {
+		s.list.Refresh()
 		return
 	}
+	if !s.moveRegion(from, to) {
+		s.list.Refresh()
+		return
+	}
+	s.list.Refresh()
 	if err := s.saveToDisk(); err != nil {
 		s.state.ShowErrorDialog(err)
 	}
@@ -705,7 +774,7 @@ func (s *ServerTab) refreshView() {
 type serverRowDragHandle struct {
 	widget.BaseWidget
 	icon        *widget.Icon
-	onDragStart func()
+	onDragStart func(*fyne.DragEvent)
 	onDragged   func(*fyne.DragEvent)
 	onDragEnd   func()
 	dragStarted bool
@@ -719,7 +788,7 @@ func newServerRowDragHandle() *serverRowDragHandle {
 	return h
 }
 
-func (h *serverRowDragHandle) SetCallbacks(onDragStart func(), onDragged func(*fyne.DragEvent), onDragEnd func()) {
+func (h *serverRowDragHandle) SetCallbacks(onDragStart func(*fyne.DragEvent), onDragged func(*fyne.DragEvent), onDragEnd func()) {
 	h.onDragStart = onDragStart
 	h.onDragged = onDragged
 	h.onDragEnd = onDragEnd
@@ -733,7 +802,7 @@ func (h *serverRowDragHandle) Dragged(ev *fyne.DragEvent) {
 	if !h.dragStarted {
 		h.dragStarted = true
 		if h.onDragStart != nil {
-			h.onDragStart()
+			h.onDragStart(ev)
 		}
 	}
 	if h.onDragged != nil {
