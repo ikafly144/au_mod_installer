@@ -169,7 +169,7 @@ func (s *State) Launch(path string, directJoinEnabled bool, proximityVoiceEnable
 	_ = s.CanLaunch.Set(true)
 	_ = s.CanInstall.Set(true)
 
-	if s.IsWindowVisible() && s.OnActivateReceived != nil {
-		s.OnActivateReceived()
+	if s.IsWindowVisible() {
+		s.NotifyActivate()
 	}
 }
