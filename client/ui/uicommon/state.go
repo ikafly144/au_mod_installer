@@ -181,6 +181,7 @@ type State struct {
 	ModInstalledInfo *widget.Label
 	InstallSelect    *widget.Select
 	InstallOptions   map[string]string
+	installations    []core.DetectedInstallation
 	ErrorText        *widget.RichText
 
 	ActiveProfile binding.String

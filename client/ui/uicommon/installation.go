@@ -51,7 +51,8 @@ func (i *State) configureInstallOptions(installations []core.DetectedInstallatio
 			},
 		}
 	}
-	options, labelToPath := formatInstallOptions(installations, manualSelectLabel())
+	i.installations = append([]core.DetectedInstallation(nil), installations...)
+	options, labelToPath := formatInstallOptions(i.installations, manualSelectLabel())
 	i.InstallOptions = labelToPath
 	i.InstallSelect.Options = options
 	if label, ok := i.labelForPath(selectedPath); ok {
@@ -80,19 +81,33 @@ func (i *State) ensureOptionForPath(dir string, launcher core.LauncherType) stri
 	if label, ok := i.labelForPath(dir); ok {
 		return label
 	}
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
 	manualLabel := manualSelectLabel()
+	if len(i.installations) > 0 || len(i.InstallOptions) == 0 {
+		i.installations = append(i.installations, core.DetectedInstallation{
+			Path:     cleanDir,
+			Launcher: launcher,
+		})
+		options, labelToPath := formatInstallOptions(i.installations, manualLabel)
+		i.InstallOptions = labelToPath
+		i.InstallSelect.Options = options
+		if label, ok := i.labelForPath(cleanDir); ok {
+			return label
+		}
+	}
+
 	base := launcher.String()
 	if base == "" {
 		base = core.LauncherUnknown.String()
 	}
 	label := base
-	if _, exists := i.InstallOptions[label]; exists || label == manualLabel {
-		label = fmt.Sprintf("%s (%s)", base, dir)
+	if hasLauncherOption(i.InstallOptions, base) || label == manualLabel {
+		label = fmt.Sprintf("%s (%s)", base, cleanDir)
 	}
 	if i.InstallOptions == nil {
 		i.InstallOptions = make(map[string]string)
 	}
-	i.InstallOptions[label] = dir
+	i.InstallOptions[label] = cleanDir
 
 	nextOptions := make([]string, 0, len(i.InstallSelect.Options)+1)
 	for _, opt := range i.InstallSelect.Options {
@@ -104,6 +119,16 @@ func (i *State) ensureOptionForPath(dir string, launcher core.LauncherType) stri
 	nextOptions = append(nextOptions, label, manualLabel)
 	i.InstallSelect.Options = nextOptions
 	return label
+}
+
+func hasLauncherOption(options map[string]string, base string) bool {
+	prefix := base + " ("
+	for k := range options {
+		if k == base || strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (i *State) selectLauncher(s string) {

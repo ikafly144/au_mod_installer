@@ -49,9 +49,26 @@ func hasAmongUsExecutable(dir string) bool {
 }
 
 func normalizePathKey(path string) string {
-	cleaned := filepath.Clean(strings.TrimSpace(path))
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
 	cleaned = strings.ReplaceAll(cleaned, "\\", "/")
 	return strings.ToLower(strings.TrimRight(cleaned, "/"))
+}
+
+func matchesSteamAmongUsDir(targetDir string, steamDirs []string) bool {
+	targetKey := normalizePathKey(targetDir)
+	if targetKey == "" {
+		return false
+	}
+	for _, steamDir := range steamDirs {
+		if normalizePathKey(steamDir) == targetKey {
+			return true
+		}
+	}
+	return false
 }
 
 func deduplicateInstallations(items []DetectedInstallation) []DetectedInstallation {
@@ -74,56 +91,43 @@ func deduplicateInstallations(items []DetectedInstallation) []DetectedInstallati
 
 // detectLauncherFromStrongFiles checks store-exclusive files/directories that do not
 // collide across platforms (e.g., Epic Games builds can bundle steam_api DLLs).
+// Markers inside dir itself take precedence over parent-directory markers so an
+// unrelated marker in a shared parent folder cannot override the installation's own store.
 func detectLauncherFromStrongFiles(dir string) LauncherType {
 	if dir == "" {
 		return LauncherUnknown
 	}
-	parentDir := filepath.Dir(dir)
 
-	// Microsoft Store / Xbox (MSIX / GDK packaging)
-	msMarkers := []string{
-		filepath.Join(dir, "AppxManifest.xml"),
-		filepath.Join(dir, "MicrosoftGame.config"),
-		filepath.Join(parentDir, "AppxManifest.xml"),
-		filepath.Join(parentDir, "MicrosoftGame.config"),
+	// 1. Same-directory store-exclusive markers (highest confidence)
+	if fileExists(filepath.Join(dir, "AppxManifest.xml")) || fileExists(filepath.Join(dir, "MicrosoftGame.config")) {
+		return LauncherMicrosoft
 	}
-	for _, marker := range msMarkers {
-		if fileExists(marker) {
-			return LauncherMicrosoft
-		}
+	if pathExists(filepath.Join(dir, ".egstore")) || pathExists(filepath.Join(dir, ".eg_store")) {
+		return LauncherEpicGames
 	}
-
-	// Epic Games (.egstore / .eg_store metadata directory created by Epic Games Launcher)
-	epicMarkers := []string{
-		filepath.Join(dir, ".egstore"),
-		filepath.Join(dir, ".eg_store"),
-		filepath.Join(parentDir, ".egstore"),
-		filepath.Join(parentDir, ".eg_store"),
+	if dirExists(filepath.Join(dir, ".itch")) {
+		return LauncherItch
 	}
-	for _, marker := range epicMarkers {
-		if pathExists(marker) {
-			return LauncherEpicGames
-		}
-	}
-
-	// itch.io (.itch directory created by itch app)
-	itchMarkers := []string{
-		filepath.Join(dir, ".itch"),
-		filepath.Join(parentDir, ".itch"),
-	}
-	for _, marker := range itchMarkers {
-		if dirExists(marker) {
-			return LauncherItch
-		}
-	}
-
-	// Steam (steam_appid.txt or Steam appmanifest_945360.acf in ../../steamapps)
 	if fileExists(filepath.Join(dir, "steam_appid.txt")) {
 		return LauncherSteam
 	}
-	steamAppsDir := filepath.Dir(parentDir)
-	if fileExists(filepath.Join(steamAppsDir, "appmanifest_945360.acf")) {
-		return LauncherSteam
+
+	// 2. Parent-directory packaging/store markers (e.g., XboxGames/Among Us/Content)
+	parentDir := filepath.Dir(dir)
+	if parentDir != dir {
+		if fileExists(filepath.Join(parentDir, "AppxManifest.xml")) || fileExists(filepath.Join(parentDir, "MicrosoftGame.config")) {
+			return LauncherMicrosoft
+		}
+		if pathExists(filepath.Join(parentDir, ".egstore")) || pathExists(filepath.Join(parentDir, ".eg_store")) {
+			return LauncherEpicGames
+		}
+		if dirExists(filepath.Join(parentDir, ".itch")) {
+			return LauncherItch
+		}
+		steamAppsDir := filepath.Dir(parentDir)
+		if steamAppsDir != parentDir && fileExists(filepath.Join(steamAppsDir, "appmanifest_945360.acf")) {
+			return LauncherSteam
+		}
 	}
 
 	return LauncherUnknown

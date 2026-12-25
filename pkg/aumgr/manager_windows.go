@@ -5,6 +5,7 @@ package aumgr
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -29,7 +30,11 @@ func getAmongUsDirFromRegistry() (string, error) {
 	if !ok {
 		return "", fmt.Errorf("among Us Helper is not supported %s", val)
 	}
-	return strings.TrimRight(val, "\\/"), nil
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return "", fmt.Errorf("unexpected empty Among Us directory in registry")
+	}
+	return filepath.Clean(val), nil
 }
 
 func GetAmongUsDir() (string, error) {

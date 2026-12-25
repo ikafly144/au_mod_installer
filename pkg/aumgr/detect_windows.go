@@ -67,16 +67,13 @@ func detectLauncherFromMetadata(amongUsDir string) LauncherType {
 
 	for _, msDir := range discoverMicrosoftAppModelDirs() {
 		msKey := normalizePathKey(msDir)
-		if msKey == targetKey || strings.HasPrefix(targetKey, msKey+"/") {
+		if msKey != "" && (msKey == targetKey || strings.HasPrefix(targetKey, msKey+"/")) {
 			return LauncherMicrosoft
 		}
 	}
 
-	for _, libRoot := range discoverSteamLibraryRoots() {
-		libKey := normalizePathKey(libRoot)
-		if libKey != "" && (targetKey == libKey || strings.HasPrefix(targetKey, libKey+"/")) {
-			return LauncherSteam
-		}
+	if matchesSteamAmongUsDir(amongUsDir, discoverSteamAmongUsDirs()) {
+		return LauncherSteam
 	}
 
 	return LauncherUnknown

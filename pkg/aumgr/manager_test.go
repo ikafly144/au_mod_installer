@@ -92,6 +92,20 @@ func TestDetectLauncherTypeFromFilesInCustomLocation(t *testing.T) {
 		}
 	})
 
+	t.Run("dir-level store marker beats parent AppxManifest.xml", func(t *testing.T) {
+		parent := filepath.Join(t.TempDir(), "SharedParent")
+		epicDir := filepath.Join(parent, "AmongUsEpic")
+		if err := os.MkdirAll(filepath.Join(epicDir, ".egstore"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(parent, "AppxManifest.xml"), []byte("<Package/>"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectLauncherType(epicDir); got != LauncherEpicGames {
+			t.Fatalf("DetectLauncherType(%q) = %v, want %v", epicDir, got, LauncherEpicGames)
+		}
+	})
+
 	t.Run("itch via .itch directory beats bundled steam_api.dll", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "PortableItch")
 		if err := os.MkdirAll(filepath.Join(dir, ".itch"), 0755); err != nil {
@@ -108,6 +122,31 @@ func TestDetectLauncherTypeFromFilesInCustomLocation(t *testing.T) {
 			t.Fatalf("DetectLauncherType(%q) = %v, want %v", dir, got, LauncherItch)
 		}
 	})
+}
+
+func TestNormalizePathKeyEmpty(t *testing.T) {
+	if got := normalizePathKey(""); got != "" {
+		t.Fatalf("normalizePathKey(empty) = %q, want empty", got)
+	}
+	if got := normalizePathKey("   "); got != "" {
+		t.Fatalf("normalizePathKey(whitespace) = %q, want empty", got)
+	}
+}
+
+func TestMatchesSteamAmongUsDir(t *testing.T) {
+	steamDirs := []string{
+		`D:\Games\steamapps\common\Among Us`,
+		`C:\Program Files (x86)\Steam\steamapps\common\Among Us`,
+	}
+	if !matchesSteamAmongUsDir(`d:\games\steamapps\common\among us\`, steamDirs) {
+		t.Fatal("expected exact Steam Among Us dir match")
+	}
+	if matchesSteamAmongUsDir(`D:\Games\AmongUsItch\among-us`, steamDirs) {
+		t.Fatal("did not expect non-Steam subdir under Steam library root to match")
+	}
+	if matchesSteamAmongUsDir("", steamDirs) {
+		t.Fatal("did not expect empty dir to match")
+	}
 }
 
 func TestParseSteamLibraryFoldersVDF(t *testing.T) {
