@@ -3,13 +3,11 @@ package uicommon
 import (
 	"log/slog"
 	"path/filepath"
-
-	"github.com/ikafly144/au_mod_installer/v2/pkg/aumgr"
 )
 
 func (i *State) selectLauncher(s string) {
 	i.ErrorText.Hide()
-	if aumgr.LauncherFromString(s) != aumgr.LauncherUnknown {
+	if i.Core.IsKnownLauncherName(s) {
 		_ = i.SelectedGamePath.Set(i.DetectedGamePath)
 	} else {
 		beforePath, err := i.SelectedGamePath.Get()

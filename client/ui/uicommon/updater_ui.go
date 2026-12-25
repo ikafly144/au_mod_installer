@@ -6,12 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"os"
-	"os/exec"
-	"syscall"
-	"time"
-
-	"golang.org/x/mod/semver"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -19,43 +13,23 @@ import (
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/widget"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/core/updater"
 	"github.com/ikafly144/au_mod_installer/v2/client/rest"
-	restcommon "github.com/ikafly144/au_mod_installer/v2/common/rest"
-	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 )
 
-func FindBranchVersion(info *restcommon.VersionInfo, branch string) string {
-	return versioning.FindBranchVersion(info, branch)
+func (s *State) updaterService() *updater.Service {
+	if s.Core != nil && s.Core.Updater != nil {
+		return s.Core.Updater
+	}
+	var prefs fyne.Preferences
+	if app := fyne.CurrentApp(); app != nil {
+		prefs = app.Preferences()
+	}
+	return updater.New(s.Rest, NewFynePreferencesStore(prefs), s.Version, nil)
 }
 
-// CheckAvailableUpdate queries the server to check if an update is available for the current branch and version.
-// It returns the target branch release tag (empty if up to date), whether the update is mandatory, and any error.
-func (s *State) CheckAvailableUpdate() (tag string, isMandatory bool, err error) {
-	if s.Rest == nil {
-		return "", false, errors.New("cannot check for updates in offline mode")
-	}
-
-	branchName := "stable"
-	if app := fyne.CurrentApp(); app != nil && app.Preferences() != nil {
-		branchName = app.Preferences().StringWithFallback("core.update_branch", "stable")
-	}
-	branch := versioning.BranchFromString(branchName)
-
-	info, err := s.Rest.GetVersionInfo()
-	if err != nil {
-		return "", false, err
-	}
-
-	branchTag := FindBranchVersion(info, branch.String())
-	stableTag := FindBranchVersion(info, versioning.BranchStable.String())
-	if branchTag != "" && semver.Compare(branchTag, s.Version) > 0 {
-		tag = branchTag
-		isMandatory = s.Version != "(devel)" && semver.Prerelease(tag) == "" && semver.Build(tag) == "" && stableTag != "" && semver.Compare(stableTag, s.Version) > 0
-	}
-	return tag, isMandatory, nil
-}
-
-func (s *State) CheckForUpdates(ctx context.Context, interactive bool) {
+// CheckForUpdates checks for an available update and shows dialogs according to interactive mode.
+func (s *State) CheckForUpdates(_ context.Context, interactive bool) {
 	if s.Rest == nil {
 		if interactive {
 			s.ShowErrorDialog(errors.New(lang.LocalizeKey("update.error.offline", "Cannot check for updates in offline mode.")))
@@ -63,7 +37,7 @@ func (s *State) CheckForUpdates(ctx context.Context, interactive bool) {
 		return
 	}
 
-	tag, isMandatory, err := s.CheckAvailableUpdate()
+	tag, isMandatory, err := s.updaterService().CheckAvailable()
 	if err != nil {
 		slog.Error("Failed to check for updates via server", "error", err)
 		if interactive {
@@ -134,19 +108,6 @@ func (s *State) ShowUpdateDialog(tag string, isMandatory bool) {
 	})
 }
 
-func (s *State) ResolveLatestUpdateTag(tag string) string {
-	latestTag, _, err := s.CheckAvailableUpdate()
-	if err != nil {
-		slog.Warn("Failed to fetch latest version info before update download; using previous tag", "error", err, "tag", tag)
-		return tag
-	}
-	if latestTag != "" && (tag == "" || semver.Compare(latestTag, tag) > 0) {
-		slog.Info("Newer version available at download time, upgrading target tag", "original", tag, "latest", latestTag)
-		return latestTag
-	}
-	return tag
-}
-
 func (s *State) PerformUpdate(tag string) {
 	if s.Window == nil {
 		return
@@ -155,10 +116,7 @@ func (s *State) PerformUpdate(tag string) {
 	statusLabel := widget.NewLabel(lang.LocalizeKey("update.downloading", "Downloading and applying update..."))
 	progressBar := widget.NewProgressBar()
 	progressBar.SetValue(0)
-	content := container.NewVBox(
-		statusLabel,
-		progressBar,
-	)
+	content := container.NewVBox(statusLabel, progressBar)
 
 	progressDialog := dialog.NewCustomWithoutButtons(
 		lang.LocalizeKey("update.title", "Update"),
@@ -169,22 +127,15 @@ func (s *State) PerformUpdate(tag string) {
 	progressDialog.Show()
 
 	go func() {
-		targetTag := s.ResolveLatestUpdateTag(tag)
-		installerLaunched, err := versioning.UpdateWithProgress(context.Background(), targetTag, func(downloaded, total int64) {
-			if total > 0 {
-				ratio := float64(downloaded) / float64(total)
-				if ratio > 1.0 {
-					ratio = 1.0
-				}
-				fyne.Do(func() {
-					progressBar.SetValue(ratio)
-					statusLabel.SetText(fmt.Sprintf("%s (%s / %s)",
-						lang.LocalizeKey("update.downloading", "Downloading and applying update..."),
-						formatBytes(downloaded),
-						formatBytes(total),
-					))
-				})
-			}
+		installerLaunched, err := s.updaterService().Apply(context.Background(), tag, func(p updater.Progress) {
+			fyne.Do(func() {
+				progressBar.SetValue(p.Ratio)
+				statusLabel.SetText(fmt.Sprintf("%s (%s / %s)",
+					lang.LocalizeKey("update.downloading", "Downloading and applying update..."),
+					updater.FormatBytes(p.Downloaded),
+					updater.FormatBytes(p.Total),
+				))
+			})
 		})
 		if err != nil {
 			slog.Error("Failed to update", "error", err)
@@ -204,9 +155,7 @@ func (s *State) PerformUpdate(tag string) {
 				}
 				return
 			}
-			execCmd := exec.Command(os.Args[0], os.Args[1:]...)
-			execCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-			if err := execCmd.Start(); err != nil {
+			if err := updater.RestartSelf(); err != nil {
 				slog.Error("Failed to restart application", "error", err)
 			}
 			if app := fyne.CurrentApp(); app != nil {
@@ -214,19 +163,6 @@ func (s *State) PerformUpdate(tag string) {
 			}
 		})
 	}()
-}
-
-func formatBytes(b int64) string {
-	const unit = 1024
-	if b < unit {
-		return fmt.Sprintf("%d B", b)
-	}
-	div, exp := int64(unit), 0
-	for n := b / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
 func (s *State) showMandatoryUpdateRequiredDialog() {
@@ -248,88 +184,30 @@ func (s *State) showMandatoryUpdateRequiredDialog() {
 	errDialog.Show()
 }
 
+// StartPeriodicUpdateChecker starts background update checks via Core.Updater.
 func (s *State) StartPeriodicUpdateChecker(ctx context.Context) {
-	go func() {
-		// Initial check after 3 seconds (skip if updater already performed initial check)
-		if !s.IsInitial {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(3 * time.Second):
-				s.CheckForUpdates(ctx, false)
-			}
-		}
-
-		// Periodic check every 1 hour
-		ticker := time.NewTicker(1 * time.Hour)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if s.Core != nil && s.Core.IsAnyProfileBusy() {
-					continue
-				}
-				s.CheckForUpdates(ctx, false)
-			}
-		}
-	}()
-}
-
-const latestReleasePageURL = "https://github.com/ikafly144/au_mod_installer/releases/latest"
-
-var errNoNewerVersionAvailable = errors.New("no newer version available")
-
-func resolveUpdateTagForDeprecatedClient(restClient rest.Client, a fyne.App, currentVersion string) (string, error) {
-	if restClient == nil {
-		return "", errors.New("server client is unavailable")
-	}
-	branchName := "stable"
-	if a != nil && a.Preferences() != nil {
-		branchName = a.Preferences().StringWithFallback("core.update_branch", "stable")
-	}
-	branch := versioning.BranchFromString(branchName)
-	info, err := restClient.GetVersionInfo()
-	if err != nil {
-		return "", err
-	}
-	compareCurrent := currentVersion != "" && currentVersion != "(devel)" && semver.IsValid(currentVersion)
-	isAcceptable := func(tag string) bool {
-		if tag == "" || !semver.IsValid(tag) {
-			return false
-		}
-		if !compareCurrent {
-			return true
-		}
-		return semver.Compare(tag, currentVersion) > 0
-	}
-	branchTag := FindBranchVersion(info, branch.String())
-	if isAcceptable(branchTag) {
-		return branchTag, nil
-	}
-	stableTag := FindBranchVersion(info, versioning.BranchStable.String())
-	if isAcceptable(stableTag) {
-		return stableTag, nil
-	}
-	if compareCurrent && (semver.IsValid(branchTag) || semver.IsValid(stableTag)) {
-		return "", errNoNewerVersionAvailable
-	}
-	return "", errors.New("no release tag available for update")
+	s.updaterService().StartPeriodicCheck(ctx, s.IsInitial, func(tag string, isMandatory bool) {
+		s.ShowUpdateDialog(tag, isMandatory)
+	})
 }
 
 // RunDeprecatedVersionUpdateWindow displays a standalone update-only window when the server
 // rejects the client's API schema version as deprecated (HTTP 410, code=api_version_deprecated).
 func RunDeprecatedVersionUpdateWindow(a fyne.App, restClient rest.Client, currentVersion string) {
 	slog.Info("Showing deprecated API version update window", "current_version", currentVersion)
+	var prefs fyne.Preferences
+	if a != nil {
+		prefs = a.Preferences()
+	}
+	svc := updater.New(restClient, NewFynePreferencesStore(prefs), currentVersion, nil)
+
 	w := a.NewWindow(lang.LocalizeKey("update.required_title", "Update Required"))
 	w.SetCloseIntercept(func() {
 		a.Quit()
 	})
 
 	openReleasePage := func() {
-		parsed, err := url.Parse(latestReleasePageURL)
+		parsed, err := url.Parse(updater.LatestReleasePageURL)
 		if err != nil {
 			slog.Warn("Failed to parse release page URL", "error", err)
 			return
@@ -376,9 +254,9 @@ func RunDeprecatedVersionUpdateWindow(a fyne.App, restClient rest.Client, curren
 		statusLabel.Show()
 
 		go func() {
-			tag, err := resolveUpdateTagForDeprecatedClient(restClient, a, currentVersion)
+			tag, err := svc.ResolveDeprecatedClientTag()
 			if err != nil {
-				if errors.Is(err, errNoNewerVersionAvailable) {
+				if errors.Is(err, updater.ErrNoNewerVersionAvailable) {
 					slog.Warn("No newer release tag available for deprecated client", "current_version", currentVersion)
 					fyne.Do(func() {
 						progressBar.Hide()
@@ -407,20 +285,13 @@ func RunDeprecatedVersionUpdateWindow(a fyne.App, restClient rest.Client, curren
 				return
 			}
 
-			installerLaunched, updateErr := versioning.UpdateWithProgress(context.Background(), tag, func(downloaded, total int64) {
-				if total <= 0 {
-					return
-				}
-				ratio := float64(downloaded) / float64(total)
-				if ratio > 1.0 {
-					ratio = 1.0
-				}
+			installerLaunched, updateErr := updater.ApplyTag(context.Background(), tag, func(p updater.Progress) {
 				fyne.Do(func() {
-					progressBar.SetValue(ratio)
+					progressBar.SetValue(p.Ratio)
 					statusLabel.SetText(fmt.Sprintf("%s (%s / %s)",
 						lang.LocalizeKey("update.downloading", "Downloading and applying update..."),
-						formatBytes(downloaded),
-						formatBytes(total),
+						updater.FormatBytes(p.Downloaded),
+						updater.FormatBytes(p.Total),
 					))
 				})
 			})
@@ -443,9 +314,7 @@ func RunDeprecatedVersionUpdateWindow(a fyne.App, restClient rest.Client, curren
 					a.Quit()
 					return
 				}
-				execCmd := exec.Command(os.Args[0], os.Args[1:]...)
-				execCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-				if err := execCmd.Start(); err != nil {
+				if err := updater.RestartSelf(); err != nil {
 					slog.Error("Failed to restart application after update", "error", err)
 				}
 				a.Quit()

@@ -21,7 +21,10 @@ import (
 
 	sdk "github.com/ikafly144/discord_social_sdk"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/core/epic"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/ports"
+	"github.com/ikafly144/au_mod_installer/v2/client/core/updater"
+	"github.com/ikafly144/au_mod_installer/v2/client/core/voice"
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
 	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
 	"github.com/ikafly144/au_mod_installer/v2/client/rest"
@@ -52,6 +55,9 @@ type App struct {
 
 	DiscordService *discord.DiscordService
 	Proximity      *proximity.Controller
+	Updater        *updater.Service
+	Voice          *voice.Manager
+	Epic           *epic.Service
 
 	// Running profile state
 	ipcDispatchMu      sync.Mutex
@@ -70,9 +76,10 @@ type App struct {
 	lobbyInfo          *IPCLobbyInfo
 
 	// Callbacks for state changes
-	OnGameStarted      func(profileID uuid.UUID, pid int)
-	OnGameExited       func(profileID uuid.UUID)
-	OnLobbyInfoUpdated func(info *IPCLobbyInfo)
+	OnGameStarted           func(profileID uuid.UUID, pid int)
+	OnGameExited            func(profileID uuid.UUID)
+	OnLobbyInfoUpdated      func(info *IPCLobbyInfo)
+	OnProfileMetricsUpdated func(profileID uuid.UUID)
 
 	// Shared room state
 	roomShareMu         sync.Mutex
@@ -458,6 +465,8 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 		localizer:          cfg.localizer,
 	}
 	a.initFlagsState()
+	a.Updater = updater.New(restClient, a.Preferences(), version, a.IsAnyProfileBusy)
+	a.Epic = epic.New(a.EpicApi, a.EpicSessionManager)
 
 	if activityService != nil {
 		a.Proximity = proximity.NewController(activityService, activityService.Voice())
@@ -476,6 +485,7 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 			}
 		})
 	}
+	a.Voice = voice.NewManager(a.Preferences(), a.DiscordService, a.Proximity, a.SetSimulatorMode, a.Close)
 
 	return a, nil
 }

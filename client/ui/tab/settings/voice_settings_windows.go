@@ -16,10 +16,10 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/audiotest"
+	"github.com/ikafly144/au_mod_installer/v2/client/core/voice"
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
 	"github.com/ikafly144/au_mod_installer/v2/client/hotkey"
 	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
-	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 )
 
 type voiceDeviceEntry struct {
@@ -28,11 +28,11 @@ type voiceDeviceEntry struct {
 }
 
 func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
-	cur := uicommon.LoadVoicePreferences()
+	cur := s.state.Core.Voice.LoadPreferences()
 	cur.DefaultRoomConfig = cur.DefaultRoomConfig.Sanitize()
 
 	tester := audiotest.NewTester()
-	s.state.RegisterVoiceCleanup(tester.Close)
+	s.state.Core.Voice.RegisterCleanup(tester.Close)
 
 	voiceRefresh := &settingsPageRefresher{}
 	row := func(title string, ctrl fyne.CanvasObject) fyne.CanvasObject {
@@ -56,7 +56,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		pendingRoomRules = false
 		saveMu.Unlock()
 
-		latest := uicommon.LoadVoicePreferences()
+		latest := s.state.Core.Voice.LoadPreferences()
 		cur.UserPrefs = latest.UserPrefs
 		if flushRules {
 			sanitized := cur.DefaultRoomConfig.Sanitize()
@@ -74,8 +74,8 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 				syncRoomConfigWidgets(latest.DefaultRoomConfig)
 			}
 		}
-		cur.Save()
-		s.state.ApplyVoicePreferences(cur)
+		s.state.Core.Voice.SavePreferences(cur)
+		s.state.Core.Voice.ApplyPreferences(cur)
 	}
 
 	schedulePersistAndApply := func(roomRulesChanged bool) {
@@ -640,7 +640,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		cur.HostDefaultPrompted = true
 		persistAndApply(false)
 	})
-	s.state.RegisterVoicePrefsChanged(func(vp uicommon.VoicePreferences) {
+	s.state.Core.Voice.RegisterPrefsChanged(func(vp voice.Preferences) {
 		fyne.Do(func() {
 			cur.HostDefaultEnabled = vp.HostDefaultEnabled
 			cur.HostDefaultPrompted = vp.HostDefaultPrompted

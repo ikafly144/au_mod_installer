@@ -1,8 +1,8 @@
-package uicommon
+package epic
 
 import "testing"
 
-func TestParseEpicCodeFromClipboard(t *testing.T) {
+func TestParseCodeFromClipboard(t *testing.T) {
 	tests := []struct {
 		name     string
 		content  string
@@ -37,12 +37,12 @@ func TestParseEpicCodeFromClipboard(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotCode, gotOK := parseEpicCodeFromClipboard(tt.content)
+			gotCode, gotOK := ParseCodeFromClipboard(tt.content)
 			if gotOK != tt.wantOK {
-				t.Errorf("parseEpicCodeFromClipboard() gotOK = %v, want %v", gotOK, tt.wantOK)
+				t.Errorf("ParseCodeFromClipboard() gotOK = %v, want %v", gotOK, tt.wantOK)
 			}
 			if gotCode != tt.wantCode {
-				t.Errorf("parseEpicCodeFromClipboard() gotCode = %v, want %v", gotCode, tt.wantCode)
+				t.Errorf("ParseCodeFromClipboard() gotCode = %v, want %v", gotCode, tt.wantCode)
 			}
 		})
 	}

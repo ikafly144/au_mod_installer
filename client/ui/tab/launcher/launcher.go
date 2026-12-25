@@ -604,7 +604,7 @@ func (l *Launcher) restoreRunningProfiles() {
 		l.state.Core.OnGameStartedInternal(info.ProfileID, info.GamePID)
 		l.state.Core.WatchRestoredRunningProfile(info.ProfileID, info.GamePID, info.PlayStartedAt, restoredProcessWatchInterval, func() {
 			fyne.Do(l.checkLaunchState)
-			if err := l.state.UpdateProfileLaunchMetrics(info.ProfileID, info.PlayStartedAt, time.Now()); err != nil {
+			if err := l.state.Core.UpdateProfileLaunchMetrics(info.ProfileID, info.PlayStartedAt, time.Now()); err != nil {
 				l.state.SetError(err)
 			}
 		})

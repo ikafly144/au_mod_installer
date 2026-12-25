@@ -2,12 +2,9 @@ package uicommon
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"log/slog"
 	"net/url"
-	"regexp"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -18,47 +15,8 @@ import (
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
 
-	"github.com/ikafly144/au_mod_installer/v2/client/platform/webview"
+	"github.com/ikafly144/au_mod_installer/v2/client/core/epic"
 )
-
-var epicExchangeCodePattern = regexp.MustCompile(`(?i)\b[a-f0-9]{32}\b`)
-
-func parseEpicCodeFromClipboard(content string) (string, bool) {
-	content = strings.TrimSpace(content)
-	if content == "" {
-		return "", false
-	}
-
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(content), &payload); err == nil {
-		for _, key := range []string{"exchange_code", "code", "authorization_code", "authorizationCode"} {
-			value, ok := payload[key].(string)
-			if !ok {
-				continue
-			}
-			value = strings.TrimSpace(value)
-			if value != "" {
-				return value, true
-			}
-		}
-	}
-
-	if u, err := url.Parse(content); err == nil {
-		for _, key := range []string{"exchange_code", "code", "authorization_code"} {
-			value := strings.TrimSpace(u.Query().Get(key))
-			if value != "" {
-				return value, true
-			}
-		}
-	}
-
-	code := epicExchangeCodePattern.FindString(content)
-	if code != "" {
-		return code, true
-	}
-
-	return "", false
-}
 
 func (s *State) ShowEpicLoginWindow(onSuccess func(), onCancel func()) {
 	var popup dialog.Dialog
@@ -74,7 +32,7 @@ func (s *State) ShowEpicLoginWindow(onSuccess func(), onCancel func()) {
 		})
 	}
 
-	authURL := s.Core.EpicApi.GetAuthUrl()
+	authURL := s.Core.Epic.AuthURL()
 	openLoginPage := func() {
 		u, err := url.Parse(authURL)
 		if err != nil {
@@ -128,12 +86,39 @@ func (s *State) ShowEpicLoginWindow(onSuccess func(), onCancel func()) {
 	setStatus(lang.LocalizeKey("settings.epic_login_waiting", "Please complete Epic Games login in your browser."))
 
 	slog.Info("Initiating Epic login flow", "authURL", authURL)
-	var webViewCodeCh <-chan string
-	var webViewErrCh <-chan error
-	webViewCodeCh, webViewErrCh, stopWebView = webview.StartEpicWebView2Login(authURL)
+	webViewCodeCh, webViewErrCh, stop := s.Core.Epic.StartWebViewLogin()
+	stopWebView = stop
 	clipboardFallbackEnabled := webViewCodeCh == nil || webViewErrCh == nil
 	if clipboardFallbackEnabled {
 		slog.Warn("WebView2 login unavailable, falling back immediately to clipboard / browser")
+	}
+
+	tryCode := func(code, source string) bool {
+		setStatus(lang.LocalizeKey("settings.epic_login_code_detected", "Auth code detected. Completing login..."))
+		if err := s.Core.Epic.CompleteLoginWithCode(code); err != nil {
+			if errors.Is(err, epic.ErrCodeVerificationFailed) {
+				slog.Warn("Failed to login with Epic auth code", "source", source, "error", err)
+				setStatus(lang.LocalizeKey("settings.epic_login_code_failed", "Code verification failed. Please try again after logging in on your browser."))
+				return false
+			}
+			slog.Error("Failed to save Epic session", "source", source, "error", err)
+			fyne.Do(func() {
+				dialog.ShowError(err, s.Window)
+			})
+			return true
+		}
+
+		slog.Info("Successfully logged in with Epic Games", "source", source)
+		success.Store(true)
+		cancel()
+		stopWebView()
+		fyne.Do(func() {
+			popup.Hide()
+			if onSuccess != nil {
+				onSuccess()
+			}
+		})
+		return true
 	}
 
 	go func() {
@@ -176,41 +161,14 @@ func (s *State) ShowEpicLoginWindow(onSuccess func(), onCancel func()) {
 					goto clipboardFallback
 				}
 				slog.Info("Received auth code from WebView2", "codeLength", len(code))
-				clipboardContent := code
-				lastClipboard = clipboardContent
-				if _, exists := triedCodes[clipboardContent]; exists {
+				lastClipboard = code
+				if _, exists := triedCodes[code]; exists {
 					continue
 				}
-				triedCodes[clipboardContent] = struct{}{}
-
-				setStatus(lang.LocalizeKey("settings.epic_login_code_detected", "Auth code detected. Completing login..."))
-
-				session, err := s.Core.EpicApi.LoginWithCode(clipboardContent)
-				if err != nil {
-					slog.Warn("Failed to login with auth code from WebView2", "error", err)
-					setStatus(lang.LocalizeKey("settings.epic_login_code_failed", "Code verification failed. Please try again after logging in on your browser."))
-					continue
-				}
-
-				if err := s.Core.EpicSessionManager.Save(session); err != nil {
-					slog.Error("Failed to save Epic session", "error", err)
-					fyne.Do(func() {
-						dialog.ShowError(err, s.Window)
-					})
+				triedCodes[code] = struct{}{}
+				if tryCode(code, "webview2") {
 					return
 				}
-
-				slog.Info("Successfully logged in with Epic Games via WebView2")
-				success.Store(true)
-				cancel()
-				stopWebView()
-				fyne.Do(func() {
-					popup.Hide()
-					if onSuccess != nil {
-						onSuccess()
-					}
-				})
-				return
 			case <-ticker.C:
 				if !clipboardFallbackEnabled {
 					continue
@@ -221,7 +179,7 @@ func (s *State) ShowEpicLoginWindow(onSuccess func(), onCancel func()) {
 				}
 				lastClipboard = clipboardContent
 
-				code, ok := parseEpicCodeFromClipboard(clipboardContent)
+				code, ok := epic.ParseCodeFromClipboard(clipboardContent)
 				if !ok {
 					continue
 				}
@@ -229,36 +187,10 @@ func (s *State) ShowEpicLoginWindow(onSuccess func(), onCancel func()) {
 					continue
 				}
 				triedCodes[code] = struct{}{}
-
 				slog.Info("Detected auth code in clipboard", "codeLength", len(code))
-				setStatus(lang.LocalizeKey("settings.epic_login_code_detected", "Auth code detected. Completing login..."))
-
-				session, err := s.Core.EpicApi.LoginWithCode(code)
-				if err != nil {
-					slog.Warn("Failed to login with auth code from clipboard", "error", err)
-					setStatus(lang.LocalizeKey("settings.epic_login_code_failed", "Code verification failed. Please try again after logging in on your browser."))
-					continue
-				}
-
-				if err := s.Core.EpicSessionManager.Save(session); err != nil {
-					slog.Error("Failed to save Epic session from clipboard login", "error", err)
-					fyne.Do(func() {
-						dialog.ShowError(err, s.Window)
-					})
+				if tryCode(code, "clipboard") {
 					return
 				}
-
-				slog.Info("Successfully logged in with Epic Games via clipboard code")
-				success.Store(true)
-				cancel()
-				stopWebView()
-				fyne.Do(func() {
-					popup.Hide()
-					if onSuccess != nil {
-						onSuccess()
-					}
-				})
-				return
 			}
 
 		clipboardFallback:

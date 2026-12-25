@@ -293,10 +293,14 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	state.InitVoiceSubsystem(ctx)
+	if state.Core != nil && state.Core.Voice != nil {
+		state.Core.Voice.InitSubsystem(ctx, state.ProximitySimEnabled)
+	}
 	onClosed := func() {
 		state.SetWindowVisible(false)
-		state.ShutdownVoiceSubsystem()
+		if state.Core != nil && state.Core.Voice != nil {
+			state.Core.Voice.ShutdownSubsystem()
+		}
 		if friendsSidebar != nil {
 			friendsSidebar.Close()
 		}

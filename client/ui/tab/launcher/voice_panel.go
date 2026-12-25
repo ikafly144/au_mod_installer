@@ -262,7 +262,7 @@ func newVoicePanel(l *Launcher) *voicePanel {
 		})
 	}
 	if l.state != nil {
-		l.state.RegisterVoiceCleanup(func() {
+		l.state.Core.Voice.RegisterCleanup(func() {
 			if vp.ghostAnimCancel != nil {
 				vp.ghostAnimCancel()
 				vp.ghostAnimCancel = nil
@@ -530,7 +530,7 @@ func (vp *voicePanel) syncPrompts(vs proximity.ViewState) {
 			if vp.launcher.state.Core == nil || vp.launcher.state.Core.Proximity == nil {
 				return
 			}
-			uicommon.SaveHostDefaultPreference(vp.launcher.state, enable)
+			vp.launcher.state.Core.Voice.SaveHostDefault(enable)
 			if !enable {
 				vp.launcher.state.Core.Proximity.DismissHostEnablePrompt()
 				return
@@ -1358,12 +1358,12 @@ func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
 		}
 	}
 	volSlider.OnChangeEnded = func(val float64) {
-		uicommon.SaveUserVolume(uid, float32(val))
+		vp.launcher.state.Core.Voice.SaveUserVolume(uid, float32(val))
 	}
 
 	resetBtn := widget.NewButton(lang.LocalizeKey("voice.participant_dialog.reset_volume", "Reset to 100%"), func() {
 		volSlider.SetValue(100)
-		uicommon.SaveUserVolume(uid, 100)
+		vp.launcher.state.Core.Voice.SaveUserVolume(uid, 100)
 		if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
 			vp.launcher.state.Core.Proximity.SetUserVolume(uid, 100)
 		}
@@ -1391,7 +1391,7 @@ func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
 	}
 	localMuteBtn = widget.NewButtonWithIcon("", theme.VolumeUpIcon(), func() {
 		localMuted = !localMuted
-		uicommon.SaveUserLocalMute(uid, localMuted)
+		vp.launcher.state.Core.Voice.SaveUserLocalMute(uid, localMuted)
 		if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
 			vp.launcher.state.Core.Proximity.SetUserLocalMute(uid, localMuted)
 		}
@@ -1682,9 +1682,9 @@ func (vp *voicePanel) showRoomConfigDialog() {
 			if vp.launcher.state.Core != nil && vp.launcher.state.Core.Proximity != nil {
 				vp.launcher.state.Core.Proximity.UpdateHostRoomConfig(next)
 			}
-			prefs := uicommon.LoadVoicePreferences()
+			prefs := vp.launcher.state.Core.Voice.LoadPreferences()
 			prefs.DefaultRoomConfig = next
-			prefs.Save()
+			vp.launcher.state.Core.Voice.SavePreferences(prefs)
 		},
 		vp.launcher.state.Window,
 	)
@@ -1710,7 +1710,7 @@ func localizeVoiceError(raw string) string {
 }
 
 func (vp *voicePanel) buildSimulatorBox() *fyne.Container {
-	sim := vp.launcher.state.VoiceSim
+	sim := vp.launcher.state.Core.Voice.Simulator()
 	if sim == nil {
 		box := container.NewVBox()
 		box.Hide()
