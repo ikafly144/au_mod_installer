@@ -3,7 +3,9 @@ package discord
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
+	"text/template"
 	"time"
 
 	discord "github.com/ikafly144/discord_social_sdk"
@@ -13,7 +15,40 @@ const maxVoiceLogEntries = 60
 
 const ApplicationID uint64 = 1472154358291501171
 
-func NewDiscordService(client *discord.Client) *DiscordService {
+// Localizer abstracts localized message formatting without coupling DiscordService to Fyne.
+type Localizer interface {
+	LocalizeKey(key, fallback string, data ...any) string
+}
+
+// Option configures optional dependencies for DiscordService.
+type Option func(*DiscordService)
+
+// WithLocalizer injects a UI-agnostic localizer into DiscordService.
+func WithLocalizer(l Localizer) Option {
+	return func(s *DiscordService) {
+		s.localizer = l
+	}
+}
+
+func (s *DiscordService) localizeKey(key, fallback string, data ...any) string {
+	if s != nil && s.localizer != nil {
+		return s.localizer.LocalizeKey(key, fallback, data...)
+	}
+	if len(data) == 0 || data[0] == nil {
+		return fallback
+	}
+	tmpl, err := template.New("localize").Option("missingkey=error").Parse(fallback)
+	if err != nil {
+		return fallback
+	}
+	var b strings.Builder
+	if err := tmpl.Execute(&b, data[0]); err != nil {
+		return fallback
+	}
+	return b.String()
+}
+
+func NewDiscordService(client *discord.Client, opts ...Option) *DiscordService {
 	ds := &DiscordService{
 		client:                        client,
 		relationShipChangedCallbacks:  make(map[int]func([]discord.UserHandle)),
@@ -28,6 +63,11 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 		clientReadyCallbacks:          make(map[int]func()),
 		logoutCallbacks:               make(map[int]func()),
 		blockListChangedCallbacks:     make(map[int]func()),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(ds)
+		}
 	}
 	ds.voice = newVoiceManager(client)
 	ds.resetReady()
@@ -132,6 +172,7 @@ func NewDiscordService(client *discord.Client) *DiscordService {
 
 type DiscordService struct {
 	client    *discord.Client
+	localizer Localizer
 	ready     chan struct{}
 	readyOnce sync.Once
 

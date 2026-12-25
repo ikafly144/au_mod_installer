@@ -16,12 +16,26 @@ formatters:
 
 linters:
   enable:
+    - depguard
     - errcheck
     - govet
     - ineffassign
     - staticcheck
     - unused
   settings:
+    depguard:
+      rules:
+        no-fyne-outside-ui:
+          files:
+            - "**/pkg/**"
+            - "**/common/**"
+            - "**/client/core/**"
+            - "**/client/discord/**"
+            - "**/client/proximity/**"
+            - "**/client/rest/**"
+          deny:
+            - pkg: "fyne.io/fyne/v2"
+              desc: "UI framework (Fyne) must not be imported outside client/ui and client main entrypoint"
     unused:
       exported-fields-are-used: true
       generated-is-used: true
