@@ -66,9 +66,10 @@ type Settings struct {
 	modOfUsAccountIDLabel    *widget.Label
 	modOfUsAccountCopyButton *widget.Button
 
-	displayScaleValues  map[string]float32
-	scaleControlSyncing bool
-	currentDisplayScale float32
+	displayScaleValues    map[string]float32
+	scaleControlSyncing   bool
+	currentDisplayScale   float32
+	onDisplayScaleApplied func(float32)
 
 	loadLicensesOnce         sync.Once
 	startPollingOnce         sync.Once
@@ -364,7 +365,19 @@ func (s *Settings) clearCache() {
 	}, s.state.Window)
 }
 
-func (s *Settings) Tab() (*container.TabItem, error) {
+// SetOnDisplayScaleApplied registers a callback invoked after a display scale change is saved.
+func (s *Settings) SetOnDisplayScaleApplied(fn func(float32)) {
+	s.onDisplayScaleApplied = fn
+}
+
+// RefreshAccountInfo refreshes Mod of Us, Epic, and Discord account state labels.
+func (s *Settings) RefreshAccountInfo() {
+	s.refreshModOfUsAccountInfo()
+	s.refreshEpicAccountInfo()
+	go s.refreshDiscordAccountInfo()
+}
+
+func (s *Settings) Content() (fyne.CanvasObject, error) {
 	s.refreshModOfUsAccountInfo()
 	s.startAccountPolling()
 	entry := widget.NewLabelWithData(s.state.SelectedGamePath)
@@ -623,14 +636,20 @@ func (s *Settings) Tab() (*container.TabItem, error) {
 		nil,
 		pageContainer,
 	))
-	pages := container.NewBorder(nil, nil, container.NewPadded(navPanelContainer), nil, contentPanel)
+	content := container.NewPadded(container.NewBorder(nil, nil, container.NewPadded(navPanelContainer), nil, contentPanel))
+	return content, nil
+}
 
+func (s *Settings) Tab() (*container.TabItem, error) {
+	content, err := s.Content()
+	if err != nil {
+		return nil, err
+	}
 	footer := container.NewVBox(
 		widget.NewSeparator(),
 		s.state.ErrorText,
 	)
-	content := container.NewBorder(nil, footer, nil, nil, pages)
-	return container.NewTabItem(lang.LocalizeKey("settings.title", "Settings"), content), nil
+	return container.NewTabItem(lang.LocalizeKey("settings.title", "Settings"), container.NewBorder(nil, footer, nil, nil, content)), nil
 }
 
 func (s *Settings) refreshEpicAccountInfo() {
@@ -1001,6 +1020,9 @@ func (s *Settings) applyDisplayScale(scale float32) {
 
 	s.currentDisplayScale = scale
 	s.setDisplayScaleControls(scale)
+	if s.onDisplayScaleApplied != nil {
+		s.onDisplayScaleApplied(scale)
+	}
 }
 
 func (s *Settings) setDisplayScaleControls(scale float32) {
