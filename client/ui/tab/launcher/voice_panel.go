@@ -1256,7 +1256,7 @@ func (vp *voicePanel) showUnconnectedPlayerDialog(part proximity.ParticipantView
 		msgLbl,
 	}
 
-	var d *dialog.CustomDialog
+	var d *uicommon.ClosableDialog
 	if part.ClientID > 0 {
 		var unlinkedMembers []proximity.ParticipantView
 		for _, p := range vs.Participants {
@@ -1296,9 +1296,8 @@ func (vp *voicePanel) showUnconnectedPlayerDialog(part proximity.ParticipantView
 	sizer.SetMinSize(fyne.NewSize(340, 0))
 	body := container.NewStack(sizer, container.NewVBox(bodyItems...))
 
-	d = dialog.NewCustom(
+	d = uicommon.NewClosableDialog(
 		lang.LocalizeKey("voice.participant_dialog.title", "Participant Settings"),
-		lang.LocalizeKey("common.close", "Close"),
 		body,
 		vp.launcher.state.Window,
 	)
@@ -1421,7 +1420,7 @@ func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
 		blockedHint,
 	}
 
-	var d *dialog.CustomDialog
+	var d *uicommon.ClosableDialog
 	if !part.IsLinked && len(vs.UnlinkedPlayers) > 0 {
 		unlinked := append([]proximity.PlayerState(nil), vs.UnlinkedPlayers...)
 		hint := widget.NewLabel(lang.LocalizeKey("voice.participant_dialog.unlinked_hint", "Not yet linked to an in-game player"))
@@ -1440,9 +1439,8 @@ func (vp *voicePanel) showParticipantControlDialog(uid uint64) {
 	sizer.SetMinSize(fyne.NewSize(340, 0))
 	body := container.NewStack(sizer, container.NewVBox(bodyItems...))
 
-	d = dialog.NewCustom(
+	d = uicommon.NewClosableDialog(
 		lang.LocalizeKey("voice.participant_dialog.title", "Participant Settings"),
-		lang.LocalizeKey("common.close", "Close"),
 		body,
 		vp.launcher.state.Window,
 	)
@@ -1619,9 +1617,8 @@ func (vp *voicePanel) showRoomConfigDialog() {
 	form.SetMinSize(fyne.NewSize(380, 420))
 
 	if !isHost {
-		d := dialog.NewCustom(
+		d := uicommon.NewClosableDialog(
 			lang.LocalizeKey("voice.room_config.title_readonly", "Room Proximity Rules (Host)"),
-			lang.LocalizeKey("common.close", "Close"),
 			form,
 			vp.launcher.state.Window,
 		)

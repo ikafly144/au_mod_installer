@@ -13,7 +13,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -78,7 +77,7 @@ func ShowVoiceDebugDialog(state *State) {
 
 	var latestTextMu sync.Mutex
 	var latestText string
-	var d *dialog.CustomDialog
+	var d *ClosableDialog
 
 	isDebugAllowed := func() bool {
 		if state.Core == nil || state.Core.Proximity == nil {
@@ -137,9 +136,8 @@ func ShowVoiceDebugDialog(state *State) {
 	toolbar := container.NewHBox(refreshBtn, copyBtn)
 	body := container.NewBorder(toolbar, nil, nil, nil, scroll)
 
-	d = dialog.NewCustom(
+	d = NewClosableDialog(
 		lang.LocalizeKey("voice.debug.title", "Voice Diagnostics"),
-		lang.LocalizeKey("common.close", "Close"),
 		body,
 		state.Window,
 	)
