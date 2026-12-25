@@ -167,10 +167,10 @@ func (r *Repository) updateModList(filter string) {
 			continue
 		}
 
-		thumb := r.newModThumbnailCanvas(mod.ID, repositoryThumbSize, 3)
+		thumb := r.newModThumbnailCanvas(mod.ID, repositoryThumbSize, uitheme.IconCornerRadius)
 		r.ensureThumbnailLoaded(mod.ID)
 		thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-		thumbBg.CornerRadius = 6
+		thumbBg.CornerRadius = uitheme.IconCornerRadius
 		thumbArea := container.NewStack(thumbBg, container.NewCenter(thumb))
 
 		titleLabel := widget.NewLabelWithStyle(mod.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -258,11 +258,11 @@ func (r *Repository) showModDetails(mod *modmgr.Mod) {
 	topBar := container.NewHBox(backBtn)
 
 	// Header Info
-	img := r.newModThumbnailCanvas(mod.ID, repositoryDetailSize, 10)
+	img := r.newModThumbnailCanvas(mod.ID, repositoryDetailSize, uitheme.IconCornerRadius)
 	r.ensureThumbnailLoaded(mod.ID)
 	imgBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	imgBg.CornerRadius = 10
-	imgArea := container.NewStack(imgBg, container.NewCenter(img))
+	imgBg.CornerRadius = uitheme.IconCornerRadius
+	imgArea := container.NewCenter(container.NewStack(imgBg, container.NewCenter(img)))
 
 	titleLabel := widget.NewLabelWithStyle(mod.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	titleLabel.Wrapping = fyne.TextWrapOff

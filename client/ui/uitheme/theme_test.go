@@ -235,3 +235,11 @@ func TestIndicatorBadgeAndSecondaryWidgetsThemeSwitch(t *testing.T) {
 
 	assert.Equal(t, canvas.ImageFillContain, badgeRenderer.icon.FillMode)
 }
+
+func TestIconCornerRadius(t *testing.T) {
+	assert.Equal(t, float32(6), IconCornerRadius)
+	assert.Equal(t, float32(6), InnerIconCornerRadius(0))
+	assert.Equal(t, float32(6), InnerIconCornerRadius(-1))
+	assert.Equal(t, float32(4), InnerIconCornerRadius(2))
+	assert.Equal(t, float32(0), InnerIconCornerRadius(10))
+}

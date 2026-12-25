@@ -26,6 +26,8 @@ import (
 	"fyne.io/fyne/v2/theme"
 
 	discordsdk "github.com/ikafly144/discord_social_sdk"
+
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
 )
 
 const (
@@ -242,11 +244,11 @@ func (c *DiscordAvatarCache) EnsureLoaded(userID uint64, avatarURL string, onLoa
 // NewDiscordAvatarWidget builds a square Discord avatar with a bottom-right status indicator dot.
 func NewDiscordAvatarWidget(cache *DiscordAvatarCache, userID uint64, avatarURL string, status discordsdk.StatusType, avatarSize, statusSize float32) fyne.CanvasObject {
 	avatarBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	avatarBg.CornerRadius = 6
+	avatarBg.CornerRadius = uitheme.IconCornerRadius
 	avatarBg.SetMinSize(fyne.NewSquareSize(avatarSize))
 
 	avatar := canvas.NewImageFromImage(placeholderAvatarImage(int(avatarSize)))
-	avatar.CornerRadius = 6
+	avatar.CornerRadius = uitheme.IconCornerRadius
 	avatar.SetMinSize(fyne.NewSquareSize(avatarSize))
 	avatar.FillMode = canvas.ImageFillContain
 
@@ -262,12 +264,14 @@ func NewDiscordAvatarWidget(cache *DiscordAvatarCache, userID uint64, avatarURL 
 	}
 
 	return container.New(&discordAvatarLayout{
+		avatarSize: avatarSize,
 		statusSize: statusSize,
 		inset:      1,
 	}, avatarBg, avatar, statusDot)
 }
 
 type discordAvatarLayout struct {
+	avatarSize float32
 	statusSize float32
 	inset      float32
 }
@@ -277,20 +281,39 @@ func (l *discordAvatarLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 		return
 	}
 	bg, avatar, status := objects[0], objects[1], objects[2]
-	bg.Resize(size)
-	bg.Move(fyne.NewPos(0, 0))
-	avatar.Resize(size)
-	avatar.Move(fyne.NewPos(0, 0))
 
-	dotSize := min(l.statusSize, size.Width, size.Height)
+	side := min(size.Width, size.Height)
+	if l.avatarSize > 0 && side > l.avatarSize {
+		side = l.avatarSize
+	}
+	if side < 0 {
+		side = 0
+	}
+	offsetX := (size.Width - side) / 2
+	offsetY := (size.Height - side) / 2
+	square := fyne.NewSquareSize(side)
+	origin := fyne.NewPos(offsetX, offsetY)
+
+	bg.Move(origin)
+	bg.Resize(square)
+	avatar.Move(origin)
+	avatar.Resize(square)
+
+	dotSize := min(l.statusSize, side)
 	if dotSize <= 0 {
-		dotSize = min(size.Width, size.Height)
+		dotSize = side
 	}
 	status.Resize(fyne.NewSquareSize(dotSize))
-	status.Move(fyne.NewPos(size.Width-dotSize-l.inset, size.Height-dotSize-l.inset))
+	status.Move(fyne.NewPos(
+		offsetX+side-dotSize-l.inset,
+		offsetY+side-dotSize-l.inset,
+	))
 }
 
 func (l *discordAvatarLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	if l.avatarSize > 0 {
+		return fyne.NewSquareSize(l.avatarSize)
+	}
 	if len(objects) == 0 {
 		return fyne.NewSize(0, 0)
 	}

@@ -12,7 +12,17 @@ const (
 	ColorNameSecondaryText fyne.ThemeColorName = "modofus_secondary_text"
 	// ColorNameOnBadge is the theme color name for icons rendered over colored indicator badges.
 	ColorNameOnBadge fyne.ThemeColorName = "modofus_on_badge"
+	// IconCornerRadius is the unified corner radius for icons, thumbnails, and avatars.
+	IconCornerRadius = float32(6)
 )
+
+// InnerIconCornerRadius returns the concentric corner radius for an icon inset inside a rounded background.
+func InnerIconCornerRadius(inset float32) float32 {
+	if inset <= 0 {
+		return IconCornerRadius
+	}
+	return max(IconCornerRadius-inset, 0)
+}
 
 var (
 	colorOnBadge = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}

@@ -1818,9 +1818,9 @@ func (l *Launcher) setupProfileList() {
 			return len(l.profiles)
 		},
 		func() fyne.CanvasObject {
-			img := l.newProfileIconCanvas(profile.Profile{}, launcherListThumbMinSize, 8)
+			img := l.newProfileIconCanvas(profile.Profile{}, launcherListThumbMinSize, uitheme.IconCornerRadius)
 			imgBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-			imgBg.CornerRadius = 3
+			imgBg.CornerRadius = uitheme.IconCornerRadius
 			runningBadge := l.newRunningProfileBadge()
 			runningBadge.Hide()
 			imgArea := container.NewStack(imgBg, img, runningBadge)
@@ -2113,7 +2113,7 @@ func (l *Launcher) refreshProfileGrid() {
 		p := prof
 
 		iconSize := launcherGridIconAreaSize - launcherGridIconInset*2
-		img := l.newProfileIconCanvas(p, iconSize, 3)
+		img := l.newProfileIconCanvas(p, iconSize, uitheme.InnerIconCornerRadius(launcherGridIconInset))
 
 		text := widget.NewLabelWithStyle(prof.Name, fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 		text.Wrapping = fyne.TextWrapOff
@@ -2137,7 +2137,7 @@ func (l *Launcher) refreshProfileGrid() {
 		}
 
 		iconAreaBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-		iconAreaBg.CornerRadius = 6
+		iconAreaBg.CornerRadius = uitheme.IconCornerRadius
 		iconAreaBg.Resize(fyne.NewSquareSize(launcherGridIconAreaSize))
 		iconAreaBg.SetMinSize(fyne.NewSquareSize(launcherGridIconAreaSize))
 		img.Move(fyne.NewPos(launcherGridIconInset, launcherGridIconInset))
@@ -2869,7 +2869,7 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 	selectedIconPNG := []byte(nil)
 	removeIcon := false
 
-	iconPlaceholder := l.newProfileIconCanvasFromPNG(currentIconPNG, 128, 8)
+	iconPlaceholder := l.newProfileIconCanvasFromPNG(currentIconPNG, 128, uitheme.IconCornerRadius)
 	selectIconBtn := widget.NewButtonWithIcon(lang.LocalizeKey("profile.icon.select", "Select Icon"), theme.FolderOpenIcon(), func() {
 		l.showProfileIconSelectionDialog(currentProfile, func(iconPNG []byte) {
 			selectedIconPNG = iconPNG
@@ -2947,7 +2947,7 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 				objects = append(objects, widget.NewSeparator())
 			}
 			modID := v.ModID
-			thumb := l.newModThumbnailCanvas(modID, 64, 6)
+			thumb := l.newModThumbnailCanvas(modID, 64, uitheme.IconCornerRadius)
 			modThumbs[modID] = thumb
 			l.ensureModThumbnailLoaded(modID, func() {
 				if currentThumb, ok := modThumbs[modID]; ok {
@@ -2955,8 +2955,8 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 				}
 			})
 			thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-			thumbBg.CornerRadius = 6
-			thumbArea := container.NewStack(thumbBg, container.NewCenter(thumb))
+			thumbBg.CornerRadius = uitheme.IconCornerRadius
+			thumbArea := container.NewCenter(container.NewStack(thumbBg, container.NewCenter(thumb)))
 
 			label := widget.NewLabel(v.ModID + " (" + v.VersionID + ")")
 			label.Wrapping = fyne.TextWrapOff
@@ -3198,10 +3198,10 @@ func (l *Launcher) showProfileIconSelectionDialog(prof profile.Profile, onSelect
 	} else {
 		modGrid := container.NewGridWrap(fyne.NewSize(130, 148))
 		for _, modID := range modIDs {
-			thumb := l.newModThumbnailCanvas(modID, 88, 8)
+			thumb := l.newModThumbnailCanvas(modID, 88, uitheme.IconCornerRadius)
 			l.ensureModThumbnailLoaded(modID, modGrid.Refresh)
 			thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-			thumbBg.CornerRadius = 8
+			thumbBg.CornerRadius = uitheme.IconCornerRadius
 
 			name := widget.NewLabel(modID)
 			name.Alignment = fyne.TextAlignCenter
@@ -3322,13 +3322,13 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 	var d *dialog.CustomDialog
 
 	buildItem := func(modID, title, subtitle string, onTap func()) fyne.CanvasObject {
-		thumb := l.newModThumbnailCanvas(modID, 80, 6)
+		thumb := l.newModThumbnailCanvas(modID, 80, uitheme.IconCornerRadius)
 		l.ensureModThumbnailLoaded(modID, func() {
 			l.refreshModThumbnailCanvas(thumb, modID, 80)
 		})
 		thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-		thumbBg.CornerRadius = 6
-		thumbArea := container.NewStack(thumbBg, container.NewCenter(thumb))
+		thumbBg.CornerRadius = uitheme.IconCornerRadius
+		thumbArea := container.NewCenter(container.NewStack(thumbBg, container.NewCenter(thumb)))
 
 		titleLabel := widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 		titleLabel.Wrapping = fyne.TextWrapOff

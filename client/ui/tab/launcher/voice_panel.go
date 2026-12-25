@@ -935,7 +935,7 @@ func (vp *voicePanel) newParticipantCard(key participantCardKey) *participantCar
 	}
 
 	iconAreaBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	iconAreaBg.CornerRadius = 6
+	iconAreaBg.CornerRadius = uitheme.IconCornerRadius
 	iconAreaBg.Resize(fyne.NewSquareSize(voiceGridIconAreaSize))
 	iconAreaBg.Move(fyne.NewPos(0, 0))
 
@@ -946,7 +946,7 @@ func (vp *voicePanel) newParticipantCard(key participantCardKey) *participantCar
 	card.iconImg.Resize(fyne.NewSquareSize(iconSize))
 
 	unconnScrim := canvas.NewRectangle(color.NRGBA{R: 0, G: 0, B: 0, A: 115})
-	unconnScrim.CornerRadius = 6
+	unconnScrim.CornerRadius = uitheme.IconCornerRadius
 	unconnScrim.Resize(fyne.NewSquareSize(voiceGridIconAreaSize))
 	unconnScrim.Move(fyne.NewPos(0, 0))
 	unconnBadgeSize := float32(28)
