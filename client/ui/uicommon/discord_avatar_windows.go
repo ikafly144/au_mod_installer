@@ -28,7 +28,10 @@ import (
 	discordsdk "github.com/ikafly144/discord_social_sdk"
 )
 
-const maxAvatarResponseBytes = 4 << 20 // 4 MiB
+const (
+	maxAvatarResponseBytes = 4 << 20 // 4 MiB
+	avatarRetryBackoff     = 60 * time.Second
+)
 
 var (
 	discordStatusOnlineColor  = color.NRGBA{R: 0x23, G: 0xA5, B: 0x5A, A: 0xFF}
@@ -85,19 +88,21 @@ func DiscordStatusPriority(status discordsdk.StatusType, isPlayingModOfUs, canJo
 
 // DiscordAvatarCache caches decoded Discord avatars across the top bar and friends sidebar.
 type DiscordAvatarCache struct {
-	mu      sync.Mutex
-	images  map[uint64]image.Image
-	fetched map[uint64]bool
-	loading map[uint64]bool
-	client  *http.Client
+	mu         sync.Mutex
+	images     map[uint64]image.Image
+	fetchedURL map[uint64]string
+	retryAfter map[uint64]time.Time
+	loading    map[uint64]bool
+	client     *http.Client
 }
 
 // NewDiscordAvatarCache constructs a thread-safe avatar cache with bounded HTTP fetches.
 func NewDiscordAvatarCache() *DiscordAvatarCache {
 	return &DiscordAvatarCache{
-		images:  make(map[uint64]image.Image),
-		fetched: make(map[uint64]bool),
-		loading: make(map[uint64]bool),
+		images:     make(map[uint64]image.Image),
+		fetchedURL: make(map[uint64]string),
+		retryAfter: make(map[uint64]time.Time),
+		loading:    make(map[uint64]bool),
 		client: &http.Client{
 			Timeout: 10 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -176,13 +181,15 @@ func (c *DiscordAvatarCache) EnsureLoaded(userID uint64, avatarURL string, onLoa
 		if strings.TrimSpace(avatarURL) != "" {
 			slog.Debug("Skipping disallowed Discord avatar URL", "userID", userID, "error", err)
 		}
-		c.mu.Lock()
-		c.fetched[userID] = true
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	if c.fetchedURL[userID] == safeURL || c.loading[userID] {
 		c.mu.Unlock()
 		return
 	}
-	c.mu.Lock()
-	if c.fetched[userID] || c.loading[userID] {
+	if until, ok := c.retryAfter[userID]; ok && now.Before(until) {
 		c.mu.Unlock()
 		return
 	}
@@ -217,13 +224,16 @@ func (c *DiscordAvatarCache) EnsureLoaded(userID uint64, avatarURL string, onLoa
 
 		c.mu.Lock()
 		delete(c.loading, targetUserID)
-		c.fetched[targetUserID] = true
 		if decoded != nil {
 			c.images[targetUserID] = decoded
+			c.fetchedURL[targetUserID] = targetURL
+			delete(c.retryAfter, targetUserID)
+		} else {
+			c.retryAfter[targetUserID] = time.Now().Add(avatarRetryBackoff)
 		}
 		c.mu.Unlock()
 
-		if onLoaded != nil {
+		if decoded != nil && onLoaded != nil {
 			fyne.Do(onLoaded)
 		}
 	}(userID, safeURL)

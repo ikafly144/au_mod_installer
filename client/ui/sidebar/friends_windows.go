@@ -5,14 +5,12 @@ package sidebar
 import (
 	"errors"
 	"fmt"
-	"image/color"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/lang"
@@ -156,7 +154,8 @@ func (s *FriendsSidebar) buildUI() {
 		fyne.TextAlignLeading,
 		fyne.TextStyle{Bold: true},
 	)
-	s.pendingContainer = container.NewVBox(pendingHeader, s.pendingListBox, widget.NewSeparator())
+	pendingHeader.Truncation = fyne.TextTruncateEllipsis
+	s.pendingContainer = container.NewVBox(container.NewPadded(pendingHeader), s.pendingListBox, widget.NewSeparator())
 	s.pendingContainer.Hide()
 
 	s.friendsBox = container.NewVBox()
@@ -178,11 +177,8 @@ func (s *FriendsSidebar) buildUI() {
 
 	s.contentStack = container.NewStack(s.loggedOutView, s.loggedInView)
 
-	// Force fixed width of FriendsSidebarWidth (280px).
-	widthSpacer := canvas.NewRectangle(color.Transparent)
-	widthSpacer.SetMinSize(fyne.NewSize(uicommon.FriendsSidebarWidth, 0))
-
-	inner := container.NewStack(widthSpacer, s.contentStack)
+	// Enforce fixed width of FriendsSidebarWidth (280px).
+	inner := uicommon.NewFixedWidthContainer(uicommon.FriendsSidebarWidth, s.contentStack)
 	s.root = container.NewBorder(nil, nil, widget.NewSeparator(), nil, inner)
 }
 
@@ -222,6 +218,11 @@ func (s *FriendsSidebar) startExpiryTicker() {
 			}
 		}
 	}()
+}
+
+// DismissPopups hides any currently open friend detail popup.
+func (s *FriendsSidebar) DismissPopups() {
+	s.dismissActivePopup()
 }
 
 // Close unregisters Discord callbacks, stops the expiry ticker, and drops all pending ActivityInvite handles.

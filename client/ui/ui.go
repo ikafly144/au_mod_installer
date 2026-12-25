@@ -76,15 +76,16 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	}
 
 	var (
-		initOnce            sync.Once
-		textDropCleanup     func()
-		launcherTabInst     *launcher.Launcher
-		friendsSidebar      *sidebar.FriendsSidebar
-		topBar              *topbar.TopBar
-		settingsInst        *settings.Settings
-		settingsContent     fyne.CanvasObject
-		settingsModalOpen   bool
-		activeSettingsModal *dialog.CustomDialog
+		initOnce             sync.Once
+		textDropCleanup      func()
+		launcherTabInst      *launcher.Launcher
+		friendsSidebar       *sidebar.FriendsSidebar
+		topBar               *topbar.TopBar
+		settingsInst         *settings.Settings
+		settingsContent      fyne.CanvasObject
+		settingsModalOpen    bool
+		activeSettingsModal  *dialog.CustomDialog
+		settingsListenerOnce sync.Once
 	)
 
 	// Set fallback handlers for IPC before full UI is built
@@ -192,9 +193,18 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 				settingsInst.SetOnDisplayScaleApplied(func(scale float32) {
 					uicommon.ApplyScaledMainWindowSize(w, scale)
 					fyne.Do(func() {
-						if activeSettingsModal != nil && w.Canvas() != nil {
-							activeSettingsModal.Resize(uicommon.SettingsModalSize(w.Canvas().Size()))
+						if activeSettingsModal != nil {
+							activeSettingsModal.Resize(uicommon.SettingsModalSize(uicommon.ScaledMainWindowSize(scale)))
 						}
+					})
+				})
+				settingsListenerOnce.Do(func() {
+					fyne.CurrentApp().Settings().AddListener(func(fyne.Settings) {
+						fyne.Do(func() {
+							if activeSettingsModal != nil && w.Canvas() != nil {
+								activeSettingsModal.Resize(uicommon.SettingsModalSize(w.Canvas().Size()))
+							}
+						})
 					})
 				})
 				content, err := settingsInst.Content()
@@ -313,6 +323,12 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		gameRunning := state.Core != nil && state.Core.IsAnyProfileBusy()
 		if resident || gameRunning {
 			state.StopVoiceTests()
+			if friendsSidebar != nil {
+				friendsSidebar.DismissPopups()
+			}
+			if topBar != nil {
+				topBar.DismissPopups()
+			}
 			uicommon.SaveMainWindowSize(w)
 			w.Hide()
 			state.SetWindowVisible(false)

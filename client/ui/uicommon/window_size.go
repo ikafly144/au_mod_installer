@@ -2,6 +2,7 @@ package uicommon
 
 import (
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
 )
 
 const (
@@ -19,7 +20,38 @@ func ScaledMainWindowSize(scale float32) fyne.Size {
 	if scale <= 0 {
 		scale = 1
 	}
-	return fyne.NewSize(BaseWindowWidth*scale, BaseWindowHeight*scale)
+	return fyne.NewSize(
+		max(BaseWindowWidth*scale, MinWindowWidth),
+		max(BaseWindowHeight*scale, MinWindowHeight),
+	)
+}
+
+// NewFixedWidthContainer constrains content to an exact width while preserving its minimum height.
+func NewFixedWidthContainer(width float32, content fyne.CanvasObject) fyne.CanvasObject {
+	return container.New(&fixedWidthLayout{width: width}, content)
+}
+
+type fixedWidthLayout struct {
+	width float32
+}
+
+func (l *fixedWidthLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	var minH float32
+	for _, o := range objects {
+		if o != nil {
+			minH = max(minH, o.MinSize().Height)
+		}
+	}
+	return fyne.NewSize(l.width, minH)
+}
+
+func (l *fixedWidthLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	for _, o := range objects {
+		if o != nil {
+			o.Move(fyne.NewPos(0, 0))
+			o.Resize(size)
+		}
+	}
 }
 
 // ClampMainWindowSize computes the restored window size, clamping saved

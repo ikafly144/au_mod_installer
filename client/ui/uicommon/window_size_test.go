@@ -100,3 +100,11 @@ func TestClampPopupPosition(t *testing.T) {
 	got = ClampPopupPosition(fyne.NewPos(100, 120), popupSize, canvasSize)
 	assert.Equal(t, fyne.NewPos(100, 120), got)
 }
+
+func TestScaledMainWindowSize(t *testing.T) {
+	assert.Equal(t, fyne.NewSize(BaseWindowWidth, BaseWindowHeight), ScaledMainWindowSize(0))
+	assert.Equal(t, fyne.NewSize(BaseWindowWidth, BaseWindowHeight), ScaledMainWindowSize(1.0))
+	// Low scale still clamps to minimum dimensions.
+	assert.Equal(t, fyne.NewSize(MinWindowWidth, MinWindowHeight), ScaledMainWindowSize(0.5))
+	assert.Equal(t, fyne.NewSize(BaseWindowWidth*1.5, BaseWindowHeight*1.5), ScaledMainWindowSize(1.5))
+}

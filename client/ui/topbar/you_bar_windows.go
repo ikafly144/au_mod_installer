@@ -74,11 +74,8 @@ func NewYouBar(state *uicommon.State, avatars *uicommon.DiscordAvatarCache, onOp
 	})
 	settingsBtn.Importance = widget.LowImportance
 
-	widthSpacer := canvas.NewRectangle(color.Transparent)
-	widthSpacer.SetMinSize(fyne.NewSize(uicommon.FriendsSidebarWidth, 0))
-
 	barContent := container.NewBorder(nil, nil, nil, settingsBtn, y.profileTap)
-	y.root = container.NewStack(widthSpacer, barContent)
+	y.root = uicommon.NewFixedWidthContainer(uicommon.FriendsSidebarWidth, barContent)
 
 	y.registerCallbacks()
 	y.Refresh()
@@ -105,6 +102,11 @@ func (y *YouBar) registerCallbacks() {
 			y.Refresh()
 		})
 	})
+}
+
+// DismissPopups hides any open mini-profile popup.
+func (y *YouBar) DismissPopups() {
+	y.dismissActivePopup()
 }
 
 // Close unregisters Discord callbacks and closes any open popup.

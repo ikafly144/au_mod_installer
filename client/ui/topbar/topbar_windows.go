@@ -110,6 +110,13 @@ func (tb *TopBar) RefreshProfile() {
 	}
 }
 
+// DismissPopups hides any open popups inside the top bar.
+func (tb *TopBar) DismissPopups() {
+	if tb.youBar != nil {
+		tb.youBar.DismissPopups()
+	}
+}
+
 // Close releases Discord callbacks and active popups owned by the top bar.
 func (tb *TopBar) Close() {
 	if tb.youBar != nil {

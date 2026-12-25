@@ -103,6 +103,7 @@ type Launcher struct {
 	profileIconCache   map[uuid.UUID]image.Image
 	profileIconFetched map[uuid.UUID]bool
 
+	callbackMu              sync.RWMutex
 	onPendingInvite         func(invite *discordsdk.ActivityInvite, senderName string)
 	onPendingJoinRequest    func(invite *discordsdk.ActivityInvite, senderName string)
 	onRoomShareStateChanged func(hasActiveShare bool)
@@ -261,22 +262,31 @@ const (
 
 // SetOnPendingInvite registers the handler that receives ownership of incoming room invites.
 func (l *Launcher) SetOnPendingInvite(fn func(invite *discordsdk.ActivityInvite, senderName string)) {
+	l.callbackMu.Lock()
 	l.onPendingInvite = fn
+	l.callbackMu.Unlock()
 }
 
 // SetOnPendingJoinRequest registers the handler that receives ownership of incoming join requests.
 func (l *Launcher) SetOnPendingJoinRequest(fn func(invite *discordsdk.ActivityInvite, senderName string)) {
+	l.callbackMu.Lock()
 	l.onPendingJoinRequest = fn
+	l.callbackMu.Unlock()
 }
 
 // SetOnRoomShareStateChanged registers a callback notified when active room sharing starts or stops.
 func (l *Launcher) SetOnRoomShareStateChanged(fn func(hasActiveShare bool)) {
+	l.callbackMu.Lock()
 	l.onRoomShareStateChanged = fn
+	l.callbackMu.Unlock()
 }
 
 func (l *Launcher) notifyRoomShareStateChanged() {
-	if l.onRoomShareStateChanged != nil {
-		l.onRoomShareStateChanged(l.state != nil && l.state.Core != nil && l.state.Core.HasActiveJoinableShare())
+	l.callbackMu.RLock()
+	fn := l.onRoomShareStateChanged
+	l.callbackMu.RUnlock()
+	if fn != nil {
+		fn(l.state != nil && l.state.Core != nil && l.state.Core.HasActiveJoinableShare())
 	}
 }
 
@@ -414,8 +424,11 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 			lang.LocalizeKey("notification.join_request.message", "{{.Name}} has requested to join your game.", map[string]any{"Name": senderName}),
 		)
 
-		if l.onPendingJoinRequest != nil {
-			l.onPendingJoinRequest(clonedInvite, senderName)
+		l.callbackMu.RLock()
+		onJoinReq := l.onPendingJoinRequest
+		l.callbackMu.RUnlock()
+		if onJoinReq != nil {
+			onJoinReq(clonedInvite, senderName)
 		} else {
 			clonedInvite.Drop()
 		}
@@ -432,8 +445,11 @@ func (l *Launcher) handleActivityInvite(invite *discordsdk.ActivityInvite) {
 			lang.LocalizeKey("notification.invite.message_from_user", "{{.Name}} has invited you to join their game.", map[string]any{"Name": senderName}),
 		)
 
-		if l.onPendingInvite != nil {
-			l.onPendingInvite(clonedInvite, senderName)
+		l.callbackMu.RLock()
+		onInv := l.onPendingInvite
+		l.callbackMu.RUnlock()
+		if onInv != nil {
+			onInv(clonedInvite, senderName)
 		} else {
 			clonedInvite.Drop()
 		}
