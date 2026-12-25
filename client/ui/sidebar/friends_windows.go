@@ -876,7 +876,7 @@ func (s *FriendsSidebar) showBlockedUsersDialog() {
 	s.mu.Unlock()
 
 	listBox := container.NewVBox()
-	var d *dialog.CustomDialog
+	var d *uicommon.ClosableDialog
 	rebuild := func(items []discord.RelationshipEntry) {
 		listBox.Objects = nil
 		if len(items) == 0 {
@@ -920,9 +920,8 @@ func (s *FriendsSidebar) showBlockedUsersDialog() {
 	}
 	rebuild(blocked)
 
-	d = dialog.NewCustom(
+	d = uicommon.NewClosableDialog(
 		lang.LocalizeKey("sidebar.action.blocked_title", "Blocked Users"),
-		lang.LocalizeKey("common.close", "Close"),
 		container.NewVScroll(listBox),
 		s.state.Window,
 	)

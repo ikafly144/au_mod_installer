@@ -81,7 +81,7 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		settingsInst         *settings.Settings
 		settingsContent      fyne.CanvasObject
 		settingsModalOpen    bool
-		activeSettingsModal  *dialog.CustomDialog
+		activeSettingsModal  *uicommon.ClosableDialog
 		settingsListenerOnce sync.Once
 	)
 
@@ -216,9 +216,8 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			settingsInst.RefreshAccountInfo()
 
 			settingsModalOpen = true
-			d := dialog.NewCustom(
+			d := uicommon.NewClosableDialog(
 				lang.LocalizeKey("settings.title", "Settings"),
-				lang.LocalizeKey("common.close", "Close"),
 				settingsContent,
 				w,
 			)
