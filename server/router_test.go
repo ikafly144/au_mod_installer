@@ -96,6 +96,22 @@ func TestParseAPISchemas(t *testing.T) {
 			},
 		},
 		{
+			spec: "v1,v2,v3",
+			want: []APISchemaMount{
+				{MountPath: "v1", Target: APISchemaTargetV1},
+				{MountPath: "v2", Target: APISchemaTargetV2},
+				{MountPath: "v3", Target: APISchemaTargetV3},
+			},
+		},
+		{
+			spec: "v2:deprecated,v3,staging:v3",
+			want: []APISchemaMount{
+				{MountPath: "v2", Target: APISchemaTargetDeprecated},
+				{MountPath: "v3", Target: APISchemaTargetV3},
+				{MountPath: "staging", Target: APISchemaTargetV3},
+			},
+		},
+		{
 			spec: "latest, /beta/:v2",
 			want: []APISchemaMount{
 				{MountPath: "latest", Target: APISchemaTargetLatest},
@@ -114,8 +130,8 @@ func TestParseAPISchemas(t *testing.T) {
 		"   ",
 		"v1,,v2",
 		"staging",
-		"v3",
-		"staging:v3",
+		"v4",
+		"staging:v4",
 		"v1,v1:deprecated",
 		"v1,V1:v2",
 		"health:latest",
@@ -1181,4 +1197,85 @@ func TestRouter_FlagsAndRoomVoiceRolloutEnforcement(t *testing.T) {
 	var hbRS2 restcommon.RoomVoiceSessionResponse
 	require.NoError(t, json.Unmarshal(hbRec2.Body.Bytes(), &hbRS2))
 	assert.False(t, hbRS2.Enabled, "room with lost slot must stop when global cap is full")
+}
+
+func TestRouter_V3MountIsolation(t *testing.T) {
+	vk := valkey.NewMemoryStore()
+	rooms := roomlegacy.NewService()
+	defer rooms.Close()
+
+	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte{0x77}, 32), 20*time.Minute)
+	require.NoError(t, err)
+	authSvc, err := auth.NewService(auth.ServiceOptions{
+		Store:      auth.NewMemoryStoreWithAudit(audit.NewMemoryStore()),
+		Tokens:     tokens,
+		Limiter:    ratelimit.New(vk),
+		IPHashSalt: "test-salt",
+	})
+	require.NoError(t, err)
+	flagsStore := flags.NewMemoryStore()
+	flagsStore.SeedDefaults()
+	flagsSvc := flags.NewService(flagsStore, vk)
+
+	mounts, err := ParseAPISchemas("v1,v2,v3")
+	require.NoError(t, err)
+	handler, err := newRouter(RouterDeps{
+		Catalog:     catalog.NewService(nil),
+		Rooms:       rooms,
+		VersionInfo: staticVersionInfoProvider{},
+		Auth:        authSvc,
+		Flags:       flagsSvc,
+	}, RouterConfig{
+		PathPrefix: "/api",
+		Mounts:     mounts,
+	})
+	require.NoError(t, err)
+
+	// v3 serves /health, /version_info, and catalog routes.
+	for _, p := range []string{"/api/v3/health", "/api/v3/version_info"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		assert.Equal(t, http.StatusOK, rec.Code, p)
+	}
+	catRec := httptest.NewRecorder()
+	handler.ServeHTTP(catRec, httptest.NewRequest(http.MethodGet, "/api/v3/mods?limit=invalid", nil))
+	assert.Equal(t, http.StatusBadRequest, catRec.Code)
+
+	// v3 serves /auth/* and /flags.
+	anonRec := httptest.NewRecorder()
+	handler.ServeHTTP(anonRec, httptest.NewRequest(http.MethodPost, "/api/v3/auth/anonymous", nil))
+	require.Equal(t, http.StatusOK, anonRec.Code)
+	var tok restcommon.AuthTokenResponse
+	require.NoError(t, json.Unmarshal(anonRec.Body.Bytes(), &tok))
+	assert.NotEmpty(t, tok.AccessToken)
+
+	flagsReq := httptest.NewRequest(http.MethodGet, "/api/v3/flags", nil)
+	flagsReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	flagsRec := httptest.NewRecorder()
+	handler.ServeHTTP(flagsRec, flagsReq)
+	assert.Equal(t, http.StatusOK, flagsRec.Code)
+
+	// v3 must NOT mount legacy share_game / join_game / room_voice endpoints.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v3/share_game"},
+		{http.MethodPut, "/api/v3/share_game?session_id=x&host_key=y"},
+		{http.MethodDelete, "/api/v3/share_game?session_id=x&host_key=y"},
+		{http.MethodGet, "/api/v3/join_game?session_id=x"},
+		{http.MethodPost, "/api/v3/room_voice/sessions"},
+		{http.MethodPut, "/api/v3/room_voice/state"},
+		{http.MethodGet, "/api/v3/room_voice/events?room_key=abc"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, tc.method+" "+tc.path)
+	}
+
+	// v2 continues serving legacy share_game alongside v3.
+	v2Share := postShareGameMultipart(t, handler, "/api/v2/share_game", map[string]string{
+		"lobby_code": "V2OK",
+	}, []byte("pack"))
+	assert.Equal(t, http.StatusOK, v2Share.Code)
 }

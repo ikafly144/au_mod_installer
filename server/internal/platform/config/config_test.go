@@ -182,3 +182,76 @@ func TestLoad_AdminAndModVerificationConfig(t *testing.T) {
 		assert.Error(t, err, "expected error for MAX_MOD_FILE_BYTES=%q", bad)
 	}
 }
+
+func TestLoad_Phase2OptionalConfig(t *testing.T) {
+	t.Setenv("AUTO_MIGRATE", "")
+	t.Setenv("VERSION_INFO_TTL", "")
+	t.Setenv("JWT_SIGNING_KEY", "")
+	t.Setenv("JWT_ACCESS_TTL", "")
+	t.Setenv("REFRESH_TOKEN_TTL", "")
+	t.Setenv("MAX_MOD_FILE_BYTES", "")
+	t.Setenv("DISCORD_APP_ID", "")
+	t.Setenv("DISCORD_BOT_TOKEN", "")
+	t.Setenv("DISCORD_CLIENT_SECRET", "")
+	t.Setenv("DISCORD_REDIRECT_URI", "")
+	t.Setenv("GITHUB_OIDC_ISSUER", "")
+	t.Setenv("GITHUB_OIDC_AUDIENCE", "")
+
+	// Unset optional Phase 2 variables succeed with defaults and no warnings.
+	cfg, warnings, err := Load(Overrides{})
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+	assert.Zero(t, cfg.DiscordAppID)
+	assert.Empty(t, cfg.DiscordBotToken)
+	assert.Empty(t, cfg.DiscordClientSecret)
+	assert.Empty(t, cfg.DiscordRedirectURI)
+	assert.Equal(t, DefaultGitHubOIDCIssuer, cfg.GitHubOIDCIssuer)
+	assert.Empty(t, cfg.GitHubOIDCAudience)
+
+	// Valid Phase 2 variables are parsed and trimmed.
+	t.Setenv("DISCORD_APP_ID", " 123456789012345678 ")
+	t.Setenv("DISCORD_BOT_TOKEN", " bot-token-example ")
+	t.Setenv("DISCORD_CLIENT_SECRET", " client-secret-example ")
+	t.Setenv("DISCORD_REDIRECT_URI", " http://127.0.0.1/callback ")
+	t.Setenv("GITHUB_OIDC_ISSUER", " https://issuer.example.com ")
+	t.Setenv("GITHUB_OIDC_AUDIENCE", " https://api.example.com ")
+
+	cfg, warnings, err = Load(Overrides{})
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+	assert.Equal(t, uint64(123456789012345678), cfg.DiscordAppID)
+	assert.Equal(t, "bot-token-example", cfg.DiscordBotToken)
+	assert.Equal(t, "client-secret-example", cfg.DiscordClientSecret)
+	assert.Equal(t, "http://127.0.0.1/callback", cfg.DiscordRedirectURI)
+	assert.Equal(t, "https://issuer.example.com", cfg.GitHubOIDCIssuer)
+	assert.Equal(t, "https://api.example.com", cfg.GitHubOIDCAudience)
+
+	// Invalid DISCORD_APP_ID fails.
+	for _, bad := range []string{"0", "-1", "not-a-number"} {
+		t.Setenv("DISCORD_APP_ID", bad)
+		_, _, err = Load(Overrides{})
+		assert.Error(t, err, "expected error for DISCORD_APP_ID=%q", bad)
+	}
+	t.Setenv("DISCORD_APP_ID", "12345")
+
+	// Invalid DISCORD_REDIRECT_URI fails.
+	for _, bad := range []string{"relative/path", "https://", "custom:"} {
+		t.Setenv("DISCORD_REDIRECT_URI", bad)
+		_, _, err = Load(Overrides{})
+		assert.Error(t, err, "expected error for DISCORD_REDIRECT_URI=%q", bad)
+	}
+	t.Setenv("DISCORD_REDIRECT_URI", "http://127.0.0.1/callback")
+
+	// Trailing slash in GITHUB_OIDC_ISSUER is normalized.
+	t.Setenv("GITHUB_OIDC_ISSUER", "https://issuer.example.com/")
+	cfg, _, err = Load(Overrides{})
+	require.NoError(t, err)
+	assert.Equal(t, "https://issuer.example.com", cfg.GitHubOIDCIssuer)
+
+	// Invalid GITHUB_OIDC_ISSUER fails.
+	for _, bad := range []string{"ftp://example.com", "https://", "not-a-url"} {
+		t.Setenv("GITHUB_OIDC_ISSUER", bad)
+		_, _, err = Load(Overrides{})
+		assert.Error(t, err, "expected error for GITHUB_OIDC_ISSUER=%q", bad)
+	}
+}
