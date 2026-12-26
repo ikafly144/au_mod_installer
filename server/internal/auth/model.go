@@ -18,19 +18,26 @@ const (
 
 	AuthTypeJWT    = "jwt"
 	AuthTypeAPIKey = "api_key"
+
+	ProviderDiscord = "discord"
 )
 
 var (
-	ErrInvalidToken       = errors.New("invalid token")
-	ErrTokenExpired       = errors.New("token expired")
-	ErrTokenReuseDetected = errors.New("refresh token reuse detected")
-	ErrAccountNotFound    = errors.New("account not found")
-	ErrAccountSuspended   = errors.New("account suspended")
-	ErrInsufficientScope  = errors.New("insufficient scope")
-	ErrRateLimited        = errors.New("rate limited")
-	ErrInvalidRotationID  = errors.New("invalid rotation id")
-	ErrAPIKeyNotFound     = errors.New("api key not found")
-	ErrInvalidAPIKey      = errors.New("invalid api key request")
+	ErrInvalidToken              = errors.New("invalid token")
+	ErrTokenExpired              = errors.New("token expired")
+	ErrTokenReuseDetected        = errors.New("refresh token reuse detected")
+	ErrAccountNotFound           = errors.New("account not found")
+	ErrAccountSuspended          = errors.New("account suspended")
+	ErrInsufficientScope         = errors.New("insufficient scope")
+	ErrRateLimited               = errors.New("rate limited")
+	ErrInvalidRotationID         = errors.New("invalid rotation id")
+	ErrAPIKeyNotFound            = errors.New("api key not found")
+	ErrInvalidAPIKey             = errors.New("invalid api key request")
+	ErrCredentialConflict        = errors.New("credential already linked")
+	ErrDiscordNotConfigured      = errors.New("discord integration not configured")
+	ErrDiscordUserNonProvisional = errors.New("discord user is already merged into a non-provisional account")
+	ErrDiscordUpstream           = errors.New("discord upstream error")
+	ErrInvalidRequest            = errors.New("invalid request")
 )
 
 // KnownAPIKeyScopes lists all valid scopes assignable to Personal Access Tokens.

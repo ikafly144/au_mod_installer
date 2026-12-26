@@ -3,19 +3,23 @@ package rest
 import "time"
 
 const (
-	JoinGameErrorInvalidSession   = "invalid_session"
-	JoinGameErrorSessionNotFound  = "session_not_found"
-	JoinGameErrorSessionExpired   = "session_expired"
-	ErrorCodeAPIVersionDeprecated = "api_version_deprecated"
-	ErrorCodeUnauthorized         = "unauthorized"
-	ErrorCodeForbidden            = "forbidden"
-	ErrorCodeRateLimited          = "rate_limited"
-	ErrorCodeTokenReuseDetected   = "token_reuse_detected"
-	ErrorCodeFeatureNotEnabled    = "feature_not_enabled"
-	ErrorCodeVCCapacityReached    = "vc_capacity_reached"
-	ErrorCodeNotFound             = "not_found"
-	ErrorCodeConflict             = "conflict"
-	ErrorCodeInvalidRequest       = "invalid_request"
+	JoinGameErrorInvalidSession        = "invalid_session"
+	JoinGameErrorSessionNotFound       = "session_not_found"
+	JoinGameErrorSessionExpired        = "session_expired"
+	ErrorCodeAPIVersionDeprecated      = "api_version_deprecated"
+	ErrorCodeUnauthorized              = "unauthorized"
+	ErrorCodeForbidden                 = "forbidden"
+	ErrorCodeRateLimited               = "rate_limited"
+	ErrorCodeTokenReuseDetected        = "token_reuse_detected"
+	ErrorCodeFeatureNotEnabled         = "feature_not_enabled"
+	ErrorCodeVCCapacityReached         = "vc_capacity_reached"
+	ErrorCodeNotFound                  = "not_found"
+	ErrorCodeConflict                  = "conflict"
+	ErrorCodeInvalidRequest            = "invalid_request"
+	ErrorCodeDiscordNotConfigured      = "discord_not_configured"
+	ErrorCodeDiscordUserNonProvisional = "discord_user_non_provisional"
+	ErrorCodeDiscordAlreadyLinked      = "discord_already_linked"
+	ErrorCodeDiscordUpstreamError      = "discord_upstream_error"
 
 	FlagProximityVoiceHostEnabled      = "proximity_voice.host_enabled"
 	FlagProximityVoiceGuestJoinEnabled = "proximity_voice.guest_join_enabled"
@@ -122,11 +126,47 @@ type AuthTokenResponse struct {
 }
 
 type AuthMeResponse struct {
-	AccountID string    `json:"account_id"`
-	Role      string    `json:"role"`
-	Status    string    `json:"status"`
-	Providers []string  `json:"providers"`
-	CreatedAt time.Time `json:"created_at"`
+	AccountID     string    `json:"account_id"`
+	Role          string    `json:"role"`
+	Status        string    `json:"status"`
+	Providers     []string  `json:"providers"`
+	DiscordUserID string    `json:"discord_user_id,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type AuthDiscordProvisionalTokenResponse struct {
+	AccessToken    string    `json:"access_token"`
+	TokenType      string    `json:"token_type"`
+	ExpiresIn      int       `json:"expires_in"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	ExternalUserID string    `json:"external_user_id"`
+	Scopes         string    `json:"scopes,omitempty"`
+}
+
+type AuthDiscordTokenRequest struct {
+	Code             string `json:"code"`
+	CodeVerifier     string `json:"code_verifier"`
+	RedirectURI      string `json:"redirect_uri"`
+	MergeProvisional bool   `json:"merge_provisional,omitempty"`
+}
+
+type AuthDiscordTokenResponse struct {
+	AccessToken   string    `json:"access_token"`
+	RefreshToken  string    `json:"refresh_token"`
+	TokenType     string    `json:"token_type"`
+	ExpiresIn     int       `json:"expires_in"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	Scopes        string    `json:"scopes,omitempty"`
+	DiscordUserID string    `json:"discord_user_id"`
+	Merged        bool      `json:"merged,omitempty"`
+}
+
+type AuthDiscordRefreshRequest struct {
+	RefreshToken string `json:"refresh_token"`
+}
+
+type AuthDiscordRevokeRequest struct {
+	Token string `json:"token"`
 }
 
 type EvaluatedFlag struct {

@@ -76,3 +76,77 @@ func RegisterPublicRoutes(api *gin.RouterGroup, svc *auth.Service) {
 		ctx.JSON(http.StatusOK, res)
 	})
 }
+
+// RegisterDiscordV3Routes mounts the v3 Bot-mediated Discord auth endpoints onto api.
+// Only user session JWTs are permitted so API keys (PATs) cannot mint provisional tokens
+// or link/refresh/revoke Discord credentials on behalf of the key owner.
+func RegisterDiscordV3Routes(api *gin.RouterGroup, svc *auth.Service) {
+	requireAuth := RequireJWTAuth(svc)
+
+	api.POST(rest.EndpointAuthDiscordProvisionalToken.Route, requireAuth, func(ctx *gin.Context) {
+		principal, ok := PrincipalFromContext(ctx)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+			return
+		}
+		res, err := svc.IssueDiscordProvisionalToken(ctx.Request.Context(), principal.AccountID, ctx.ClientIP())
+		if err != nil {
+			writeAuthError(ctx, err)
+			return
+		}
+		ctx.JSON(http.StatusOK, res)
+	})
+
+	api.POST(rest.EndpointAuthDiscordToken.Route, requireAuth, func(ctx *gin.Context) {
+		principal, ok := PrincipalFromContext(ctx)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+			return
+		}
+		var req rest.AuthDiscordTokenRequest
+		if !httputil.ReadJSONLimited(ctx, maxAuthBodyBytes, &req) {
+			return
+		}
+		res, err := svc.ExchangeDiscordCode(ctx.Request.Context(), principal.AccountID, req, ctx.ClientIP())
+		if err != nil {
+			writeAuthError(ctx, err)
+			return
+		}
+		ctx.JSON(http.StatusOK, res)
+	})
+
+	api.POST(rest.EndpointAuthDiscordRefresh.Route, requireAuth, func(ctx *gin.Context) {
+		principal, ok := PrincipalFromContext(ctx)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+			return
+		}
+		var req rest.AuthDiscordRefreshRequest
+		if !httputil.ReadJSONLimited(ctx, maxAuthBodyBytes, &req) {
+			return
+		}
+		res, err := svc.RefreshDiscordToken(ctx.Request.Context(), principal.AccountID, req.RefreshToken, ctx.ClientIP())
+		if err != nil {
+			writeAuthError(ctx, err)
+			return
+		}
+		ctx.JSON(http.StatusOK, res)
+	})
+
+	api.POST(rest.EndpointAuthDiscordRevoke.Route, requireAuth, func(ctx *gin.Context) {
+		principal, ok := PrincipalFromContext(ctx)
+		if !ok {
+			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "authentication required")
+			return
+		}
+		var req rest.AuthDiscordRevokeRequest
+		if !httputil.ReadJSONLimited(ctx, maxAuthBodyBytes, &req) {
+			return
+		}
+		if err := svc.RevokeDiscordToken(ctx.Request.Context(), principal.AccountID, req.Token, ctx.ClientIP()); err != nil {
+			writeAuthError(ctx, err)
+			return
+		}
+		ctx.Status(http.StatusNoContent)
+	})
+}

@@ -60,6 +60,17 @@ func writeAuthError(ctx *gin.Context, err error) {
 		httputil.WriteError(ctx, http.StatusBadRequest, "", "invalid rotation_id")
 	case errors.Is(err, auth.ErrRateLimited):
 		httputil.WriteError(ctx, http.StatusTooManyRequests, rest.ErrorCodeRateLimited, "rate limited")
+	case errors.Is(err, auth.ErrInvalidRequest):
+		httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, err.Error())
+	case errors.Is(err, auth.ErrDiscordNotConfigured):
+		httputil.WriteError(ctx, http.StatusServiceUnavailable, rest.ErrorCodeDiscordNotConfigured, "discord integration not configured")
+	case errors.Is(err, auth.ErrDiscordUserNonProvisional):
+		httputil.WriteError(ctx, http.StatusConflict, rest.ErrorCodeDiscordUserNonProvisional, "discord user is already merged into a non-provisional account")
+	case errors.Is(err, auth.ErrCredentialConflict):
+		httputil.WriteError(ctx, http.StatusConflict, rest.ErrorCodeDiscordAlreadyLinked, "discord credential conflict")
+	case errors.Is(err, auth.ErrDiscordUpstream):
+		slog.ErrorContext(ctx.Request.Context(), "Discord upstream operation failed", "error", err)
+		httputil.WriteError(ctx, http.StatusBadGateway, rest.ErrorCodeDiscordUpstreamError, "discord upstream error")
 	default:
 		slog.ErrorContext(ctx.Request.Context(), "Auth operation failed", "error", err)
 		httputil.WriteError(ctx, http.StatusInternalServerError, "", "internal authentication error")
@@ -92,22 +103,45 @@ func OptionalAuth(svc *auth.Service) gin.HandlerFunc {
 	}
 }
 
+func authenticateBearer(ctx *gin.Context, svc *auth.Service) (*auth.Principal, bool) {
+	token, ok := extractBearerToken(ctx.GetHeader("Authorization"))
+	if !ok {
+		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "missing or invalid authorization header")
+		ctx.Abort()
+		return nil, false
+	}
+	principal, err := svc.AuthenticateBearer(ctx.Request.Context(), token)
+	if err != nil {
+		writeAuthError(ctx, err)
+		ctx.Abort()
+		return nil, false
+	}
+	ctx.Set(principalContextKey, principal)
+	return principal, true
+}
+
 // RequireAuth requires a valid Bearer JWT or PAT token.
 func RequireAuth(svc *auth.Service) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		token, ok := extractBearerToken(ctx.GetHeader("Authorization"))
+		if _, ok := authenticateBearer(ctx, svc); !ok {
+			return
+		}
+		ctx.Next()
+	}
+}
+
+// RequireJWTAuth requires a valid user Bearer JWT and rejects API key (PAT) principals.
+func RequireJWTAuth(svc *auth.Service) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		principal, ok := authenticateBearer(ctx, svc)
 		if !ok {
-			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "missing or invalid authorization header")
+			return
+		}
+		if principal.AuthType != auth.AuthTypeJWT {
+			httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "user session JWT required")
 			ctx.Abort()
 			return
 		}
-		principal, err := svc.AuthenticateBearer(ctx.Request.Context(), token)
-		if err != nil {
-			writeAuthError(ctx, err)
-			ctx.Abort()
-			return
-		}
-		ctx.Set(principalContextKey, principal)
 		ctx.Next()
 	}
 }

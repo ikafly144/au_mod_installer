@@ -13,6 +13,7 @@ import (
 
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/discordapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/iphash"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 )
@@ -29,22 +30,28 @@ const (
 
 // ServiceOptions configures an auth Service.
 type ServiceOptions struct {
-	Store      Store
-	Tokens     *TokenManager
-	Limiter    *ratelimit.Limiter
-	IPHashSalt string
-	RefreshTTL time.Duration
-	Now        func() time.Time
+	Store              Store
+	Tokens             *TokenManager
+	Limiter            *ratelimit.Limiter
+	IPHashSalt         string
+	RefreshTTL         time.Duration
+	Now                func() time.Time
+	Discord            discordapi.Client
+	DiscordAppID       uint64
+	DiscordRedirectURI string
 }
 
 // Service implements anonymous account issuance, rotating refresh sessions, and bearer authentication.
 type Service struct {
-	store      Store
-	tokens     *TokenManager
-	limiter    *ratelimit.Limiter
-	ipHashSalt string
-	refreshTTL time.Duration
-	now        func() time.Time
+	store              Store
+	tokens             *TokenManager
+	limiter            *ratelimit.Limiter
+	ipHashSalt         string
+	refreshTTL         time.Duration
+	now                func() time.Time
+	discord            discordapi.Client
+	discordAppID       uint64
+	discordRedirectURI string
 }
 
 // NewService constructs a Service.
@@ -64,12 +71,15 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		nowFn = time.Now
 	}
 	return &Service{
-		store:      opts.Store,
-		tokens:     opts.Tokens,
-		limiter:    opts.Limiter,
-		ipHashSalt: opts.IPHashSalt,
-		refreshTTL: refreshTTL,
-		now:        nowFn,
+		store:              opts.Store,
+		tokens:             opts.Tokens,
+		limiter:            opts.Limiter,
+		ipHashSalt:         opts.IPHashSalt,
+		refreshTTL:         refreshTTL,
+		now:                nowFn,
+		discord:            opts.Discord,
+		discordAppID:       opts.DiscordAppID,
+		discordRedirectURI: strings.TrimSpace(opts.DiscordRedirectURI),
 	}, nil
 }
 
@@ -244,12 +254,17 @@ func (s *Service) GetMe(ctx context.Context, accountID string) (*rest.AuthMeResp
 	if providers == nil {
 		providers = []string{}
 	}
+	discordUserID, _, err := s.store.GetCredentialSubject(ctx, accountID, ProviderDiscord)
+	if err != nil {
+		return nil, err
+	}
 	return &rest.AuthMeResponse{
-		AccountID: acc.ID,
-		Role:      acc.Role,
-		Status:    acc.Status,
-		Providers: providers,
-		CreatedAt: acc.CreatedAt,
+		AccountID:     acc.ID,
+		Role:          acc.Role,
+		Status:        acc.Status,
+		Providers:     providers,
+		DiscordUserID: discordUserID,
+		CreatedAt:     acc.CreatedAt,
 	}, nil
 }
 
