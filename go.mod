@@ -12,6 +12,7 @@ require (
 	github.com/gin-gonic/gin v1.12.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/go-github/v93 v93.0.0
+	github.com/google/go-github/v94 v94.0.0
 	github.com/ikafly144/discord_social_sdk v0.2.2
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
