@@ -22,7 +22,7 @@ require (
 	github.com/rs/zerolog v1.35.1
 	github.com/sqweek/dialog v0.0.0-20260123140253-64c163d53aac
 	github.com/stretchr/testify v1.12.1
-	github.com/urfave/cli/v3 v3.16.1
+	github.com/urfave/cli/v3 v3.16.2
 	github.com/valkey-io/valkey-go v1.0.81
 	github.com/zzl/go-win32api/v2 v2.2.0
 	golang.org/x/mod v0.44.0
