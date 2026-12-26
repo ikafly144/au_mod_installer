@@ -23,7 +23,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Valkey 9（レート制限・キャッシュ・同時VC部屋数カウント・将来Roomホット状態）
+  # Valkey 9（レート制限・キャッシュ・同時VC部屋数カウント・v3 Room/プレゼンス/PubSub）
   valkey:
     image: valkey/valkey:9-alpine
     restart: unless-stopped
@@ -63,7 +63,7 @@ services:
       - ADMIN_ADDR=${ADMIN_ADDR-127.0.0.1:8181}
       - METRICS_ADDR=${METRICS_ADDR:-:9090}
       - PATH_PREFIX=${PATH_PREFIX:-/api}
-      - API_SCHEMAS=${API_SCHEMAS:-v1,v2}
+      - API_SCHEMAS=${API_SCHEMAS:-v1,v2,v3}
       - DATABASE_URL=${DATABASE_URL:-}
       - POSTGRES_HOST=${POSTGRES_HOST:-postgres}
       - POSTGRES_PORT=${POSTGRES_PORT:-5432}
@@ -79,6 +79,12 @@ services:
       - ALLOWED_MOD_HOSTS=${ALLOWED_MOD_HOSTS:-}
       - MAX_MOD_FILE_BYTES=${MAX_MOD_FILE_BYTES:-268435456}
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      - DISCORD_APP_ID=${DISCORD_APP_ID:-}
+      - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN:-}
+      - DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}
+      - DISCORD_REDIRECT_URI=${DISCORD_REDIRECT_URI:-}
+      - GITHUB_OIDC_ISSUER=${GITHUB_OIDC_ISSUER:-https://token.actions.githubusercontent.com}
+      - GITHUB_OIDC_AUDIENCE=${GITHUB_OIDC_AUDIENCE:-}
     depends_on:
       postgres:
         condition: service_healthy
