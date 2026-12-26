@@ -16,6 +16,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/discordapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/iphash"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
 )
 
 const (
@@ -33,6 +34,7 @@ type ServiceOptions struct {
 	Store              Store
 	Tokens             *TokenManager
 	Limiter            *ratelimit.Limiter
+	Valkey             valkey.Store
 	IPHashSalt         string
 	RefreshTTL         time.Duration
 	Now                func() time.Time
@@ -46,6 +48,7 @@ type Service struct {
 	store              Store
 	tokens             *TokenManager
 	limiter            *ratelimit.Limiter
+	valkey             valkey.Store
 	ipHashSalt         string
 	refreshTTL         time.Duration
 	now                func() time.Time
@@ -74,6 +77,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		store:              opts.Store,
 		tokens:             opts.Tokens,
 		limiter:            opts.Limiter,
+		valkey:             opts.Valkey,
 		ipHashSalt:         opts.IPHashSalt,
 		refreshTTL:         refreshTTL,
 		now:                nowFn,

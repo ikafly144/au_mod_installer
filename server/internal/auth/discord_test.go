@@ -356,3 +356,60 @@ func TestService_ExchangeDiscordCode_MergeConflictsAndRefresh(t *testing.T) {
 	require.NoError(t, svc.RevokeDiscordToken(ctx, acc1.AccountID, "access-r1", "198.51.100.1"))
 	assert.Equal(t, []string{"access-r1"}, revokedTokens)
 }
+
+func TestService_ResolveDiscordSDKUserID(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	vk := valkey.NewMemoryStore()
+	vk.SetClock(func() time.Time { return now })
+	store := NewMemoryStoreWithAudit(audit.NewMemoryStore())
+	tokens, err := NewTokenManager(bytes.Repeat([]byte{0x45}, 32), 20*time.Minute)
+	require.NoError(t, err)
+
+	issueCalls := 0
+	dc := &fakeDiscordClient{
+		issueProvFn: func(_ context.Context, extID string) (*discordapi.ProvisionalTokenResponse, error) {
+			issueCalls++
+			// JWT payload {"sub":"900000000000000001"} base64url-encoded:
+			return &discordapi.ProvisionalTokenResponse{
+				AccessToken: "prov-" + extID,
+				TokenType:   "Bearer",
+				ExpiresIn:   604800,
+				IDToken:     "hdr.eyJzdWIiOiI5MDAwMDAwMDAwMDAwMDAwMDEifQ.sig",
+			}, nil
+		},
+	}
+
+	svc, err := NewService(ServiceOptions{
+		Store:        store,
+		Tokens:       tokens,
+		Valkey:       vk,
+		IPHashSalt:   "test-salt",
+		Now:          func() time.Time { return now },
+		Discord:      dc,
+		DiscordAppID: 12345,
+	})
+	require.NoError(t, err)
+
+	acc, err := svc.CreateAnonymous(ctx, "v2.1.0", "198.51.100.1")
+	require.NoError(t, err)
+
+	// First resolve mints provisional token, extracts JWT sub, and caches in Valkey.
+	uid, err := svc.ResolveDiscordSDKUserID(ctx, acc.AccountID)
+	require.NoError(t, err)
+	assert.Equal(t, "900000000000000001", uid)
+	assert.Equal(t, 1, issueCalls)
+
+	// Second resolve hits Valkey cache without calling Discord again.
+	uid2, err := svc.ResolveDiscordSDKUserID(ctx, acc.AccountID)
+	require.NoError(t, err)
+	assert.Equal(t, "900000000000000001", uid2)
+	assert.Equal(t, 1, issueCalls)
+
+	// Linked full Discord credential always takes precedence over cached provisional ID.
+	require.NoError(t, store.UpsertAccountCredential(ctx, acc.AccountID, ProviderDiscord, "111222333444555666", now))
+	uid3, err := svc.ResolveDiscordSDKUserID(ctx, acc.AccountID)
+	require.NoError(t, err)
+	assert.Equal(t, "111222333444555666", uid3)
+	assert.Equal(t, 1, issueCalls)
+}

@@ -27,6 +27,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/rooms"
 )
 
 type staticVersionInfoProvider struct{}
@@ -1431,4 +1432,149 @@ func TestRouter_DiscordV3AuthRoutes(t *testing.T) {
 	revRec := httptest.NewRecorder()
 	handler.ServeHTTP(revRec, revReq)
 	assert.Equal(t, http.StatusNoContent, revRec.Code)
+}
+
+func TestRouter_RoomsV3RoutesAndSSE(t *testing.T) {
+	vk := valkey.NewMemoryStore()
+	defer vk.Close()
+	legacyRooms := roomlegacy.NewService()
+	defer legacyRooms.Close()
+
+	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte{0x99}, 32), 20*time.Minute)
+	require.NoError(t, err)
+	authSvc, err := auth.NewService(auth.ServiceOptions{
+		Store:      auth.NewMemoryStoreWithAudit(audit.NewMemoryStore()),
+		Tokens:     tokens,
+		Limiter:    ratelimit.New(vk),
+		Valkey:     vk,
+		IPHashSalt: "test-salt",
+	})
+	require.NoError(t, err)
+
+	roomsV3, err := rooms.NewService(rooms.ServiceOptions{
+		Valkey:  vk,
+		Limiter: ratelimit.New(vk),
+	})
+	require.NoError(t, err)
+	defer roomsV3.Close()
+
+	mounts, err := ParseAPISchemas("v1,v2,v3")
+	require.NoError(t, err)
+	handler, err := newRouter(RouterDeps{
+		Catalog:     catalog.NewService(nil),
+		Rooms:       legacyRooms,
+		RoomsV3:     roomsV3,
+		VersionInfo: staticVersionInfoProvider{},
+		Auth:        authSvc,
+	}, RouterConfig{
+		PathPrefix: "/api",
+		Mounts:     mounts,
+	})
+	require.NoError(t, err)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	// v1 and v2 must NOT mount /rooms.
+	for _, p := range []string{"/api/v1/rooms", "/api/v2/rooms"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{}`)))
+		assert.Equal(t, http.StatusNotFound, rec.Code, p)
+	}
+
+	hostAcc, err := authSvc.CreateAnonymous(context.Background(), "v2.1.0", "198.51.100.1")
+	require.NoError(t, err)
+
+	// PAT must be rejected on v3 room routes (403 Forbidden).
+	_, patTok, err := authSvc.CreateAPIKey(context.Background(), hostAcc.AccountID, "ro-key", []string{"mods:read"}, nil, nil)
+	require.NoError(t, err)
+	patReq := httptest.NewRequest(http.MethodPost, "/api/v3/rooms", strings.NewReader(`{}`))
+	patReq.Header.Set("Authorization", "Bearer "+patTok)
+	patRec := httptest.NewRecorder()
+	handler.ServeHTTP(patRec, patReq)
+	assert.Equal(t, http.StatusForbidden, patRec.Code)
+
+	// Host creates room via POST /api/v3/rooms.
+	createReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v3/rooms", strings.NewReader(`{"client_id":1,"host_client_id":1,"room":{"lobby_code":"V3OK"}}`))
+	require.NoError(t, err)
+	createReq.Header.Set("Authorization", "Bearer "+hostAcc.AccessToken)
+	createReq.Header.Set("Content-Type", "application/json")
+	createResp, err := ts.Client().Do(createReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, createResp.StatusCode)
+	var snap restcommon.RoomSnapshotResponse
+	require.NoError(t, json.UnmarshalRead(createResp.Body, &snap))
+	createResp.Body.Close()
+	roomID := snap.Room.RoomID
+	require.NotEmpty(t, roomID)
+
+	// Upload .aupack via PUT /api/v3/rooms/:id/share.
+	b := &bytes.Buffer{}
+	mw := multipart.NewWriter(b)
+	part, err := mw.CreateFormFile("aupack", "room.aupack")
+	require.NoError(t, err)
+	_, err = part.Write([]byte("v3-pack"))
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+
+	shareReq, err := http.NewRequest(http.MethodPut, ts.URL+"/api/v3/rooms/"+roomID+"/share", b)
+	require.NoError(t, err)
+	shareReq.Header.Set("Authorization", "Bearer "+hostAcc.AccessToken)
+	shareReq.Header.Set("Content-Type", mw.FormDataContentType())
+	shareResp, err := ts.Client().Do(shareReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, shareResp.StatusCode)
+	var shareOut restcommon.RoomShareResponse
+	require.NoError(t, json.UnmarshalRead(shareResp.Body, &shareOut))
+	shareResp.Body.Close()
+	assert.Contains(t, shareOut.URL, "/api/v3/rooms/"+roomID+"/join")
+
+	// Public HTML join link emits mod-of-us://join_game/v3/<roomID>.
+	htmlResp, err := ts.Client().Get(ts.URL + "/api/v3/rooms/" + roomID + "/join")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, htmlResp.StatusCode)
+	var htmlBuf bytes.Buffer
+	_, _ = htmlBuf.ReadFrom(htmlResp.Body)
+	htmlResp.Body.Close()
+	assert.Contains(t, htmlBuf.String(), "mod-of-us://join_game/v3/"+roomID)
+
+	// Public download returns .aupack.
+	dlResp, err := ts.Client().Get(ts.URL + "/api/v3/rooms/" + roomID + "/join?download=1")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, dlResp.StatusCode)
+	var dlOut restcommon.RoomJoinDownloadResponse
+	require.NoError(t, json.UnmarshalRead(dlResp.Body, &dlOut))
+	dlResp.Body.Close()
+	assert.Equal(t, []byte("v3-pack"), dlOut.Aupack)
+
+	// Subscribe to SSE and verify snapshot + room.closed event terminates stream cleanly.
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v3/rooms/"+roomID+"/events", nil)
+	require.NoError(t, err)
+	sseReq.Header.Set("Authorization", "Bearer "+hostAcc.AccessToken)
+	sseResp, err := ts.Client().Do(sseReq)
+	require.NoError(t, err)
+	defer sseResp.Body.Close()
+	require.Equal(t, http.StatusOK, sseResp.StatusCode)
+
+	scanner := bufio.NewScanner(sseResp.Body)
+	readEvent := func() string {
+		for scanner.Scan() {
+			if after, ok := strings.CutPrefix(scanner.Text(), "event:"); ok {
+				return strings.TrimSpace(after)
+			}
+		}
+		return ""
+	}
+	assert.Equal(t, restcommon.RoomEventSnapshot, readEvent())
+
+	delReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/v3/rooms/"+roomID, nil)
+	require.NoError(t, err)
+	delReq.Header.Set("Authorization", "Bearer "+hostAcc.AccessToken)
+	delResp, err := ts.Client().Do(delReq)
+	require.NoError(t, err)
+	delResp.Body.Close()
+	assert.Equal(t, http.StatusNoContent, delResp.StatusCode)
+
+	assert.Equal(t, restcommon.RoomEventClosed, readEvent())
 }

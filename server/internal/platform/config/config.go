@@ -17,7 +17,7 @@ import (
 const (
 	DefaultAddr             = ":8080"
 	DefaultPathPrefix       = "/api"
-	DefaultAPISchemas       = "v1,v2"
+	DefaultAPISchemas       = "v1,v2,v3"
 	DefaultVersionInfoTT    = time.Duration(0)
 	DefaultJWTAccessTTL     = 20 * time.Minute
 	DefaultRefreshTokenTTL  = 90 * 24 * time.Hour
