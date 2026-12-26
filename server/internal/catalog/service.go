@@ -86,6 +86,10 @@ func (s *Service) CreateModVersionAudited(ctx context.Context, modID string, det
 	return s.repo.CreateModVersionAudited(ctx, modID, details, setLatest, auditEntry)
 }
 
+func (s *Service) CreateModVersionAuthorized(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry, authorizeFn func(*model.ModDetails) error) (string, error) {
+	return s.repo.CreateModVersionAuthorized(ctx, modID, details, setLatest, auditEntry, authorizeFn)
+}
+
 func (s *Service) UpdateModVersionFields(modID, versionID string, updates map[string]any) error {
 	return s.repo.UpdateModVersionFields(modID, versionID, updates)
 }
@@ -100,6 +104,10 @@ func (s *Service) YankModVersion(modID, versionID string, now time.Time) (*model
 
 func (s *Service) YankModVersionAudited(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry) (*model.ModVersionDetails, error) {
 	return s.repo.YankModVersionAudited(ctx, modID, versionID, now, auditEntry)
+}
+
+func (s *Service) YankModVersionAuthorized(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry, authorizeFn func(*model.ModDetails) error) (*model.ModVersionDetails, error) {
+	return s.repo.YankModVersionAuthorized(ctx, modID, versionID, now, auditEntry, authorizeFn)
 }
 
 func (s *Service) DeleteModVersion(modID, versionID string) error {

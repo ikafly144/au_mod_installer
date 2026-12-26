@@ -14,10 +14,12 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	authhttp "github.com/ikafly144/au_mod_installer/v2/server/internal/auth/httpapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	cataloghttp "github.com/ikafly144/au_mod_installer/v2/server/internal/catalog/httpapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	flagshttp "github.com/ikafly144/au_mod_installer/v2/server/internal/flags/httpapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/friends"
 	friendshttp "github.com/ikafly144/au_mod_installer/v2/server/internal/friends/httpapi"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/rooms"
 	roomshttp "github.com/ikafly144/au_mod_installer/v2/server/internal/rooms/httpapi"
@@ -25,6 +27,10 @@ import (
 
 type RouterDeps struct {
 	Catalog     *catalog.Service
+	Verifier    catalog.FileVerifier
+	OIDC        auth.OIDCVerifier
+	Limiter     *ratelimit.Limiter
+	IPHashSalt  string
 	Rooms       *roomlegacy.Service
 	RoomsV3     *rooms.Service
 	Friends     *friends.Service
@@ -179,8 +185,26 @@ func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.Ha
 				flagshttp.RegisterPublicRoutes(api, deps.Auth, deps.Flags)
 			}
 		}
+		if deps.Catalog != nil {
+			cataloghttp.RegisterPublisherRoutes(api, cataloghttp.PublisherRouteDeps{
+				Catalog:    deps.Catalog,
+				Verifier:   deps.Verifier,
+				OIDC:       deps.OIDC,
+				Limiter:    deps.Limiter,
+				IPHashSalt: deps.IPHashSalt,
+			})
+		}
 		mountRoomVoiceRoutes(api, deps.Rooms, deps.Auth)
 	case rest.APIVersionV3:
+		if deps.Catalog != nil {
+			cataloghttp.RegisterPublisherRoutes(api, cataloghttp.PublisherRouteDeps{
+				Catalog:    deps.Catalog,
+				Verifier:   deps.Verifier,
+				OIDC:       deps.OIDC,
+				Limiter:    deps.Limiter,
+				IPHashSalt: deps.IPHashSalt,
+			})
+		}
 		if deps.Auth != nil {
 			authhttp.RegisterPublicRoutes(api, deps.Auth)
 			authhttp.RegisterDiscordV3Routes(api, deps.Auth)
