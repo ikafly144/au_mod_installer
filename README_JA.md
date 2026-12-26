@@ -36,7 +36,7 @@ Docker Compose で API サーバーを起動する前に、`.env.example` を `.
   - staging サーバー等の別名運用例: `API_SCHEMAS=v2,v3,staging:latest`
   - 将来の v1/v2 廃止例: `API_SCHEMAS=v1:deprecated,v2:deprecated,v3`（`GET /v1/version_info` 等のみ旧ランチャー自動更新用に `200 OK` を維持し、その他は `410 Gone` / `code: "api_version_deprecated"` / `Deprecation: true` を返却）。
   - 旧 `BASE_PATH` / `-base-path` は非推奨となり、起動時に警告ログを出して無視されます。
-- リアルタイムイベント配信（`GET /rooms/:room_id/events`、`GET /me/events`、レガシー `GET /room_voice/events`）には Server-Sent Events（SSE）を使用します。サーバーは `X-Accel-Buffering: no` と 15 秒間隔の keepalive を送信するため、独自のリバースプロキシを利用する場合はレスポンスバッファリングを無効化（`proxy_buffering off`）し、keepalive より長い読み取りタイムアウトを設定してください（`nginx.conf` 参照）。
+- リアルタイムイベント配信には Server-Sent Events（SSE）を使用します。サーバーは `X-Accel-Buffering: no` に加え、v3 ストリーム（`GET /rooms/:room_id/events`、`GET /me/events`）では 25 秒間隔、レガシーの `GET /room_voice/events` では 15 秒間隔の keepalive を送信するため、独自のリバースプロキシを利用する場合はレスポンスバッファリングを無効化（`proxy_buffering off`）し、読み取りタイムアウトを 25 秒より長く設定してください（付属の `nginx.conf` では 120 秒）。
 - Phase 2 のオプション連携は `DISCORD_APP_ID` / `DISCORD_BOT_TOKEN` / `DISCORD_CLIENT_SECRET` / `DISCORD_REDIRECT_URI`（デスクトップ版 Social SDK の標準は `http://127.0.0.1/callback`）および `GITHUB_OIDC_ISSUER` / `GITHUB_OIDC_AUDIENCE`（`/api/v2|v3/publisher/mods/:mod_id/versions` の Publisher API）で設定します。
 
 ## 多言語対応

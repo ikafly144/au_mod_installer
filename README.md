@@ -36,7 +36,7 @@ Copy `.env.example` to `.env` and configure the environment variables before run
   - Staging / rolling alias example: `API_SCHEMAS=v2,v3,staging:latest`
   - Retiring `v1`/`v2` later: `API_SCHEMAS=v1:deprecated,v2:deprecated,v3` (returns `410 Gone` with `code: "api_version_deprecated"` and `Deprecation: true`, while keeping `GET /v1/version_info` at `200 OK` so legacy launchers and `updater.exe` can auto-update).
   - The legacy `BASE_PATH` / `-base-path` setting is deprecated and ignored with a startup warning.
-- Real-time event streaming (`GET /rooms/:room_id/events`, `GET /me/events`, and legacy `GET /room_voice/events`) uses Server-Sent Events (SSE). The server emits `X-Accel-Buffering: no` and 15-second keepalive pings; if using a custom reverse proxy, disable response buffering (`proxy_buffering off`) and allow a read timeout longer than the keepalive interval (see `nginx.conf`).
+- Real-time event streaming uses Server-Sent Events (SSE). The server emits `X-Accel-Buffering: no` and keepalive pings every 25 seconds for v3 streams (`GET /rooms/:room_id/events`, `GET /me/events`) and every 15 seconds for legacy `GET /room_voice/events`; if using a custom reverse proxy, disable response buffering (`proxy_buffering off`) and allow a read timeout longer than 25 seconds (see `nginx.conf`, which uses 120 seconds).
 - Optional Phase 2 integrations are configured via `DISCORD_APP_ID`, `DISCORD_BOT_TOKEN`, `DISCORD_CLIENT_SECRET`, `DISCORD_REDIRECT_URI` (desktop Social SDK default: `http://127.0.0.1/callback`), and `GITHUB_OIDC_ISSUER` / `GITHUB_OIDC_AUDIENCE` (Publisher API on `/api/v2|v3/publisher/mods/:mod_id/versions`).
 
 ## Localization

@@ -151,12 +151,13 @@ func (a *App) localizeKey(key, fallback string, data ...any) string {
 }
 
 type SharedRoomLink struct {
-	RoomKey         string
-	RoomID          string
-	URL             string
-	ExpiresAt       time.Time
-	LastHeartbeatAt time.Time
-	InFlight        bool
+	RoomKey               string
+	RoomID                string
+	URL                   string
+	ExpiresAt             time.Time
+	LastHeartbeatAt       time.Time
+	InFlight              bool
+	PendingForceHeartbeat bool
 }
 
 const (
@@ -279,7 +280,14 @@ func (a *App) SyncRoomShareVisibilityAsync() {
 
 func (a *App) heartbeatRoomShareAsync(force bool) {
 	a.roomShareMu.Lock()
-	if a.roomShareCache.InFlight || a.roomShareCache.RoomID == "" {
+	if a.roomShareCache.RoomID == "" {
+		a.roomShareMu.Unlock()
+		return
+	}
+	if a.roomShareCache.InFlight {
+		if force {
+			a.roomShareCache.PendingForceHeartbeat = true
+		}
 		a.roomShareMu.Unlock()
 		return
 	}
@@ -308,11 +316,19 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 	}
 
 	a.roomShareMu.Lock()
-	if a.roomShareCache.RoomID != cache.RoomID || a.roomShareCache.InFlight {
+	if a.roomShareCache.RoomID != cache.RoomID {
+		a.roomShareMu.Unlock()
+		return
+	}
+	if a.roomShareCache.InFlight {
+		if force {
+			a.roomShareCache.PendingForceHeartbeat = true
+		}
 		a.roomShareMu.Unlock()
 		return
 	}
 	a.roomShareCache.InFlight = true
+	a.roomShareCache.PendingForceHeartbeat = false
 	a.roomShareMu.Unlock()
 
 	var clientID, hostClientID int
@@ -328,11 +344,19 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 
 	go func() {
 		defer func() {
+			var retryForce bool
 			a.roomShareMu.Lock()
 			if a.roomShareCache.RoomID == cache.RoomID {
 				a.roomShareCache.InFlight = false
+				if a.roomShareCache.PendingForceHeartbeat {
+					a.roomShareCache.PendingForceHeartbeat = false
+					retryForce = true
+				}
 			}
 			a.roomShareMu.Unlock()
+			if retryForce {
+				a.heartbeatRoomShareAsync(true)
+			}
 		}()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

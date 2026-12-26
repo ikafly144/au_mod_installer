@@ -1605,11 +1605,14 @@ func TestRouter_LatestAliasResolvesToV3(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	legacyRooms := roomlegacy.NewService()
+	defer legacyRooms.Close()
+
 	mounts, err := ParseAPISchemas("v1:deprecated,v2,v3,staging:latest")
 	require.NoError(t, err)
 	handler, err := newRouter(RouterDeps{
 		Catalog:     catalog.NewService(catalog.NewMemoryRepository()),
-		Rooms:       roomlegacy.NewService(),
+		Rooms:       legacyRooms,
 		RoomsV3:     roomsV3,
 		Friends:     friendsSvc,
 		VersionInfo: staticVersionInfoProvider{},
