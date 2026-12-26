@@ -372,7 +372,13 @@ func (y *YouBar) showMiniProfilePopup() {
 	connLbl := uitheme.NewSecondaryLabel(connText)
 	header := container.NewBorder(nil, nil, avatarObj, nil, container.NewVBox(nameLbl, connLbl))
 
-	body := container.NewVBox(header, widget.NewSeparator())
+	body := container.NewVBox(header)
+	addSection := func(objs ...fyne.CanvasObject) {
+		body.Add(widget.NewSeparator())
+		for _, o := range objs {
+			body.Add(o)
+		}
+	}
 
 	if prof.FriendCode != "" {
 		fcTitle := uitheme.NewSecondaryLabelWithStyle(
@@ -383,17 +389,15 @@ func (y *YouBar) showMiniProfilePopup() {
 		fcVal := widget.NewLabelWithStyle(prof.FriendCode, fyne.TextAlignLeading, fyne.TextStyle{Monospace: true, Bold: true})
 		var copyCodeBtn *widget.Button
 		copyCodeBtn = widget.NewButtonWithIcon(
-			lang.LocalizeKey("settings.modofus_account.copy_id", "Copy"),
+			lang.LocalizeKey("common.copy", "Copy"),
 			theme.ContentCopyIcon(),
 			func() {
 				fyne.CurrentApp().Clipboard().SetContent(prof.FriendCode)
-				copyCodeBtn.SetText(lang.LocalizeKey("settings.modofus_account.copied", "Copied"))
+				copyCodeBtn.SetText(lang.LocalizeKey("common.copied", "Copied"))
 			},
 		)
 		copyCodeBtn.Importance = widget.LowImportance
-		body.Add(fcTitle)
-		body.Add(container.NewBorder(nil, nil, nil, copyCodeBtn, fcVal))
-		body.Add(widget.NewSeparator())
+		addSection(fcTitle, container.NewBorder(nil, nil, nil, copyCodeBtn, fcVal))
 	}
 
 	if y.friendsService() != nil {
@@ -405,41 +409,10 @@ func (y *YouBar) showMiniProfilePopup() {
 				y.showProfileEditDialog()
 			},
 		)
-		body.Add(editBtn)
-		body.Add(widget.NewSeparator())
-	}
-
-	var accountID string
-	if y.state.Rest != nil {
-		accountID = y.state.Rest.AccountID()
-	}
-	idTitle := uitheme.NewSecondaryLabelWithStyle(
-		lang.LocalizeKey("topbar.you.account_id", "Account ID"),
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Bold: true},
-	)
-	body.Add(idTitle)
-
-	if accountID != "" {
-		shortLabel := widget.NewLabel(uicommon.ShortAccountID(accountID))
-		shortLabel.Truncation = fyne.TextTruncateEllipsis
-		var copyBtn *widget.Button
-		copyBtn = widget.NewButtonWithIcon(
-			lang.LocalizeKey("settings.modofus_account.copy_id", "Copy ID"),
-			theme.ContentCopyIcon(),
-			func() {
-				fyne.CurrentApp().Clipboard().SetContent(accountID)
-				copyBtn.SetText(lang.LocalizeKey("settings.modofus_account.copied", "Copied"))
-			},
-		)
-		copyBtn.Importance = widget.LowImportance
-		body.Add(container.NewBorder(nil, nil, nil, copyBtn, shortLabel))
-	} else {
-		body.Add(uitheme.NewSecondaryLabel(lang.LocalizeKey("settings.modofus_account.unavailable", "Unavailable")))
+		addSection(editBtn)
 	}
 
 	if !prof.DiscordConnected && !connecting {
-		body.Add(widget.NewSeparator())
 		loginBtn := uicommon.NewDiscordBlurpleButton(
 			lang.LocalizeKey("settings.discord_login", "Sign in with Discord"),
 			func() {
@@ -447,7 +420,7 @@ func (y *YouBar) showMiniProfilePopup() {
 				uicommon.StartDiscordAccountLinking(y.state, y.Refresh)
 			},
 		)
-		body.Add(loginBtn)
+		addSection(loginBtn)
 	}
 
 	minSizer := canvas.NewRectangle(color.Transparent)

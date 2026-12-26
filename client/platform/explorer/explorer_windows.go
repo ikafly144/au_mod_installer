@@ -29,6 +29,8 @@ var (
 	procILCreateFromPathW          = modShell32.NewProc("ILCreateFromPathW")
 	procILFree                     = modShell32.NewProc("ILFree")
 	procSHOpenFolderAndSelectItems = modShell32.NewProc("SHOpenFolderAndSelectItems")
+	modUser32                      = windows.NewLazySystemDLL("user32.dll")
+	procGetWindowThreadProcessId   = modUser32.NewProc("GetWindowThreadProcessId")
 
 	errCOMChangedMode = errors.New("COM apartment already initialized in a different mode")
 )
@@ -66,6 +68,46 @@ func runOnSTAThread(fn func() error) error {
 	return lastErr
 }
 
+func windowThreadID(hwnd uintptr) uint32 {
+	if hwnd == 0 {
+		return 0
+	}
+	tid, _, _ := procGetWindowThreadProcessId.Call(hwnd, 0)
+	return uint32(tid)
+}
+
+func runFileDialogOnSTA(ownerHWND uintptr, fn func(resolvedOwner uintptr) error) error {
+	if ownerHWND != 0 {
+		runtime.LockOSThread()
+		curTID := windows.GetCurrentThreadId()
+		ownerTID := windowThreadID(ownerHWND)
+		if shouldRunFileDialogInline(ownerHWND, curTID, ownerTID) {
+			hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|coinitDisableOLE1DDE)
+			switch uint32(hr) {
+			case comSOK, comSFalse:
+				defer runtime.UnlockOSThread()
+				defer func() {
+					_, _, _ = procCoUninitialize.Call()
+				}()
+				return fn(ownerHWND)
+			case comRPCChangedMode:
+				// Avoid deadlocking the MTA caller thread by running ownerless on a fresh STA thread.
+				runtime.UnlockOSThread()
+				return runOnSTAThread(func() error {
+					return fn(0)
+				})
+			default:
+				runtime.UnlockOSThread()
+				return fmt.Errorf("CoInitializeEx failed: 0x%08x", uint32(hr))
+			}
+		}
+		runtime.UnlockOSThread()
+	}
+	return runOnSTAThread(func() error {
+		return fn(ownerHWND)
+	})
+}
+
 // OpenFile opens the native Windows file picker dialog.
 func OpenFile(ownerHWND uintptr, title, fileType, ext string) (string, error) {
 	buf := make([]uint16, w32.MAX_PATH)
@@ -85,8 +127,13 @@ func OpenFile(ownerHWND uintptr, title, fileType, ext string) (string, error) {
 	ofn.StructSize = uint32(unsafe.Sizeof(*ofn))
 
 	var ok bool
-	err = runOnSTAThread(func() error {
+	var extErr uint
+	err = runFileDialogOnSTA(ownerHWND, func(resolvedOwner uintptr) error {
+		ofn.Owner = w32.HWND(resolvedOwner)
 		ok = w32.GetOpenFileName(ofn)
+		if !ok {
+			extErr = w32.CommDlgExtendedError()
+		}
 		return nil
 	})
 	runtime.KeepAlive(buf)
@@ -97,6 +144,9 @@ func OpenFile(ownerHWND uintptr, title, fileType, ext string) (string, error) {
 		return "", fmt.Errorf("failed to initialize file picker dialog: %w", err)
 	}
 	if !ok {
+		if extErr != 0 {
+			return "", fmt.Errorf("file picker dialog failed: 0x%04x", extErr)
+		}
 		return "", errors.New("file selection cancelled")
 	}
 	return utf16BufferToString(buf), nil
@@ -110,7 +160,7 @@ func SaveFile(ownerHWND uintptr, title, fileType, ext, defaultFileName string) (
 		if convErr != nil {
 			return "", fmt.Errorf("failed to encode default filename: %w", convErr)
 		}
-		copy(buf, nameUTF16)
+		copyUTF16Buffer(buf, nameUTF16)
 	}
 	filterSlice := buildDialogFilterUTF16(fileType, ext)
 	titlePtr, err := syscall.UTF16PtrFromString(title)
@@ -128,8 +178,13 @@ func SaveFile(ownerHWND uintptr, title, fileType, ext, defaultFileName string) (
 	ofn.StructSize = uint32(unsafe.Sizeof(*ofn))
 
 	var ok bool
-	err = runOnSTAThread(func() error {
+	var extErr uint
+	err = runFileDialogOnSTA(ownerHWND, func(resolvedOwner uintptr) error {
+		ofn.Owner = w32.HWND(resolvedOwner)
 		ok = w32.GetSaveFileName(ofn)
+		if !ok {
+			extErr = w32.CommDlgExtendedError()
+		}
 		return nil
 	})
 	runtime.KeepAlive(buf)
@@ -140,6 +195,9 @@ func SaveFile(ownerHWND uintptr, title, fileType, ext, defaultFileName string) (
 		return "", fmt.Errorf("failed to initialize save file dialog: %w", err)
 	}
 	if !ok {
+		if extErr != 0 {
+			return "", fmt.Errorf("save file dialog failed: 0x%04x", extErr)
+		}
 		return "", errors.New("file save cancelled")
 	}
 	return utf16BufferToString(buf), nil
