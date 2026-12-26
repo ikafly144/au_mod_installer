@@ -8,16 +8,21 @@ import (
 
 // AdminMod represents a Mod record returned by Admin Plane endpoints.
 type AdminMod struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	Description     string    `json:"description"`
-	Author          string    `json:"author"`
-	ThumbnailURI    *string   `json:"thumbnail_uri,omitempty"`
-	LatestVersionID string    `json:"latest_version,omitempty"`
-	Status          string    `json:"status"`
-	SourceRepo      *string   `json:"source_repo,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID                    string     `json:"id"`
+	Name                  string     `json:"name"`
+	Description           string     `json:"description"`
+	Author                string     `json:"author"`
+	ThumbnailURI          *string    `json:"thumbnail_uri,omitempty"`
+	LatestVersionID       string     `json:"latest_version,omitempty"`
+	Status                string     `json:"status"`
+	SourceRepo            *string    `json:"source_repo,omitempty"`
+	AllowedOIDCRefPattern *string    `json:"allowed_oidc_ref_pattern,omitempty"`
+	ApprovedAt            *time.Time `json:"approved_at,omitempty"`
+	ApprovedByAccountID   *string    `json:"approved_by_account_id,omitempty"`
+	SuspendedAt           *time.Time `json:"suspended_at,omitempty"`
+	SuspendedReason       *string    `json:"suspended_reason,omitempty"`
+	CreatedAt             time.Time  `json:"created_at"`
+	UpdatedAt             time.Time  `json:"updated_at"`
 }
 
 // AdminModListResponse is returned by GET /v2/admin/mods.
@@ -47,6 +52,17 @@ type AdminUpdateModRequest struct {
 	ClearLatestVersion bool    `json:"clear_latest_version,omitempty"`
 	SourceRepo         *string `json:"source_repo,omitzero"`
 	ClearSourceRepo    bool    `json:"clear_source_repo,omitempty"`
+}
+
+// AdminApproveModRequest is optionally accepted by POST /v2/admin/mods/:mod_id/approve.
+type AdminApproveModRequest struct {
+	SourceRepo            *string `json:"source_repo,omitempty"`
+	AllowedOIDCRefPattern *string `json:"allowed_oidc_ref_pattern,omitempty"`
+}
+
+// AdminSuspendModRequest is optionally accepted by POST /v2/admin/mods/:mod_id/suspend.
+type AdminSuspendModRequest struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 // AdminModVersionFileInput describes an external Mod file to verify server-side.

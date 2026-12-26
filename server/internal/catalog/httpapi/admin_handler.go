@@ -1,7 +1,10 @@
 package httpapi
 
 import (
+	"bytes"
+	"encoding/json/v2"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -36,16 +39,21 @@ func toAdminMod(m model.ModDetails) rest.AdminMod {
 		status = model.StatusPublished
 	}
 	return rest.AdminMod{
-		ID:              m.ID,
-		Name:            m.Name,
-		Description:     m.Description,
-		Author:          m.Author,
-		ThumbnailURI:    m.ThumbnailURI,
-		LatestVersionID: m.LatestVersionExternal,
-		Status:          status,
-		SourceRepo:      m.SourceRepo,
-		CreatedAt:       m.CreatedAt,
-		UpdatedAt:       m.UpdatedAt,
+		ID:                    m.ID,
+		Name:                  m.Name,
+		Description:           m.Description,
+		Author:                m.Author,
+		ThumbnailURI:          m.ThumbnailURI,
+		LatestVersionID:       m.LatestVersionExternal,
+		Status:                status,
+		SourceRepo:            m.SourceRepo,
+		AllowedOIDCRefPattern: m.AllowedOIDCRefPattern,
+		ApprovedAt:            m.ApprovedAt,
+		ApprovedByAccountID:   m.ApprovedByAccountID,
+		SuspendedAt:           m.SuspendedAt,
+		SuspendedReason:       m.SuspendedReason,
+		CreatedAt:             m.CreatedAt,
+		UpdatedAt:             m.UpdatedAt,
 	}
 }
 
@@ -336,6 +344,58 @@ func verifyAndBuildVersionFiles(
 	return verFiles, true
 }
 
+func readOptionalJSON(ctx *gin.Context, maxBytes int64, dst any) bool {
+	if ctx.Request.Body == nil {
+		return true
+	}
+	raw, err := io.ReadAll(io.LimitReader(ctx.Request.Body, maxBytes+1))
+	if err != nil {
+		httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "failed to read request body")
+		return false
+	}
+	if int64(len(raw)) > maxBytes {
+		httputil.WriteError(ctx, http.StatusRequestEntityTooLarge, rest.ErrorCodeInvalidRequest, "request body too large")
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if err := json.Unmarshal(trimmed, dst); err != nil {
+		httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid json body")
+		return false
+	}
+	return true
+}
+
+func readModRepoFilter(req *rest.AdminApproveModRequest, updates map[string]any, diff map[string]any) error {
+	if req.SourceRepo != nil {
+		trimmed := strings.TrimSpace(*req.SourceRepo)
+		if trimmed == "" {
+			updates["source_repo"] = nil
+			diff["source_repo"] = nil
+		} else {
+			norm, valid := auth.NormalizeSourceRepo(trimmed)
+			if !valid {
+				return errors.New("invalid source_repo")
+			}
+			updates["source_repo"] = norm
+			diff["source_repo"] = norm
+		}
+	}
+	if req.AllowedOIDCRefPattern != nil {
+		trimmed := strings.TrimSpace(*req.AllowedOIDCRefPattern)
+		if trimmed == "" {
+			updates["allowed_oidc_ref_pattern"] = nil
+			diff["allowed_oidc_ref_pattern"] = nil
+		} else {
+			updates["allowed_oidc_ref_pattern"] = trimmed
+			diff["allowed_oidc_ref_pattern"] = trimmed
+		}
+	}
+	return nil
+}
+
 func isValidTargetPlatform(tp restmodel.TargetPlatform) bool {
 	switch tp {
 	case "", restmodel.TargetPlatformAny, restmodel.TargetPlatformX64, restmodel.TargetPlatformX86, restmodel.TargetPlatformAArch64:
@@ -564,6 +624,74 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *catalog.Service, verifier 
 			return
 		}
 		ctx.Status(http.StatusNoContent)
+	})
+
+	admin.POST("/mods/:mod_id/approve", authhttp.RequireScope("mods:write"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		p, ok := checkModScope(ctx, modID)
+		if !ok {
+			return
+		}
+		var req rest.AdminApproveModRequest
+		if !readOptionalJSON(ctx, maxAdminJSONBytes, &req) {
+			return
+		}
+		now := time.Now().UTC()
+		updates := map[string]any{
+			"status":                 model.StatusPublished,
+			"approved_at":            now,
+			"approved_by_account_id": p.AccountID,
+			"suspended_at":           nil,
+			"suspended_reason":       nil,
+		}
+		diff := map[string]any{
+			"status": model.StatusPublished,
+		}
+		if err := readModRepoFilter(&req, updates, diff); err != nil {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, err.Error())
+			return
+		}
+		auditEntry := newAuditEntry(ctx, p, ipHashSalt, "mod.approve", "mod", modID, diff)
+		mod, err := svc.UpdateModAdmin(ctx.Request.Context(), modID, updates, nil, false, auditEntry)
+		if err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to approve mod")
+			return
+		}
+		ctx.JSON(http.StatusOK, toAdminMod(*mod))
+	})
+
+	admin.POST("/mods/:mod_id/suspend", authhttp.RequireScope("mods:write"), func(ctx *gin.Context) {
+		modID := ctx.Param("mod_id")
+		p, ok := checkModScope(ctx, modID)
+		if !ok {
+			return
+		}
+		var req rest.AdminSuspendModRequest
+		if !readOptionalJSON(ctx, maxAdminJSONBytes, &req) {
+			return
+		}
+		now := time.Now().UTC()
+		reason := strings.TrimSpace(req.Reason)
+		var reasonVal any
+		if reason != "" {
+			reasonVal = reason
+		}
+		updates := map[string]any{
+			"status":           model.StatusSuspended,
+			"suspended_at":     now,
+			"suspended_reason": reasonVal,
+		}
+		diff := map[string]any{
+			"status": model.StatusSuspended,
+			"reason": reason,
+		}
+		auditEntry := newAuditEntry(ctx, p, ipHashSalt, "mod.suspend", "mod", modID, diff)
+		mod, err := svc.UpdateModAdmin(ctx.Request.Context(), modID, updates, nil, false, auditEntry)
+		if err != nil {
+			writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to suspend mod")
+			return
+		}
+		ctx.JSON(http.StatusOK, toAdminMod(*mod))
 	})
 
 	admin.GET("/mods/:mod_id/versions", authhttp.RequireScope("mods:read"), func(ctx *gin.Context) {

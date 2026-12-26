@@ -283,6 +283,22 @@ func (c *apiClient) deleteMod(ctx context.Context, modID string) error {
 	return c.do(ctx, http.MethodDelete, "/mods/"+url.PathEscape(modID), nil, nil, nil)
 }
 
+func (c *apiClient) approveMod(ctx context.Context, modID string, req rest.AdminApproveModRequest) (*rest.AdminMod, error) {
+	var out rest.AdminMod
+	if err := c.do(ctx, http.MethodPost, "/mods/"+url.PathEscape(modID)+"/approve", nil, req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *apiClient) suspendMod(ctx context.Context, modID string, req rest.AdminSuspendModRequest) (*rest.AdminMod, error) {
+	var out rest.AdminMod
+	if err := c.do(ctx, http.MethodPost, "/mods/"+url.PathEscape(modID)+"/suspend", nil, req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // --- Versions ---
 
 func (c *apiClient) listVersions(ctx context.Context, modID string) (*rest.AdminModVersionListResponse, error) {

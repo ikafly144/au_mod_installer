@@ -70,6 +70,10 @@ func TestCLI_ModVersionFlagAPIKeyAuditCommands(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/admin/mods":
 			w.WriteHeader(http.StatusCreated)
 			_ = json.MarshalWrite(w, rest.AdminMod{ID: "mod-1", Name: "Mod One", Author: "Alice", Status: "published", CreatedAt: now, UpdatedAt: now})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/admin/mods/mod-1/approve":
+			_ = json.MarshalWrite(w, rest.AdminMod{ID: "mod-1", Name: "Mod One", Author: "Alice", Status: "published", CreatedAt: now, UpdatedAt: now})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/admin/mods/mod-1/suspend":
+			_ = json.MarshalWrite(w, rest.AdminMod{ID: "mod-1", Name: "Mod One", Author: "Alice", Status: "suspended", CreatedAt: now, UpdatedAt: now})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/admin/mods/mod-1/versions":
 			w.WriteHeader(http.StatusCreated)
 			_ = json.MarshalWrite(w, rest.AdminModVersion{ID: "v-1", VersionID: "1.0.0", ModID: "mod-1", Status: "published", CreatedAt: now, UpdatedAt: now})
@@ -106,6 +110,8 @@ func TestCLI_ModVersionFlagAPIKeyAuditCommands(t *testing.T) {
 	}
 
 	run("mod", "add", "--id", "mod-1", "--name", "Mod One", "--author", "Alice")
+	run("mod", "approve", "--source-repo", "owner/mod-1", "--ref-pattern", "refs/tags/v*", "mod-1")
+	run("mod", "suspend", "--reason", "review", "mod-1")
 	run("version", "add", "--mod-id", "mod-1", "--version-id", "1.0.0", "--set-latest", "--file", "https://github.com/org/repo/releases/download/v1/mod.zip")
 	run("version", "yank", "mod-1", "1.0.0")
 
@@ -129,6 +135,8 @@ func TestCLI_ModVersionFlagAPIKeyAuditCommands(t *testing.T) {
 
 	assert.Equal(t, "Bearer mus_pat_secret", seenAuth)
 	assert.Contains(t, seenPaths, "POST /api/v2/admin/mods")
+	assert.Contains(t, seenPaths, "POST /api/v2/admin/mods/mod-1/approve")
+	assert.Contains(t, seenPaths, "POST /api/v2/admin/mods/mod-1/suspend")
 	assert.Contains(t, seenPaths, "POST /api/v2/admin/mods/mod-1/versions")
 	assert.Contains(t, seenPaths, "POST /api/v2/admin/mods/mod-1/versions/1.0.0/yank")
 	assert.Contains(t, seenPaths, "PUT /api/v2/admin/flags/test.flag")

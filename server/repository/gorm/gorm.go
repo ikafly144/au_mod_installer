@@ -94,6 +94,7 @@ func (r *GormRepository) GetModIds(after string, limit int) ([]string, string, e
 	var next string
 
 	query := r.db.Model(&model.ModDetails{}).
+		Where("status = ? OR status = ''", model.StatusPublished).
 		Order("created_at DESC").
 		Order("id DESC")
 
