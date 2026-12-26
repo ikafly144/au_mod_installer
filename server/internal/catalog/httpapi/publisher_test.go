@@ -239,4 +239,109 @@ func TestPublisherRoutes_SecurityRejections(t *testing.T) {
 		}},
 	})
 	assert.Equal(t, http.StatusBadRequest, wCross.Code, wCross.Body.String())
+
+	// Hosts where repository ownership cannot be verified -> 400
+	for _, u := range []string{
+		"https://gist.githubusercontent.com/attacker/123/raw/evil.dll",
+		"https://objects.githubusercontent.com/github-production-release-asset/123",
+	} {
+		wHost := postJSON(r, "/v2/publisher/mods/m-ok/versions", "ok", rest.AdminCreateModVersionRequest{
+			VersionID: "v1.0.0",
+			Files: []rest.AdminModVersionFileInput{{
+				Filename:    "evil.dll",
+				ContentType: restmodel.ContentTypePluginDll,
+				Downloads:   []string{u},
+			}},
+		})
+		assert.Equal(t, http.StatusBadRequest, wHost.Code, "url=%s body=%s", u, wHost.Body.String())
+	}
+}
+
+func TestPublisherRoutes_YankMatchesExternalVersionIDOnly(t *testing.T) {
+	sourceRepo := "owner/repo"
+	oidc := &fakeOIDCVerifier{
+		claims: &auth.OIDCClaims{
+			Repository: "owner/repo",
+			Ref:        "refs/tags/v1.0.0",
+		},
+	}
+	r, repo, _ := newTestPublisherRouter(t, oidc)
+	_, err := repo.CreateMod(&model.ModDetails{
+		ID:         "m-yank",
+		Name:       "Yank",
+		Author:     "A",
+		Status:     model.StatusPublished,
+		SourceRepo: &sourceRepo,
+	})
+	require.NoError(t, err)
+
+	// First version has internal ID "internal-id-1" and external VersionID "v1.0.0".
+	_, err = repo.CreateModVersion("m-yank", &model.ModVersionDetails{
+		ID:        "internal-id-1",
+		VersionID: "v1.0.0",
+	})
+	require.NoError(t, err)
+	// Second version intentionally sets external VersionID equal to the first version's internal ID.
+	_, err = repo.CreateModVersion("m-yank", &model.ModVersionDetails{
+		ID:        "internal-id-2",
+		VersionID: "internal-id-1",
+	})
+	require.NoError(t, err)
+
+	// Yanking "internal-id-1" must yank ONLY the version whose external VersionID == "internal-id-1".
+	w := postJSON(r, "/v2/publisher/mods/m-yank/versions/internal-id-1/yank", "ok", nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	v1, err := repo.GetModVersionDetails("m-yank", "v1.0.0")
+	require.NoError(t, err)
+	v2, err := repo.GetModVersionDetails("m-yank", "internal-id-1")
+	require.NoError(t, err)
+	assert.Equal(t, model.StatusPublished, v1.Status)
+	assert.Equal(t, model.StatusYanked, v2.Status)
+
+	// Publisher yank by internal ID (when no external version_id matches) must return 404.
+	assert.Equal(t, http.StatusNotFound, postJSON(r, "/v2/publisher/mods/m-yank/versions/internal-id-2/yank", "ok", nil).Code)
+}
+
+func TestPublisherRoutes_ReauthorizesInsideTransaction(t *testing.T) {
+	sourceRepo := "owner/repo"
+	oidc := &fakeOIDCVerifier{
+		claims: &auth.OIDCClaims{
+			Repository: "owner/repo",
+			Ref:        "refs/tags/v1.0.0",
+		},
+	}
+	r, repo, _ := newTestPublisherRouter(t, oidc)
+	_, err := repo.CreateMod(&model.ModDetails{
+		ID:         "m-race",
+		Name:       "Race",
+		Author:     "A",
+		Status:     model.StatusPublished,
+		SourceRepo: &sourceRepo,
+	})
+	require.NoError(t, err)
+
+	// Simulate source_repo being changed right inside the write authorization window.
+	other := "new-owner/new-repo"
+	require.NoError(t, repo.UpdateModFields("m-race", map[string]any{"source_repo": other}))
+	w := postJSON(r, "/v2/publisher/mods/m-race/versions", "ok", rest.AdminCreateModVersionRequest{
+		VersionID: "v1.0.0",
+	})
+	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+
+	// Also verify CreateModVersionAuthorized rejects directly when called after status flip.
+	cat := catalog.NewService(repo)
+	_, err = cat.CreateModVersionAuthorized(
+		context.Background(),
+		"m-race",
+		&model.ModVersionDetails{ID: "ver-race", VersionID: "v2.0.0"},
+		false,
+		nil,
+		func(mod *model.ModDetails) error {
+			_, authErr := checkPublisherModAuth(mod, "owner/repo", "refs/tags/v2.0.0")
+			return authErr
+		},
+	)
+	var forbErr publisherForbiddenError
+	assert.ErrorAs(t, err, &forbErr)
 }

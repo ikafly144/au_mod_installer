@@ -229,11 +229,21 @@ func (m *MemoryRepository) CreateModVersionWithLatest(modID string, details *mod
 }
 
 func (m *MemoryRepository) CreateModVersionAudited(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry) (string, error) {
+	return m.CreateModVersionAuthorized(ctx, modID, details, setLatest, auditEntry, nil)
+}
+
+func (m *MemoryRepository) CreateModVersionAuthorized(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry, authorizeFn func(*model.ModDetails) error) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	mod, ok := m.mods[modID]
 	if !ok {
 		return "", repository.ErrNotFound
+	}
+	if authorizeFn != nil {
+		cpMod := cloneMod(mod)
+		if err := authorizeFn(&cpMod); err != nil {
+			return "", err
+		}
 	}
 	vers := m.versions[modID]
 	if vers == nil {
@@ -308,10 +318,23 @@ func (m *MemoryRepository) GetModVersionsAdmin(modID string) ([]model.ModVersion
 	return m.sortedVersionsLocked(modID), nil
 }
 
-func (m *MemoryRepository) findVersionLocked(modID, versionID string) (model.ModVersionDetails, bool) {
+func (m *MemoryRepository) findVersionByExternalLocked(modID, versionID string) (model.ModVersionDetails, bool) {
 	vers := m.versions[modID]
 	for _, v := range vers {
-		if v.VersionID == versionID || v.ID == versionID {
+		if v.VersionID == versionID {
+			return v, true
+		}
+	}
+	return model.ModVersionDetails{}, false
+}
+
+func (m *MemoryRepository) findVersionLocked(modID, versionID string) (model.ModVersionDetails, bool) {
+	if v, ok := m.findVersionByExternalLocked(modID, versionID); ok {
+		return v, true
+	}
+	vers := m.versions[modID]
+	for _, v := range vers {
+		if v.ID == versionID {
 			return v, true
 		}
 	}
@@ -565,13 +588,30 @@ func (m *MemoryRepository) YankModVersion(modID, versionID string, now time.Time
 }
 
 func (m *MemoryRepository) YankModVersionAudited(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry) (*model.ModVersionDetails, error) {
+	return m.YankModVersionAuthorized(ctx, modID, versionID, now, auditEntry, nil)
+}
+
+func (m *MemoryRepository) YankModVersionAuthorized(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry, authorizeFn func(*model.ModDetails) error) (*model.ModVersionDetails, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.mods[modID]; !ok {
+	mod, ok := m.mods[modID]
+	if !ok {
 		return nil, repository.ErrNotFound
 	}
-	v, ok := m.findVersionLocked(modID, versionID)
-	if !ok {
+	if authorizeFn != nil {
+		cpMod := cloneMod(mod)
+		if err := authorizeFn(&cpMod); err != nil {
+			return nil, err
+		}
+	}
+	var v model.ModVersionDetails
+	var found bool
+	if authorizeFn != nil {
+		v, found = m.findVersionByExternalLocked(modID, versionID)
+	} else {
+		v, found = m.findVersionLocked(modID, versionID)
+	}
+	if !found {
 		return nil, repository.ErrNotFound
 	}
 	if err := m.recordAuditLocked(ctx, auditEntry); err != nil {

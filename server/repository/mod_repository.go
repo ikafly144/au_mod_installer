@@ -21,6 +21,7 @@ type ModRepository interface {
 	CreateModVersion(modID string, details *model.ModVersionDetails) (string, error)
 	CreateModVersionWithLatest(modID string, details *model.ModVersionDetails, setLatest bool) (string, error)
 	CreateModVersionAudited(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry) (string, error)
+	CreateModVersionAuthorized(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry, authorizeFn func(*model.ModDetails) error) (string, error)
 
 	GetModIds(next string, limit int) (ids []string, nextID string, err error)
 	ListMods(after string, limit int) (mods []model.ModDetails, nextID string, err error)
@@ -37,6 +38,7 @@ type ModRepository interface {
 	UpdateModVersionAdmin(ctx context.Context, modID, versionID string, updates map[string]any, setLatest, clearLatest bool, auditEntry *audit.Entry) (*model.ModVersionDetails, error)
 	YankModVersion(modID, versionID string, now time.Time) (*model.ModVersionDetails, error)
 	YankModVersionAudited(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry) (*model.ModVersionDetails, error)
+	YankModVersionAuthorized(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry, authorizeFn func(*model.ModDetails) error) (*model.ModVersionDetails, error)
 
 	DeleteMod(modID string) error
 	DeleteModAudited(ctx context.Context, modID string, auditEntry *audit.Entry) error

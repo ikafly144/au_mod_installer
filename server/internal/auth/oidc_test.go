@@ -227,6 +227,93 @@ func TestGitHubOIDCVerifier_RejectsInvalidTokens(t *testing.T) {
 	assert.ErrorIs(t, err, ErrOIDCInvalidToken)
 }
 
+func TestGitHubOIDCVerifier_FailureThrottlingAndMaxStale(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	var failUpstream atomic.Bool
+	var fetches atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failUpstream.Load() {
+			fetches.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.MarshalWrite(w, oidcDiscoveryDoc{
+				Issuer:  srv.URL,
+				JWKSURI: srv.URL + "/.well-known/jwks",
+			})
+		case "/.well-known/jwks":
+			fetches.Add(1)
+			_ = json.MarshalWrite(w, jwkDocument{Keys: []jwkKey{rsaToJWK(t, "rsa-1", &rsaKey.PublicKey)}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var clockMu sync.Mutex
+	now := time.Now().UTC()
+	verifier := NewGitHubOIDCVerifier(GitHubOIDCConfig{
+		Issuer:             srv.URL,
+		Audience:           "mod-of-us-publisher",
+		CacheTTL:           2 * time.Minute,
+		MinRefreshInterval: time.Minute,
+		MaxStale:           3 * time.Minute,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+	})
+
+	tok := signOIDCToken(t, jwt.SigningMethodRS256, rsaKey, "rsa-1", OIDCClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    srv.URL,
+			Audience:  jwt.ClaimStrings{"mod-of-us-publisher"},
+			IssuedAt:  jwt.NewNumericDate(now.Add(-time.Minute)),
+			ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+		},
+		Repository: "owner/repo",
+		Ref:        "refs/tags/v1.0.0",
+	})
+
+	// Initial fetch succeeds
+	_, err = verifier.Verify(context.Background(), tok)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), fetches.Load())
+
+	// Expire cache (2m) and fail upstream: within MaxStale (3m), stale key still succeeds
+	failUpstream.Store(true)
+	clockMu.Lock()
+	now = now.Add(3 * time.Minute)
+	clockMu.Unlock()
+	_, err = verifier.Verify(context.Background(), tok)
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), fetches.Load())
+
+	// Second call within MinRefreshInterval does NOT hit upstream again
+	_, err = verifier.Verify(context.Background(), tok)
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), fetches.Load())
+
+	// Advance past CacheTTL + MaxStale (2m + 3m = 5m): stale key must be rejected
+	clockMu.Lock()
+	now = now.Add(3 * time.Minute) // total +6m
+	clockMu.Unlock()
+	_, err = verifier.Verify(context.Background(), tok)
+	assert.ErrorIs(t, err, ErrOIDCJWKSFetchFail)
+	assert.Equal(t, int32(3), fetches.Load())
+
+	// Immediately retrying must remain throttled by MinRefreshInterval
+	_, err = verifier.Verify(context.Background(), tok)
+	assert.ErrorIs(t, err, ErrOIDCJWKSFetchFail)
+	assert.Equal(t, int32(3), fetches.Load())
+}
+
 func TestNormalizeSourceRepo(t *testing.T) {
 	cases := []struct {
 		in   string

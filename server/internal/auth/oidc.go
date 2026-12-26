@@ -28,6 +28,7 @@ const (
 	defaultOIDCHTTPTimeout  = 10 * time.Second
 	defaultOIDCCacheTTL     = time.Hour
 	defaultOIDCMinRefresh   = time.Minute
+	defaultOIDCMaxStale     = 5 * time.Minute
 	maxOIDCResponseBytes    = 1 << 20 // 1 MiB
 	defaultOIDCRefPattern   = "refs/tags/*"
 )
@@ -67,6 +68,7 @@ type GitHubOIDCConfig struct {
 	HTTPClient         *http.Client
 	CacheTTL           time.Duration
 	MinRefreshInterval time.Duration
+	MaxStale           time.Duration
 	Now                func() time.Time
 }
 
@@ -78,13 +80,15 @@ type GitHubOIDCVerifier struct {
 	httpClient *http.Client
 	cacheTTL   time.Duration
 	minRefresh time.Duration
+	maxStale   time.Duration
 	now        func() time.Time
 
-	mu        sync.RWMutex
-	keys      map[string]crypto.PublicKey
-	lastFetch time.Time
-	expiresAt time.Time
-	refreshMu sync.Mutex
+	mu          sync.RWMutex
+	keys        map[string]crypto.PublicKey
+	lastFetch   time.Time
+	lastAttempt time.Time
+	expiresAt   time.Time
+	refreshMu   sync.Mutex
 }
 
 // NewGitHubOIDCVerifier constructs a GitHubOIDCVerifier.
@@ -105,6 +109,12 @@ func NewGitHubOIDCVerifier(cfg GitHubOIDCConfig) *GitHubOIDCVerifier {
 		minRefresh = 0
 	} else if minRefresh == 0 {
 		minRefresh = defaultOIDCMinRefresh
+	}
+	maxStale := cfg.MaxStale
+	if maxStale < 0 {
+		maxStale = 0
+	} else if maxStale == 0 {
+		maxStale = defaultOIDCMaxStale
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -134,6 +144,7 @@ func NewGitHubOIDCVerifier(cfg GitHubOIDCConfig) *GitHubOIDCVerifier {
 		httpClient: httpClient,
 		cacheTTL:   cacheTTL,
 		minRefresh: minRefresh,
+		maxStale:   maxStale,
 		now:        nowFn,
 		keys:       make(map[string]crypto.PublicKey),
 	}
@@ -268,16 +279,18 @@ func (v *GitHubOIDCVerifier) fetchJWKS(ctx context.Context) error {
 	defer v.refreshMu.Unlock()
 
 	now := v.now()
-	v.mu.RLock()
+	v.mu.Lock()
 	stillFresh := len(v.keys) > 0 && now.Before(v.expiresAt)
-	tooSoon := !v.lastFetch.IsZero() && now.Sub(v.lastFetch) < v.minRefresh
-	v.mu.RUnlock()
-	if stillFresh && tooSoon {
-		return nil
-	}
+	tooSoon := !v.lastAttempt.IsZero() && now.Sub(v.lastAttempt) < v.minRefresh
 	if tooSoon {
-		return nil
+		v.mu.Unlock()
+		if stillFresh {
+			return nil
+		}
+		return fmt.Errorf("%w: refresh throttled", ErrOIDCJWKSFetchFail)
 	}
+	v.lastAttempt = now
+	v.mu.Unlock()
 
 	var disc oidcDiscoveryDoc
 	if err := v.getJSON(ctx, v.issuer+"/.well-known/openid-configuration", &disc); err != nil {
@@ -323,23 +336,28 @@ func (v *GitHubOIDCVerifier) lookupKey(ctx context.Context, kid string) (crypto.
 	now := v.now()
 	v.mu.RLock()
 	key, found := v.keys[kid]
-	expired := len(v.keys) == 0 || !now.Before(v.expiresAt)
+	expiresAt := v.expiresAt
+	expired := len(v.keys) == 0 || !now.Before(expiresAt)
 	v.mu.RUnlock()
 
 	if found && !expired {
 		return key, nil
 	}
 	if err := v.fetchJWKS(ctx); err != nil {
-		if found {
+		if found && v.now().Before(expiresAt.Add(v.maxStale)) {
 			return key, nil
 		}
 		return nil, err
 	}
 	v.mu.RLock()
 	key, found = v.keys[kid]
+	expiresAt = v.expiresAt
 	v.mu.RUnlock()
 	if !found {
 		return nil, fmt.Errorf("%w: unknown key id %q", ErrOIDCInvalidToken, kid)
+	}
+	if !v.now().Before(expiresAt.Add(v.maxStale)) {
+		return nil, fmt.Errorf("%w: cached jwks expired", ErrOIDCJWKSFetchFail)
 	}
 	return key, nil
 }

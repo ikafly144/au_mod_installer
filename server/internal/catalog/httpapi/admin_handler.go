@@ -238,11 +238,12 @@ func validatePublisherDownloadRepo(rawURL, repoConstraint string) error {
 		return catalog.ErrInvalidURL
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "github.com" || host == "raw.githubusercontent.com" {
-		prefix := "/" + strings.ToLower(repoConstraint) + "/"
-		if !strings.HasPrefix(strings.ToLower(u.EscapedPath()), prefix) {
-			return errors.New("github download url must belong to the mod's source_repo")
-		}
+	if host != "github.com" && host != "raw.githubusercontent.com" {
+		return errors.New("publisher download url must be hosted on github.com or raw.githubusercontent.com under source_repo")
+	}
+	prefix := "/" + strings.ToLower(repoConstraint) + "/"
+	if !strings.HasPrefix(strings.ToLower(u.EscapedPath()), prefix) {
+		return errors.New("github download url must belong to the mod's source_repo")
 	}
 	return nil
 }

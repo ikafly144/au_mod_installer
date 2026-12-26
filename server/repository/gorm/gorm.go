@@ -190,10 +190,19 @@ func (r *GormRepository) CreateModVersionWithLatest(modID string, details *model
 }
 
 func (r *GormRepository) CreateModVersionAudited(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry) (string, error) {
+	return r.CreateModVersionAuthorized(ctx, modID, details, setLatest, auditEntry, nil)
+}
+
+func (r *GormRepository) CreateModVersionAuthorized(ctx context.Context, modID string, details *model.ModVersionDetails, setLatest bool, auditEntry *audit.Entry, authorizeFn func(*model.ModDetails) error) (string, error) {
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existingMod model.ModDetails
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&existingMod, "id = ?", modID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&existingMod, "id = ?", modID).Error; err != nil {
 			return mapGormError(err)
+		}
+		if authorizeFn != nil {
+			if err := authorizeFn(&existingMod); err != nil {
+				return err
+			}
 		}
 		details.ModID = modID
 		if details.Status == "" {
@@ -390,16 +399,30 @@ func (r *GormRepository) YankModVersion(modID, versionID string, now time.Time) 
 }
 
 func (r *GormRepository) YankModVersionAudited(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry) (*model.ModVersionDetails, error) {
+	return r.YankModVersionAuthorized(ctx, modID, versionID, now, auditEntry, nil)
+}
+
+func (r *GormRepository) YankModVersionAuthorized(ctx context.Context, modID, versionID string, now time.Time, auditEntry *audit.Entry, authorizeFn func(*model.ModDetails) error) (*model.ModVersionDetails, error) {
 	var yanked model.ModVersionDetails
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Lock mod_details first to serialize concurrent yanks and set_latest updates for the same mod.
 		var mod model.ModDetails
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "latest_version_id").First(&mod, "id = ?", modID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&mod, "id = ?", modID).Error; err != nil {
 			return mapGormError(err)
 		}
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Files").
-			First(&yanked, "mod_id = ? AND (version_id = ? OR id = ?)", modID, versionID, versionID).Error; err != nil {
-			return mapGormError(err)
+		if authorizeFn != nil {
+			if err := authorizeFn(&mod); err != nil {
+				return err
+			}
+		}
+		lookupErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Files").
+			First(&yanked, "mod_id = ? AND version_id = ?", modID, versionID).Error
+		if errors.Is(lookupErr, gorm.ErrRecordNotFound) && authorizeFn == nil {
+			lookupErr = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Files").
+				First(&yanked, "mod_id = ? AND id = ?", modID, versionID).Error
+		}
+		if lookupErr != nil {
+			return mapGormError(lookupErr)
 		}
 		if err := tx.Model(&model.ModVersionDetails{}).
 			Where("id = ?", yanked.ID).

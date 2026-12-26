@@ -66,15 +66,55 @@ func extractBearerToken(ctx *gin.Context) (string, bool) {
 	return token, true
 }
 
-func authorizePublisherRequest(ctx *gin.Context, deps PublisherRouteDeps, modID string) (*auth.OIDCClaims, string, bool) {
+type publisherForbiddenError struct {
+	msg string
+}
+
+func (e publisherForbiddenError) Error() string { return e.msg }
+
+func checkPublisherModAuth(mod *model.ModDetails, normClaimRepo, claimRef string) (string, error) {
+	status := mod.Status
+	if status == "" {
+		status = model.StatusPublished
+	}
+	if status != model.StatusPublished {
+		return "", publisherForbiddenError{msg: "mod is not approved for publishing"}
+	}
+	if mod.SourceRepo == nil || strings.TrimSpace(*mod.SourceRepo) == "" {
+		return "", publisherForbiddenError{msg: "mod does not have a configured source_repo"}
+	}
+	normModRepo, ok := auth.NormalizeSourceRepo(*mod.SourceRepo)
+	if !ok || normModRepo != normClaimRepo {
+		return "", publisherForbiddenError{msg: "oidc repository does not match mod source_repo"}
+	}
+	refPattern := ""
+	if mod.AllowedOIDCRefPattern != nil {
+		refPattern = *mod.AllowedOIDCRefPattern
+	}
+	if !auth.MatchOIDCRef(claimRef, refPattern) {
+		return "", publisherForbiddenError{msg: "oidc ref is not permitted for this mod"}
+	}
+	return normModRepo, nil
+}
+
+func writePublisherRepoError(ctx *gin.Context, err error, notFoundMsg, conflictMsg, fallbackMsg string) {
+	var forbErr publisherForbiddenError
+	if errors.As(err, &forbErr) {
+		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, forbErr.msg)
+		return
+	}
+	writeRepoError(ctx, err, notFoundMsg, conflictMsg, fallbackMsg)
+}
+
+func authorizePublisherRequest(ctx *gin.Context, deps PublisherRouteDeps, modID string) (*auth.OIDCClaims, string, string, bool) {
 	if deps.OIDC == nil {
 		httputil.WriteError(ctx, http.StatusServiceUnavailable, "", "publisher oidc authentication is not configured")
-		return nil, "", false
+		return nil, "", "", false
 	}
 	token, ok := extractBearerToken(ctx)
 	if !ok {
 		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "missing bearer oidc token")
-		return nil, "", false
+		return nil, "", "", false
 	}
 	claims, err := deps.OIDC.Verify(ctx.Request.Context(), token)
 	if err != nil {
@@ -87,13 +127,13 @@ func authorizePublisherRequest(ctx *gin.Context, deps PublisherRouteDeps, modID 
 		default:
 			httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "invalid oidc token")
 		}
-		return nil, "", false
+		return nil, "", "", false
 	}
 
 	normClaimRepo, ok := auth.NormalizeSourceRepo(claims.Repository)
 	if !ok {
 		httputil.WriteError(ctx, http.StatusUnauthorized, rest.ErrorCodeUnauthorized, "invalid oidc repository claim")
-		return nil, "", false
+		return nil, "", "", false
 	}
 
 	if deps.Limiter != nil {
@@ -102,7 +142,7 @@ func authorizePublisherRequest(ctx *gin.Context, deps PublisherRouteDeps, modID 
 			slog.WarnContext(ctx.Request.Context(), "Publisher rate limiter failed", "error", err)
 		} else if !allowed {
 			httputil.WriteError(ctx, http.StatusTooManyRequests, rest.ErrorCodeRateLimited, "rate limit exceeded")
-			return nil, "", false
+			return nil, "", "", false
 		}
 		ipHash := httputil.HashIP(ctx.ClientIP(), deps.IPHashSalt)
 		allowedIP, err := deps.Limiter.Allow(ctx.Request.Context(), "publisher_ip", ipHash, publisherRateLimitCount, publisherRateLimitWindow)
@@ -110,45 +150,22 @@ func authorizePublisherRequest(ctx *gin.Context, deps PublisherRouteDeps, modID 
 			slog.WarnContext(ctx.Request.Context(), "Publisher IP rate limiter failed", "error", err)
 		} else if !allowedIP {
 			httputil.WriteError(ctx, http.StatusTooManyRequests, rest.ErrorCodeRateLimited, "rate limit exceeded")
-			return nil, "", false
+			return nil, "", "", false
 		}
 	}
 
 	mod, err := deps.Catalog.GetModDetails(modID)
 	if err != nil {
 		writeRepoError(ctx, err, "mod not found", "mod conflict", "failed to load mod")
-		return nil, "", false
+		return nil, "", "", false
+	}
+	normModRepo, err := checkPublisherModAuth(mod, normClaimRepo, claims.Ref)
+	if err != nil {
+		writePublisherRepoError(ctx, err, "mod not found", "mod conflict", "failed to load mod")
+		return nil, "", "", false
 	}
 
-	status := mod.Status
-	if status == "" {
-		status = model.StatusPublished
-	}
-	if status != model.StatusPublished {
-		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "mod is not approved for publishing")
-		return nil, "", false
-	}
-
-	if mod.SourceRepo == nil || strings.TrimSpace(*mod.SourceRepo) == "" {
-		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "mod does not have a configured source_repo")
-		return nil, "", false
-	}
-	normModRepo, ok := auth.NormalizeSourceRepo(*mod.SourceRepo)
-	if !ok || normModRepo != normClaimRepo {
-		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "oidc repository does not match mod source_repo")
-		return nil, "", false
-	}
-
-	refPattern := ""
-	if mod.AllowedOIDCRefPattern != nil {
-		refPattern = *mod.AllowedOIDCRefPattern
-	}
-	if !auth.MatchOIDCRef(claims.Ref, refPattern) {
-		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, "oidc ref is not permitted for this mod")
-		return nil, "", false
-	}
-
-	return claims, normModRepo, true
+	return claims, normClaimRepo, normModRepo, true
 }
 
 func newPublisherAuditEntry(ctx *gin.Context, ipHashSalt, action, targetID string, claims *auth.OIDCClaims, extra map[string]any) *audit.Entry {
@@ -181,7 +198,7 @@ func RegisterPublisherRoutes(api *gin.RouterGroup, deps PublisherRouteDeps) {
 
 	api.POST(rest.EndpointPublisherCreateModVersion.Route, func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
-		claims, normRepo, ok := authorizePublisherRequest(ctx, deps, modID)
+		claims, normClaimRepo, normRepo, ok := authorizePublisherRequest(ctx, deps, modID)
 		if !ok {
 			return
 		}
@@ -242,8 +259,12 @@ func RegisterPublisherRoutes(api *gin.RouterGroup, deps PublisherRouteDeps) {
 			"set_latest": req.SetLatest,
 			"file_count": len(ver.Files),
 		})
-		if _, err := deps.Catalog.CreateModVersionAudited(ctx.Request.Context(), modID, ver, req.SetLatest, auditEntry); err != nil {
-			writeRepoError(ctx, err, "mod not found", "version already exists", "failed to create mod version")
+		reauthorize := func(mod *model.ModDetails) error {
+			_, err := checkPublisherModAuth(mod, normClaimRepo, claims.Ref)
+			return err
+		}
+		if _, err := deps.Catalog.CreateModVersionAuthorized(ctx.Request.Context(), modID, ver, req.SetLatest, auditEntry, reauthorize); err != nil {
+			writePublisherRepoError(ctx, err, "mod not found", "version already exists", "failed to create mod version")
 			return
 		}
 		ctx.JSON(http.StatusCreated, toAdminModVersion(*ver))
@@ -252,7 +273,7 @@ func RegisterPublisherRoutes(api *gin.RouterGroup, deps PublisherRouteDeps) {
 	api.POST(rest.EndpointPublisherYankModVersion.Route, func(ctx *gin.Context) {
 		modID := ctx.Param("mod_id")
 		versionID := ctx.Param("version_id")
-		claims, _, ok := authorizePublisherRequest(ctx, deps, modID)
+		claims, normClaimRepo, _, ok := authorizePublisherRequest(ctx, deps, modID)
 		if !ok {
 			return
 		}
@@ -261,9 +282,13 @@ func RegisterPublisherRoutes(api *gin.RouterGroup, deps PublisherRouteDeps) {
 			"mod_id":     modID,
 			"version_id": versionID,
 		})
-		yanked, err := deps.Catalog.YankModVersionAudited(ctx.Request.Context(), modID, versionID, time.Now().UTC(), auditEntry)
+		reauthorize := func(mod *model.ModDetails) error {
+			_, err := checkPublisherModAuth(mod, normClaimRepo, claims.Ref)
+			return err
+		}
+		yanked, err := deps.Catalog.YankModVersionAuthorized(ctx.Request.Context(), modID, versionID, time.Now().UTC(), auditEntry, reauthorize)
 		if err != nil {
-			writeRepoError(ctx, err, "version not found", "version conflict", "failed to yank version")
+			writePublisherRepoError(ctx, err, "version not found", "version conflict", "failed to yank version")
 			return
 		}
 		ctx.JSON(http.StatusOK, toAdminModVersion(*yanked))
