@@ -128,6 +128,7 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 			public := s == publicVisibilityLabel
 			fyne.CurrentApp().Preferences().SetBool("public_party", public)
 			if l.roomLinkTray != nil && l.state != nil && l.state.Core != nil {
+				l.state.Core.SyncRoomShareVisibilityAsync()
 				l.state.Core.RefreshRichPresence()
 			}
 		}),

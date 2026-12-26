@@ -191,7 +191,7 @@ func runServer(ctx context.Context, args []string) error {
 	adminAddrFlag := fs.String("admin-addr", "", "Optional internal address for the Admin Plane API (e.g. :8181); disabled when empty")
 	metricsAddrFlag := fs.String("metrics-addr", "", "Optional internal address for /internal/ready and /internal/health (e.g. :9090)")
 	pathPrefixFlag := fs.String("path-prefix", config.DefaultPathPrefix, "Path prefix for API endpoints")
-	apiSchemasFlag := fs.String("api-schemas", DefaultAPISchemasSpec, "Comma-separated API schema mounts (e.g. v1,v2 or v1:deprecated,v2,staging:latest)")
+	apiSchemasFlag := fs.String("api-schemas", DefaultAPISchemasSpec, "Comma-separated API schema mounts (e.g. v1,v2,v3 or v1:deprecated,v2,v3,staging:latest)")
 	autoMigrateFlag := fs.Bool("auto-migrate", false, "Run embedded SQL migrations on startup")
 	basePathFlag := fs.String("base-path", "", "Deprecated: ignored; use -api-schemas / API_SCHEMAS instead")
 	if err := fs.Parse(args); err != nil {

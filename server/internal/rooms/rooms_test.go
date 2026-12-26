@@ -418,6 +418,22 @@ func TestService_GuestCreatedRoomHostHandoverHeartbeatAndShareTTL(t *testing.T) 
 	assert.True(t, hbShareSnap.Room.Share.ExpiresAt.After(origExp))
 	assert.Equal(t, now.Add(30*time.Minute), hbShareSnap.Room.Share.ExpiresAt)
 
+	// Host updates room visibility via heartbeat (public -> invite_only); invalid visibility rejected.
+	assert.Equal(t, rest.RoomVisibilityPublic, hbShareSnap.Room.Visibility)
+	hbVisSnap, err := svc.Heartbeat(ctx, "real-host", "v2.1.0", "198.51.100.2", roomID, rest.RoomHeartbeatRequest{
+		ClientID:     1,
+		HostClientID: 1,
+		Visibility:   rest.RoomVisibilityInviteOnly,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, rest.RoomVisibilityInviteOnly, hbVisSnap.Room.Visibility)
+	_, err = svc.Heartbeat(ctx, "real-host", "v2.1.0", "198.51.100.2", roomID, rest.RoomHeartbeatRequest{
+		ClientID:     1,
+		HostClientID: 1,
+		Visibility:   "bogus",
+	})
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
 	// Past original expiry (now + 15m = 35m after upload), share aupack is still present in Valkey.
 	now = now.Add(15 * time.Minute)
 	dl, err := svc.GetJoinDownload(ctx, roomID)

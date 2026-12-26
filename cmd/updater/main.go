@@ -23,7 +23,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
 )
 
-var defaultServer = "https://modofus.sabafly.net/api/v2"
+var defaultServer = "https://modofus.sabafly.net/api/v3"
 
 func isMainAppRunning() bool {
 	pd, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
