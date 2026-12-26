@@ -32,27 +32,39 @@ type Transport interface {
 	AcceptJoinRequest(payload Payload, cb func(err error))
 }
 
+// JoinRequestRejector is optionally implemented by Transport to send an explicit
+// decline signal to the sender when a join request is dismissed.
+type JoinRequestRejector interface {
+	RejectJoinRequest(payload Payload, cb func(err error))
+}
+
 // IncomingInvite carries metadata and an owned payload to be enqueued.
 type IncomingInvite struct {
-	ID         string
-	Kind       Kind
-	MessageID  uint64
-	SenderID   uint64
-	SenderName string
-	PartyID    string
-	Payload    Payload
+	ID              string
+	Kind            Kind
+	Source          string
+	MessageID       uint64
+	SenderID        uint64
+	SenderAccountID string
+	SenderName      string
+	PartyID         string
+	RoomID          string
+	Payload         Payload
 }
 
 // PendingInvite is a read-only metadata snapshot without the owned payload.
 type PendingInvite struct {
-	ID         string
-	Kind       Kind
-	MessageID  uint64
-	SenderID   uint64
-	SenderName string
-	PartyID    string
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
+	ID              string
+	Kind            Kind
+	Source          string
+	MessageID       uint64
+	SenderID        uint64
+	SenderAccountID string
+	SenderName      string
+	PartyID         string
+	RoomID          string
+	CreatedAt       time.Time
+	ExpiresAt       time.Time
 }
 
 type storedEntry struct {
@@ -243,10 +255,12 @@ func (m *Manager) Enqueue(in IncomingInvite) bool {
 		}
 	}
 
-	if in.Kind == KindJoinRequest && in.SenderID != 0 {
+	if in.Kind == KindJoinRequest && (in.SenderID != 0 || in.SenderAccountID != "") {
 		kept := m.entries[:0]
 		for _, existing := range m.entries {
-			if existing.Kind == KindJoinRequest && existing.SenderID == in.SenderID {
+			sameDiscord := in.SenderID != 0 && existing.SenderID == in.SenderID
+			sameNative := in.SenderAccountID != "" && existing.SenderAccountID == in.SenderAccountID
+			if existing.Kind == KindJoinRequest && (sameDiscord || sameNative) {
 				dropped = append(dropped, existing.payload)
 				continue
 			}
@@ -265,14 +279,17 @@ func (m *Manager) Enqueue(in IncomingInvite) bool {
 	}
 	entry := storedEntry{
 		PendingInvite: PendingInvite{
-			ID:         id,
-			Kind:       in.Kind,
-			MessageID:  in.MessageID,
-			SenderID:   in.SenderID,
-			SenderName: in.SenderName,
-			PartyID:    in.PartyID,
-			CreatedAt:  now,
-			ExpiresAt:  now.Add(m.ttl),
+			ID:              id,
+			Kind:            in.Kind,
+			Source:          in.Source,
+			MessageID:       in.MessageID,
+			SenderID:        in.SenderID,
+			SenderAccountID: in.SenderAccountID,
+			SenderName:      in.SenderName,
+			PartyID:         in.PartyID,
+			RoomID:          in.RoomID,
+			CreatedAt:       now,
+			ExpiresAt:       now.Add(m.ttl),
 		},
 		payload: in.Payload,
 	}
@@ -372,6 +389,30 @@ func (m *Manager) AcceptJoinRequest(id string, onDone func(err error)) bool {
 			onDone(err)
 		}
 	})
+	return true
+}
+
+// RejectJoinRequest removes the join request with id, delegates rejection to the
+// transport if it implements JoinRequestRejector, and guarantees the payload is dropped.
+func (m *Manager) RejectJoinRequest(id string, onDone func(err error)) bool {
+	entry, ok := m.take(id)
+	if !ok {
+		return false
+	}
+	payload := entry.payload
+	if rejector, ok := m.transport.(JoinRequestRejector); ok && payload != nil {
+		rejector.RejectJoinRequest(payload, func(err error) {
+			defer dropOne(payload)
+			if onDone != nil {
+				onDone(err)
+			}
+		})
+		return true
+	}
+	dropOne(payload)
+	if onDone != nil {
+		onDone(nil)
+	}
 	return true
 }
 

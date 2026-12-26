@@ -423,3 +423,29 @@ func TestService_SyncReconnectAndEvents(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "NEWCODE1", svc.Profile().FriendCode)
 }
+
+func TestService_MultipleStateListeners(t *testing.T) {
+	backend := &mockBackend{
+		profile: &commonrest.UserProfileView{AccountID: "me", DisplayName: "Me", FriendCode: "CODE0001"},
+	}
+	var cbCount, l1Count, l2Count atomic.Int32
+	svc := NewService(backend, WithCallbacks(EventCallbacks{
+		OnStateChanged: func() { cbCount.Add(1) },
+	}))
+	id1 := svc.AddStateChangedListener(func() { l1Count.Add(1) })
+	id2 := svc.AddStateChangedListener(func() { l2Count.Add(1) })
+	require.NotZero(t, id1)
+	require.NotZero(t, id2)
+
+	require.NoError(t, svc.RefreshAll(context.Background()))
+	assert.Equal(t, int32(1), cbCount.Load())
+	assert.Equal(t, int32(1), l1Count.Load())
+	assert.Equal(t, int32(1), l2Count.Load())
+
+	svc.RemoveStateChangedListener(id1)
+	_, err := svc.RotateFriendCode(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), cbCount.Load())
+	assert.Equal(t, int32(1), l1Count.Load())
+	assert.Equal(t, int32(2), l2Count.Load())
+}

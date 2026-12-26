@@ -27,6 +27,7 @@ func (f *fakePayload) Drop() {
 type fakeTransport struct {
 	acceptInviteFn      func(p Payload, cb func(string, error))
 	acceptJoinRequestFn func(p Payload, cb func(error))
+	rejectJoinRequestFn func(p Payload, cb func(error))
 }
 
 func (t *fakeTransport) AcceptInvite(p Payload, cb func(string, error)) {
@@ -39,6 +40,61 @@ func (t *fakeTransport) AcceptJoinRequest(p Payload, cb func(error)) {
 	if t.acceptJoinRequestFn != nil {
 		t.acceptJoinRequestFn(p, cb)
 	}
+}
+
+func (t *fakeTransport) RejectJoinRequest(p Payload, cb func(error)) {
+	if t.rejectJoinRequestFn != nil {
+		t.rejectJoinRequestFn(p, cb)
+	}
+}
+
+func TestManagerNativeAccountDedupAndReject(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	var rejectedPayload Payload
+	tr := &fakeTransport{
+		rejectJoinRequestFn: func(p Payload, cb func(error)) {
+			rejectedPayload = p
+			cb(nil)
+		},
+	}
+	mgr := NewManager(tr, DefaultTTL, func() time.Time { return now })
+
+	p1 := &fakePayload{name: "native-1"}
+	p2 := &fakePayload{name: "native-2"}
+	require.True(t, mgr.Enqueue(IncomingInvite{
+		ID:              "nr-1",
+		Kind:            KindJoinRequest,
+		Source:          "native",
+		SenderAccountID: "acc-42",
+		SenderName:      "Crew",
+		RoomID:          "room-9",
+		Payload:         p1,
+	}))
+	require.True(t, mgr.Enqueue(IncomingInvite{
+		ID:              "nr-2",
+		Kind:            KindJoinRequest,
+		Source:          "native",
+		SenderAccountID: "acc-42",
+		SenderName:      "Crew",
+		RoomID:          "room-9",
+		Payload:         p2,
+	}))
+	assert.Equal(t, int32(1), p1.drops.Load())
+	snap := mgr.Snapshot()
+	require.Len(t, snap, 1)
+	assert.Equal(t, "nr-2", snap[0].ID)
+	assert.Equal(t, "native", snap[0].Source)
+	assert.Equal(t, "room-9", snap[0].RoomID)
+
+	var doneCalled atomic.Bool
+	assert.True(t, mgr.RejectJoinRequest("nr-2", func(err error) {
+		assert.NoError(t, err)
+		doneCalled.Store(true)
+	}))
+	assert.Same(t, p2, rejectedPayload)
+	assert.True(t, doneCalled.Load())
+	assert.Equal(t, int32(1), p2.drops.Load())
+	assert.Empty(t, mgr.Snapshot())
 }
 
 func TestManagerOrderingAndDedup(t *testing.T) {
