@@ -262,7 +262,22 @@ func (a *App) InvalidateCachedRoomShareAsync() {
 	}()
 }
 
+func (a *App) currentRoomVisibility() string {
+	if a.Preferences().BoolWithFallback("public_party", true) {
+		return commonrest.RoomVisibilityPublic
+	}
+	return commonrest.RoomVisibilityInviteOnly
+}
+
 func (a *App) HeartbeatRoomShareAsync() {
+	a.heartbeatRoomShareAsync(false)
+}
+
+func (a *App) SyncRoomShareVisibilityAsync() {
+	a.heartbeatRoomShareAsync(true)
+}
+
+func (a *App) heartbeatRoomShareAsync(force bool) {
 	a.roomShareMu.Lock()
 	if a.roomShareCache.InFlight || a.roomShareCache.RoomID == "" {
 		a.roomShareMu.Unlock()
@@ -288,7 +303,7 @@ func (a *App) HeartbeatRoomShareAsync() {
 
 	// Heartbeat periodically (every 30s) or when approaching expiration (< 5 min).
 	now := time.Now()
-	if !cache.LastHeartbeatAt.IsZero() && now.Sub(cache.LastHeartbeatAt) < 30*time.Second && cache.ExpiresAt.After(now.Add(5*time.Minute)) {
+	if !force && !cache.LastHeartbeatAt.IsZero() && now.Sub(cache.LastHeartbeatAt) < 30*time.Second && cache.ExpiresAt.After(now.Add(5*time.Minute)) {
 		return
 	}
 
@@ -309,6 +324,7 @@ func (a *App) HeartbeatRoomShareAsync() {
 	if lobby != nil && strings.EqualFold(lobby.GameState, "Started") {
 		gameState = commonrest.RoomStateInMatch
 	}
+	visibility := a.currentRoomVisibility()
 
 	go func() {
 		defer func() {
@@ -325,6 +341,7 @@ func (a *App) HeartbeatRoomShareAsync() {
 			ClientID:     clientID,
 			HostClientID: hostClientID,
 			State:        gameState,
+			Visibility:   visibility,
 			Room:         &room,
 		})
 		if err != nil {
@@ -405,11 +422,7 @@ func (a *App) buildNativePresenceRequest(profileID uuid.UUID, lobby *IPCLobbyInf
 		} else if cached := a.GetSharedRoom(); cached.RoomID != "" && cached.MatchesLobby(lobby, profileID) {
 			req.RoomID = cached.RoomID
 		}
-		if a.Preferences().BoolWithFallback("public_party", true) {
-			req.RoomPrivacy = commonrest.RoomVisibilityPublic
-		} else {
-			req.RoomPrivacy = commonrest.RoomVisibilityInviteOnly
-		}
+		req.RoomPrivacy = a.currentRoomVisibility()
 	}
 	return req
 }

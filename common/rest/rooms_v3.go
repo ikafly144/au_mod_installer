@@ -87,6 +87,7 @@ type RoomHeartbeatRequest struct {
 	ClientID     int       `json:"client_id"`
 	HostClientID int       `json:"host_client_id"`
 	State        string    `json:"state,omitempty"`
+	Visibility   string    `json:"visibility,omitempty"`
 	Room         *RoomInfo `json:"room,omitempty"`
 }
 

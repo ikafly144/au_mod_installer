@@ -24,6 +24,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/discordapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/friends"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
@@ -185,7 +186,7 @@ func TestRouter_ShareGame_AcceptsMultipartFormData(t *testing.T) {
 func TestRouter_MultiVersion_IsolatedRoomPoolsAndAliases(t *testing.T) {
 	srv := roomlegacy.NewService()
 	defer srv.Close()
-	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1,v2,staging:latest")
+	handler := mustNewRouter(t, srv, staticVersionInfoProvider{}, "/api", "v1,v2,staging:v2")
 
 	// Health check works at root and on every active mount.
 	for _, p := range []string{"/api/health", "/api/v1/health", "/api/v2/health", "/api/staging/health"} {
@@ -921,7 +922,7 @@ func TestRouter_AuthRoutesMountedOnlyOnV2(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	mounts, err := ParseAPISchemas("v1,v2,staging:latest")
+	mounts, err := ParseAPISchemas("v1,v2,staging:v2")
 	require.NoError(t, err)
 	handler, err := newRouter(RouterDeps{
 		Catalog:     catalog.NewService(nil),
@@ -1577,4 +1578,70 @@ func TestRouter_RoomsV3RoutesAndSSE(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, delResp.StatusCode)
 
 	assert.Equal(t, restcommon.RoomEventClosed, readEvent())
+}
+
+func TestRouter_LatestAliasResolvesToV3(t *testing.T) {
+	vk := valkey.NewMemoryStore()
+	defer vk.Close()
+
+	authStore := auth.NewMemoryStore()
+	tokenMgr, err := auth.NewTokenManager(bytes.Repeat([]byte{0x42}, 32), 20*time.Minute)
+	require.NoError(t, err)
+	authSvc, err := auth.NewService(auth.ServiceOptions{
+		Store:      authStore,
+		Tokens:     tokenMgr,
+		Valkey:     vk,
+		IPHashSalt: "test-salt",
+	})
+	require.NoError(t, err)
+	roomsV3, err := rooms.NewService(rooms.ServiceOptions{
+		Valkey: vk,
+	})
+	require.NoError(t, err)
+	defer roomsV3.Close()
+	friendsSvc, err := friends.NewService(friends.ServiceOptions{
+		Store:  friends.NewMemoryStore(),
+		Valkey: vk,
+	})
+	require.NoError(t, err)
+
+	mounts, err := ParseAPISchemas("v1:deprecated,v2,v3,staging:latest")
+	require.NoError(t, err)
+	handler, err := newRouter(RouterDeps{
+		Catalog:     catalog.NewService(catalog.NewMemoryRepository()),
+		Rooms:       roomlegacy.NewService(),
+		RoomsV3:     roomsV3,
+		Friends:     friendsSvc,
+		VersionInfo: staticVersionInfoProvider{},
+		Auth:        authSvc,
+	}, RouterConfig{
+		PathPrefix: "/api",
+		Mounts:     mounts,
+	})
+	require.NoError(t, err)
+
+	// Deprecated v1 advertises latest_version == v3.
+	depRec := httptest.NewRecorder()
+	handler.ServeHTTP(depRec, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	require.Equal(t, http.StatusGone, depRec.Code)
+	assert.Equal(t, restcommon.APIVersionV3, depRec.Header().Get(restcommon.HeaderAPILatestVersion))
+
+	// staging:latest mounts v3 endpoints (401 without JWT, NOT 404).
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/staging/auth/discord/provisional-token"},
+		{http.MethodPost, "/api/staging/rooms"},
+		{http.MethodGet, "/api/staging/me/profile"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, tc.method+" "+tc.path)
+	}
+
+	// v2 must NOT mount v3-only Discord auth endpoints.
+	v2Rec := httptest.NewRecorder()
+	handler.ServeHTTP(v2Rec, httptest.NewRequest(http.MethodPost, "/api/v2/auth/discord/provisional-token", nil))
+	assert.Equal(t, http.StatusNotFound, v2Rec.Code)
 }

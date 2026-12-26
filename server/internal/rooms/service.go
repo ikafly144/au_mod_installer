@@ -529,6 +529,15 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, clientVersion, _ str
 				evType = rest.RoomEventUpdated
 			}
 		}
+		if req.Visibility != "" {
+			if req.Visibility != rest.RoomVisibilityPublic && req.Visibility != rest.RoomVisibilityInviteOnly {
+				return nil, fmt.Errorf("%w: invalid room visibility", ErrInvalidInput)
+			}
+			if room.Visibility != req.Visibility {
+				room.Visibility = req.Visibility
+				evType = rest.RoomEventUpdated
+			}
+		}
 		if req.Room != nil {
 			room.Room = *req.Room
 			evType = rest.RoomEventUpdated
