@@ -30,6 +30,32 @@ func WithLocalizer(l Localizer) Option {
 	}
 }
 
+// WithTokenBroker injects a server-side Discord token broker into DiscordService.
+func WithTokenBroker(b TokenBroker) Option {
+	return func(s *DiscordService) {
+		s.broker = b
+	}
+}
+
+// SetTokenBroker configures the server-side Discord token broker after construction.
+func (s *DiscordService) SetTokenBroker(b TokenBroker) {
+	if s == nil {
+		return
+	}
+	s.signInMu.Lock()
+	s.broker = b
+	s.signInMu.Unlock()
+}
+
+func (s *DiscordService) tokenBroker() TokenBroker {
+	if s == nil {
+		return nil
+	}
+	s.signInMu.Lock()
+	defer s.signInMu.Unlock()
+	return s.broker
+}
+
 func (s *DiscordService) localizeKey(key, fallback string, data ...any) string {
 	if s != nil && s.localizer != nil {
 		return s.localizer.LocalizeKey(key, fallback, data...)
@@ -190,9 +216,11 @@ type DiscordService struct {
 	queue   []string
 
 	signInMu             sync.Mutex
+	broker               TokenBroker
 	authGen              uint64
 	signingIn            bool
 	loggedIn             bool
+	provisional          bool
 	clientReady          bool
 	cachedUserID         uint64
 	clientStatus         discord.ClientStatus

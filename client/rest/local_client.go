@@ -74,6 +74,22 @@ func (f *FileClient) GetAuthMe(context.Context) (*rest.AuthMeResponse, error) {
 	return nil, fmt.Errorf("local mode: auth not available")
 }
 
+func (f *FileClient) IssueDiscordProvisionalToken(context.Context) (*rest.AuthDiscordProvisionalTokenResponse, error) {
+	return nil, ErrDiscordNotConfigured
+}
+
+func (f *FileClient) ExchangeDiscordCode(context.Context, rest.AuthDiscordTokenRequest) (*rest.AuthDiscordTokenResponse, error) {
+	return nil, ErrDiscordNotConfigured
+}
+
+func (f *FileClient) RefreshDiscordToken(context.Context, string) (*rest.AuthDiscordTokenResponse, error) {
+	return nil, ErrDiscordNotConfigured
+}
+
+func (f *FileClient) RevokeDiscordToken(context.Context, string) error {
+	return ErrDiscordNotConfigured
+}
+
 func (f *FileClient) GetFlags(context.Context, string) (*rest.FlagsResponse, string, bool, error) {
 	return nil, "", false, fmt.Errorf("local mode: flags not available")
 }

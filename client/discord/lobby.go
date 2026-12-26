@@ -33,15 +33,15 @@ func (s *DiscordService) CurrentUserID() (uint64, bool) {
 	if cached != 0 {
 		return cached, true
 	}
-	if !ready {
+	if !ready || s.client == nil {
 		return 0, false
 	}
-	user, ok := s.UserInfo()
-	if !ok || user == nil {
+	user, ok := s.client.GetCurrentUserV2()
+	if !ok {
 		return 0, false
 	}
-	defer user.Drop()
 	id := user.Id()
+	user.Drop()
 	if id != 0 {
 		s.signInMu.Lock()
 		if s.authGen != gen || !s.loggedIn {
@@ -55,7 +55,7 @@ func (s *DiscordService) CurrentUserID() (uint64, bool) {
 }
 
 func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error)) {
-	if !s.IsLoggedIn() || !s.IsClientReady() {
+	if !s.IsSessionActive() || !s.IsClientReady() {
 		if cb != nil {
 			cb(0, proximity.ErrNotLoggedIn)
 		}
@@ -117,7 +117,7 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 				for _, entry := range toResume {
 					go s.leaveOrphanLobbyWithRetry(entry.lobbyID, entry.secret, entry.retriesLeft)
 				}
-				if err == nil && lobbyID != 0 && s.IsLoggedIn() {
+				if err == nil && lobbyID != 0 && s.IsSessionActive() {
 					go s.leaveOrphanLobbyWithRetry(lobbyID, secret, orphanLeaveMaxRetries)
 				}
 				if err != nil {
@@ -196,7 +196,7 @@ func (s *DiscordService) CreateOrJoinProximityLobby(secret string, lobbyMeta, me
 }
 
 func (s *DiscordService) UpdateProximityLobbyMetadata(lobbyID uint64, secret string, lobbyMeta, memberMeta map[string]string, cb func(err error)) {
-	if !s.IsLoggedIn() {
+	if !s.IsSessionActive() {
 		if cb != nil {
 			cb(proximity.ErrNotLoggedIn)
 		}
@@ -336,7 +336,7 @@ func (s *DiscordService) decrementJoiningSecretLocked(authGen uint64, secret str
 }
 
 func (s *DiscordService) leaveOrphanLobbyWithRetry(lobbyID uint64, secret string, retriesLeft int) {
-	if lobbyID == 0 || !s.IsLoggedIn() {
+	if lobbyID == 0 || !s.IsSessionActive() {
 		return
 	}
 	s.lobbyMu.Lock()
@@ -374,7 +374,7 @@ func (s *DiscordService) leaveOrphanLobbyWithRetry(lobbyID uint64, secret string
 			return
 		}
 		s.lobbyMu.Unlock()
-		if !owned || !s.IsLoggedIn() {
+		if !owned || !s.IsSessionActive() {
 			return
 		}
 		s.leaveSDKOrInjectedLobby(lobbyID, func(err error) {

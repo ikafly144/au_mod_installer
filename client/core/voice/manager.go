@@ -207,7 +207,7 @@ func (m *Manager) applyPreferencesLocked(vp Preferences) {
 			vm.SetVADThreshold(vp.VADAuto, vp.VADThreshold)
 			vm.SetPTTReleaseDelay(vp.PTTReleaseDelayMs)
 		}
-		if ds.IsClientReady() && ds.IsLoggedIn() {
+		if ds.IsClientReady() && ds.IsSessionActive() {
 			ds.SetInputVolume(vp.InputVolume)
 			ds.SetOutputVolume(vp.OutputVolume)
 			ds.ApplyAudioProcessing(vp.NoiseMode, vp.EchoCancellation, vp.AGC)
@@ -310,7 +310,7 @@ func (m *Manager) InitSubsystem(ctx context.Context, simEnabled bool) {
 		})
 		go func() {
 			ds.WaitReady()
-			if !ds.IsLoggedIn() || !ds.IsClientReady() {
+			if !ds.IsSessionActive() || !ds.IsClientReady() {
 				return
 			}
 			m.reapplyStoredPreferences()
