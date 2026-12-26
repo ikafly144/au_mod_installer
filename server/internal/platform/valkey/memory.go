@@ -145,6 +145,23 @@ func (m *MemoryStore) SetNX(_ context.Context, key string, value string, ttl tim
 	return true, nil
 }
 
+func (m *MemoryStore) Expire(_ context.Context, key string, ttl time.Duration) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.kv[key]
+	if !ok {
+		return false, nil
+	}
+	now := m.now()
+	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+		delete(m.kv, key)
+		return false, nil
+	}
+	entry.expiresAt = now.Add(max(ttl, time.Millisecond))
+	m.kv[key] = entry
+	return true, nil
+}
+
 func (m *MemoryStore) Del(_ context.Context, keys ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

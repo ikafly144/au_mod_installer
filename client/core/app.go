@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -140,12 +141,12 @@ func (a *App) localizeKey(key, fallback string, data ...any) string {
 }
 
 type SharedRoomLink struct {
-	RoomKey   string
-	URL       string
-	SessionID string
-	HostKey   string
-	ExpiresAt time.Time
-	InFlight  bool
+	RoomKey         string
+	RoomID          string
+	URL             string
+	ExpiresAt       time.Time
+	LastHeartbeatAt time.Time
+	InFlight        bool
 }
 
 const (
@@ -238,19 +239,21 @@ func (a *App) InvalidateCachedRoomShareAsync() {
 	cache := a.roomShareCache
 	a.roomShareCache = SharedRoomLink{}
 	a.roomShareMu.Unlock()
-	if cache.SessionID == "" || cache.HostKey == "" {
+	if cache.RoomID == "" {
 		return
 	}
 	go func() {
-		if err := a.Rest.DeleteSharedGame(cache.SessionID, cache.HostKey); err != nil {
-			slog.Warn("Failed to invalidate shared room link", "error", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := a.Rest.DeleteRoomShare(ctx, cache.RoomID); err != nil {
+			slog.Warn("Failed to invalidate shared room link", "error", err, "room_id", cache.RoomID)
 		}
 	}()
 }
 
 func (a *App) HeartbeatRoomShareAsync() {
 	a.roomShareMu.Lock()
-	if a.roomShareCache.InFlight || a.roomShareCache.SessionID == "" || a.roomShareCache.HostKey == "" {
+	if a.roomShareCache.InFlight || a.roomShareCache.RoomID == "" {
 		a.roomShareMu.Unlock()
 		return
 	}
@@ -272,36 +275,57 @@ func (a *App) HeartbeatRoomShareAsync() {
 		return
 	}
 
-	// Only heartbeat if it expires within 30 minutes
-	if cache.ExpiresAt.After(time.Now().Add(30 * time.Minute)) {
+	// Heartbeat periodically (every 30s) or when approaching expiration (< 5 min).
+	now := time.Now()
+	if !cache.LastHeartbeatAt.IsZero() && now.Sub(cache.LastHeartbeatAt) < 30*time.Second && cache.ExpiresAt.After(now.Add(5*time.Minute)) {
 		return
 	}
 
 	a.roomShareMu.Lock()
-	if a.roomShareCache.SessionID != cache.SessionID || a.roomShareCache.InFlight {
+	if a.roomShareCache.RoomID != cache.RoomID || a.roomShareCache.InFlight {
 		a.roomShareMu.Unlock()
 		return
 	}
 	a.roomShareCache.InFlight = true
 	a.roomShareMu.Unlock()
 
+	var clientID, hostClientID int
+	if a.Proximity != nil {
+		voiceKey := proximity.ComputeRoomVoiceKey(room.MatchMakerIp, int(room.MatchMakerPort), room.ServerIP, int(room.ServerPort), room.LobbyCode)
+		_, clientID, hostClientID, _ = a.Proximity.CurrentRoomIDForKey(voiceKey)
+	}
+	gameState := commonrest.RoomStateLobby
+	if lobby != nil && strings.EqualFold(lobby.GameState, "Started") {
+		gameState = commonrest.RoomStateInMatch
+	}
+
 	go func() {
 		defer func() {
 			a.roomShareMu.Lock()
-			if a.roomShareCache.SessionID == cache.SessionID {
+			if a.roomShareCache.RoomID == cache.RoomID {
 				a.roomShareCache.InFlight = false
 			}
 			a.roomShareMu.Unlock()
 		}()
 
-		rs, err := a.Rest.UpdateSharedGameExpiration(cache.SessionID, cache.HostKey)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		rs, err := a.Rest.HeartbeatRoom(ctx, cache.RoomID, commonrest.RoomHeartbeatRequest{
+			ClientID:     clientID,
+			HostClientID: hostClientID,
+			State:        gameState,
+			Room:         &room,
+		})
 		if err != nil {
-			slog.Warn("Failed to heartbeat shared room link", "error", err)
+			slog.Warn("Failed to heartbeat shared room link", "error", err, "room_id", cache.RoomID)
 			return
 		}
 		a.roomShareMu.Lock()
-		if a.roomShareCache.SessionID == cache.SessionID {
-			a.roomShareCache.ExpiresAt = rs.ExpiresAt
+		if a.roomShareCache.RoomID == cache.RoomID {
+			a.roomShareCache.LastHeartbeatAt = time.Now()
+			if rs != nil && rs.Room.Share != nil && !rs.Room.Share.ExpiresAt.IsZero() {
+				a.roomShareCache.ExpiresAt = rs.Room.Share.ExpiresAt
+			}
 		}
 		a.roomShareMu.Unlock()
 	}()
@@ -525,7 +549,7 @@ func mapProximityRoomVoiceError(err error) error {
 	case errors.Is(err, rest.ErrRoomVoiceInsecureTransport):
 		slog.Warn("Room voice signaling disabled because server URL uses non-HTTPS external HTTP", "error", err)
 		return proximity.ErrRoomVoiceUnavailable
-	case errors.Is(err, rest.ErrRoomVoiceUnavailable):
+	case errors.Is(err, rest.ErrRoomVoiceUnavailable), errors.Is(err, rest.ErrDiscordNotConfigured):
 		return proximity.ErrRoomVoiceUnavailable
 	case errors.Is(err, rest.ErrRoomVoiceUnauthorized):
 		return proximity.ErrRoomVoiceUnauthorized
@@ -539,98 +563,130 @@ func mapProximityRoomVoiceError(err error) error {
 		return proximity.ErrRoomVoiceFeatureNotEnabled
 	case errors.Is(err, rest.ErrRoomVoiceVCCapacityReached):
 		return proximity.ErrRoomVoiceVCCapacityReached
+	case errors.Is(err, rest.ErrRoomNotFound):
+		return proximity.ErrRoomNotFound
+	case errors.Is(err, rest.ErrRoomClosed):
+		return proximity.ErrRoomClosed
 	default:
 		return err
 	}
 }
 
-func roomVoiceStateFromResponse(roomKey string, rs *commonrest.RoomVoiceSessionResponse) proximity.RoomVoiceState {
-	if rs == nil {
-		return proximity.RoomVoiceState{RoomKey: roomKey}
+func parseUint64OrZero(raw string) uint64 {
+	v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func roomVoiceStateFromView(view commonrest.RoomView, isAuthorizedHost bool) proximity.RoomVoiceState {
+	members := make([]proximity.RoomVoiceMember, 0, len(view.Members))
+	for _, m := range view.Members {
+		members = append(members, proximity.RoomVoiceMember{
+			AccountID:     m.AccountID,
+			DiscordUserID: parseUint64OrZero(m.DiscordUserID),
+			ClientID:      m.ClientID,
+			Role:          m.Role,
+			InVoice:       m.InVoice,
+		})
 	}
 	return proximity.RoomVoiceState{
-		RoomKey:          rs.RoomKey,
-		SessionToken:     rs.SessionToken,
-		Enabled:          rs.Enabled,
-		EffectiveHostID:  rs.EffectiveHostID,
-		IsAuthorizedHost: rs.IsAuthorizedHost,
-		Version:          rs.Version,
-		ExpiresAt:        rs.ExpiresAt,
+		RoomID:           view.RoomID,
+		RoomKey:          view.RoomKey,
+		State:            view.State,
+		Enabled:          view.Voice.Enabled,
+		Entitled:         view.Voice.Entitled,
+		DiscordLobbyID:   parseUint64OrZero(view.Voice.DiscordLobbyID),
+		VoiceConfig:      view.Voice.Config,
+		HostAccountID:    view.HostAccountID,
+		EffectiveHostID:  view.EffectiveHostClientID,
+		IsAuthorizedHost: isAuthorizedHost,
+		Version:          view.Version,
+		Members:          members,
+		ExpiresAt:        view.ExpiresAt,
 	}
 }
 
-func (b restRoomVoiceBackend) JoinRoomVoiceSession(roomKey string, clientID, hostClientID int, joinNonce string) (proximity.RoomVoiceState, error) {
-	if b.client == nil {
-		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
-	}
-	rs, err := b.client.JoinRoomVoiceSession(commonrest.RoomVoiceSessionRequest{
-		RoomKey:      roomKey,
-		ClientID:     clientID,
-		HostClientID: hostClientID,
-		JoinNonce:    joinNonce,
-	})
-	if err != nil {
-		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
-	}
-	return roomVoiceStateFromResponse(roomKey, rs), nil
-}
-
-func (b restRoomVoiceBackend) UpdateRoomVoiceSession(roomKey, token string, clientID, hostClientID int) (proximity.RoomVoiceState, error) {
-	if b.client == nil {
-		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
-	}
-	rs, err := b.client.UpdateRoomVoiceSession(token, commonrest.RoomVoiceSessionRequest{
-		RoomKey:      roomKey,
-		ClientID:     clientID,
-		HostClientID: hostClientID,
-	})
-	if err != nil {
-		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
-	}
-	return roomVoiceStateFromResponse(roomKey, rs), nil
-}
-
-func (b restRoomVoiceBackend) LeaveRoomVoiceSession(roomKey, token string) error {
-	if b.client == nil {
-		return proximity.ErrRoomVoiceUnavailable
-	}
-	return mapProximityRoomVoiceError(b.client.LeaveRoomVoiceSession(roomKey, token))
-}
-
-func (b restRoomVoiceBackend) SetRoomVoiceState(roomKey, token string, enabled bool) (proximity.RoomVoiceState, error) {
-	if b.client == nil {
-		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
-	}
-	rs, err := b.client.SetRoomVoiceState(token, commonrest.SetRoomVoiceStateRequest{
-		RoomKey: roomKey,
-		Enabled: enabled,
-	})
-	if err != nil {
-		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
-	}
+func roomVoiceStateFromSnapshot(rs *commonrest.RoomSnapshotResponse) proximity.RoomVoiceState {
 	if rs == nil {
-		return proximity.RoomVoiceState{RoomKey: roomKey, Enabled: enabled}, nil
+		return proximity.RoomVoiceState{}
 	}
-	return roomVoiceStateFromResponse(roomKey, rs), nil
+	return roomVoiceStateFromView(rs.Room, rs.IsAuthorizedHost)
 }
 
-func (b restRoomVoiceBackend) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(proximity.RoomVoiceState)) error {
+func (b restRoomVoiceBackend) CreateOrJoinRoom(ctx context.Context, roomKey string, clientID, hostClientID int, voiceConfig map[string]string) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.CreateOrJoinRoom(ctx, commonrest.RoomCreateRequest{
+		RoomKey:      roomKey,
+		ClientID:     clientID,
+		HostClientID: hostClientID,
+		VoiceConfig:  voiceConfig,
+	})
+	if err != nil {
+		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
+	}
+	return roomVoiceStateFromSnapshot(rs), nil
+}
+
+func (b restRoomVoiceBackend) HeartbeatRoom(ctx context.Context, roomID string, clientID, hostClientID int, gameState string) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.HeartbeatRoom(ctx, roomID, commonrest.RoomHeartbeatRequest{
+		ClientID:     clientID,
+		HostClientID: hostClientID,
+		State:        gameState,
+	})
+	if err != nil {
+		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
+	}
+	return roomVoiceStateFromSnapshot(rs), nil
+}
+
+func (b restRoomVoiceBackend) LeaveRoom(ctx context.Context, roomID string) error {
 	if b.client == nil {
 		return proximity.ErrRoomVoiceUnavailable
 	}
-	err := b.client.SubscribeRoomVoiceEvents(ctx, roomKey, token, func(ev commonrest.RoomVoiceEvent) {
-		if onEvent == nil {
-			return
-		}
-		onEvent(proximity.RoomVoiceState{
-			RoomKey:          ev.RoomKey,
-			Enabled:          ev.Enabled,
-			EffectiveHostID:  ev.EffectiveHostID,
-			IsAuthorizedHost: ev.IsAuthorizedHost,
-			Version:          ev.Version,
-			ExpiresAt:        ev.ExpiresAt,
-		})
+	return mapProximityRoomVoiceError(b.client.LeaveRoom(ctx, roomID))
+}
+
+func (b restRoomVoiceBackend) UpdateRoomVoice(ctx context.Context, roomID string, enabled *bool, voiceConfig map[string]string) (proximity.RoomVoiceState, error) {
+	if b.client == nil {
+		return proximity.RoomVoiceState{}, proximity.ErrRoomVoiceUnavailable
+	}
+	rs, err := b.client.UpdateRoomVoice(ctx, roomID, commonrest.RoomVoiceUpdateRequest{
+		Enabled: enabled,
+		Config:  voiceConfig,
 	})
+	if err != nil {
+		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
+	}
+	return roomVoiceStateFromSnapshot(rs), nil
+}
+
+func (b restRoomVoiceBackend) SubscribeRoomEvents(ctx context.Context, roomID string, onEvent func(proximity.RoomVoiceState)) error {
+	if b.client == nil {
+		return proximity.ErrRoomVoiceUnavailable
+	}
+	selfID := b.client.AccountID()
+	err := b.client.SubscribeRoomEvents(
+		ctx,
+		roomID,
+		func(snap commonrest.RoomSnapshotResponse) {
+			if onEvent != nil {
+				onEvent(roomVoiceStateFromSnapshot(&snap))
+			}
+		},
+		func(ev commonrest.RoomEvent) {
+			if onEvent != nil {
+				isHost := selfID != "" && ev.Room.HostAccountID == selfID
+				onEvent(roomVoiceStateFromView(ev.Room, isHost))
+			}
+		},
+	)
 	return mapProximityRoomVoiceError(err)
 }
 
@@ -835,9 +891,11 @@ func (a *App) DownloadArchiveURLToTempFile(archiveURL string, progressListener p
 	return tempPath, nil
 }
 
-func (a *App) HandleJoinGameDownload(sessionID string, serverBase string) (*profile.SharedProfile, []byte, *LaunchJoinInfo, error) {
+func (a *App) HandleJoinGameDownload(roomID string, serverBase string) (*profile.SharedProfile, []byte, *LaunchJoinInfo, error) {
 	client := rest.NewClient(serverBase)
-	rs, err := client.GetJoinGameDownload(sessionID)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rs, err := client.GetRoomJoinDownload(ctx, roomID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -944,8 +1002,7 @@ func (a *App) ImportSharedProfile(shared *profile.SharedProfile, iconPNG []byte)
 }
 
 const (
-	JoinGameVersionV1 = "v1"
-	JoinGameVersionV2 = "v2"
+	JoinGameVersionV3 = "v3"
 )
 
 type JoinGameLink struct {
@@ -966,7 +1023,7 @@ func (a *App) ParseJoinGameURI(uri string) (*JoinGameLink, error) {
 	}
 	path := strings.TrimPrefix(parsed.Path, "/")
 	version, sessionID, ok := strings.Cut(path, "/")
-	if !ok || sessionID == "" || (version != JoinGameVersionV1 && version != JoinGameVersionV2) {
+	if !ok || sessionID == "" || version != JoinGameVersionV3 {
 		return nil, fmt.Errorf("unsupported join game URI version")
 	}
 	values := parsed.Query()

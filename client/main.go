@@ -38,7 +38,7 @@ import (
 
 const AppUserModelID = "com.github.ikafly.au_mod_installer"
 
-var DefaultServer = "https://modofus.sabafly.net/api/v2"
+var DefaultServer = "https://modofus.sabafly.net/api/v3"
 var pipeName = `\\.\pipe\au_mod_installer_ipc`
 
 func main() {

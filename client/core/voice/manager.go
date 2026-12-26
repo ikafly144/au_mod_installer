@@ -351,7 +351,7 @@ func (m *Manager) ShutdownSubsystem() {
 		if vm := ds.Voice(); vm != nil {
 			vm.EndAllCalls()
 		}
-		ds.LeaveProximityLobby(0, nil)
+		ds.SetActiveProximityLobby(0)
 	}
 }
 

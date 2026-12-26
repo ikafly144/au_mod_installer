@@ -101,25 +101,20 @@ func (c *Controller) SetPresetGuestVoiceDecision(roomKey string, decision RoomDe
 		delete(c.presetGuestDecisions, oldestKey)
 	}
 	if c.roomKey == roomKey && !c.isLocalHostLocked(now) {
-		secret := c.currentSecret
 		switch decision {
 		case RoomDecisionAccepted:
-			c.applyAcceptRoomVoiceLocked(secret)
+			c.applyAcceptRoomVoiceLocked()
 			shouldWake = true
 		case RoomDecisionDeclined:
 			c.guestDecision = RoomDecisionDeclined
 			c.userOptedIn = false
 			c.manualDisconnected = true
-			c.manualDisconnectedSecret = secret
-			c.manualJoinSecret = ""
-			c.manualJoinPending = false
 			c.roomCallEpochFloor = c.callEpoch
 			c.lastError = ""
 			c.lastRoomVCSyncErr = false
-			c.lastLeaveErrLobbyID = 0
 			c.callRetryAt = time.Time{}
 			c.callFailCount = 0
-			shouldLeave = c.activeLobbyID != 0 || c.joiningSecret != ""
+			shouldLeave = c.activeLobbyID != 0
 		}
 		c.mu.Unlock()
 		if shouldLeave {
@@ -147,7 +142,7 @@ func (c *Controller) SetHostRoomVoiceEnabled(enabled bool) {
 		c.mu.Unlock()
 		return
 	}
-	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	roomKey, _, isHost, _ := c.desiredRoomSessionLocked(now)
 	if roomKey == "" {
 		c.pendingHostEnable = enabled
 		c.mu.Unlock()
@@ -158,10 +153,10 @@ func (c *Controller) SetHostRoomVoiceEnabled(enabled bool) {
 		c.mu.Unlock()
 		return
 	}
-	shouldLeave, oldRoomKey, oldToken, cancelSSE := c.applyHostRoomVoiceLocked(roomKey, secret, isHost, enabled, now)
+	shouldLeave, oldRoomID, cancelSSE := c.applyHostRoomVoiceLocked(roomKey, isHost, enabled, now)
 	c.mu.Unlock()
 
-	c.finishDetachRoomSession(oldRoomKey, oldToken, cancelSSE)
+	c.finishDetachRoomSession(oldRoomID, cancelSSE)
 	if shouldLeave {
 		c.leaveActiveLobbyAndCall()
 	}
@@ -181,15 +176,15 @@ func (c *Controller) SetHostRoomVoiceEnabledForRoom(expectedRoomKey string, enab
 		c.mu.Unlock()
 		return false
 	}
-	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	roomKey, _, isHost, _ := c.desiredRoomSessionLocked(now)
 	if roomKey != expectedRoomKey || !isHost {
 		c.mu.Unlock()
 		return false
 	}
-	shouldLeave, oldRoomKey, oldToken, cancelSSE := c.applyHostRoomVoiceLocked(roomKey, secret, isHost, enabled, now)
+	shouldLeave, oldRoomID, cancelSSE := c.applyHostRoomVoiceLocked(roomKey, isHost, enabled, now)
 	c.mu.Unlock()
 
-	c.finishDetachRoomSession(oldRoomKey, oldToken, cancelSSE)
+	c.finishDetachRoomSession(oldRoomID, cancelSSE)
 	if shouldLeave {
 		c.leaveActiveLobbyAndCall()
 	}
@@ -198,9 +193,9 @@ func (c *Controller) SetHostRoomVoiceEnabledForRoom(expectedRoomKey string, enab
 	return true
 }
 
-func (c *Controller) applyHostRoomVoiceLocked(roomKey, secret string, isHost, enabled bool, now time.Time) (shouldLeave bool, oldRoomKey, oldToken string, cancelSSE context.CancelFunc) {
+func (c *Controller) applyHostRoomVoiceLocked(roomKey string, isHost, enabled bool, now time.Time) (shouldLeave bool, oldRoomID string, cancelSSE context.CancelFunc) {
 	if c.roomKey != roomKey {
-		oldRoomKey, oldToken, cancelSSE = c.resetPerRoomStateLocked(roomKey, isHost)
+		oldRoomID, cancelSSE = c.resetPerRoomStateLocked(roomKey, isHost)
 	}
 	c.pendingHostEnable = false
 	if c.roomVoice != nil && !c.roomSessionUnavailable && c.hasRoomSessionIDsSourceLocked() {
@@ -216,17 +211,14 @@ func (c *Controller) applyHostRoomVoiceLocked(roomKey, secret string, isHost, en
 		c.hostPromptState = RoomDecisionAccepted
 		c.guestDecision = RoomDecisionAccepted
 		c.manualDisconnected = false
-		c.manualDisconnectedSecret = ""
-		c.manualJoinSecret = secret
-		c.manualJoinPending = secret == ""
 		c.rateLimitUntil = time.Time{}
 		c.callRetryAt = time.Time{}
 		c.callFailCount = 0
 		c.lastError = ""
 		c.lastRoomVCSyncErr = false
-		c.lastLeaveErrLobbyID = 0
 		c.missingSnapSince = time.Time{}
-		return false, oldRoomKey, oldToken, cancelSSE
+		c.lobbyWaitStartedAt = time.Time{}
+		return false, oldRoomID, cancelSSE
 	}
 	c.roomVCEnabled = false
 	c.userOptedIn = false
@@ -234,33 +226,32 @@ func (c *Controller) applyHostRoomVoiceLocked(roomKey, secret string, isHost, en
 	c.roomCallEpochFloor = c.callEpoch
 	c.lastError = ""
 	c.lastRoomVCSyncErr = false
-	c.lastLeaveErrLobbyID = 0
 	c.callRetryAt = time.Time{}
 	c.callFailCount = 0
-	return true, oldRoomKey, oldToken, cancelSSE
+	return true, oldRoomID, cancelSSE
 }
 
 // DismissHostEnablePrompt dismisses the host room-creation VC prompt without enabling VC.
 func (c *Controller) DismissHostEnablePrompt() {
 	now := time.Now()
 	c.mu.Lock()
-	roomKey, _, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
-	var oldRoomKey, oldToken string
+	roomKey, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	var oldRoomID string
 	var cancelSSE context.CancelFunc
 	if roomKey != "" && c.roomKey != roomKey {
-		oldRoomKey, oldToken, cancelSSE = c.resetPerRoomStateLocked(roomKey, isHost)
+		oldRoomID, cancelSSE = c.resetPerRoomStateLocked(roomKey, isHost)
 	}
 	c.hostPromptState = RoomDecisionDeclined
 	c.mu.Unlock()
-	c.finishDetachRoomSession(oldRoomKey, oldToken, cancelSSE)
+	c.finishDetachRoomSession(oldRoomID, cancelSSE)
 	c.notifyUI(true)
 }
 
-// AcceptRoomVoice opts into the current VC-enabled room and joins the Discord lobby/call.
+// AcceptRoomVoice opts into the current VC-enabled room and attaches to the Bot-managed voice lobby.
 func (c *Controller) AcceptRoomVoice() {
 	now := time.Now()
 	c.mu.Lock()
-	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	roomKey, _, isHost, _ := c.desiredRoomSessionLocked(now)
 	if !isHost && !c.guestVCJoinFlagAllowed {
 		c.mu.Unlock()
 		return
@@ -269,14 +260,14 @@ func (c *Controller) AcceptRoomVoice() {
 		c.mu.Unlock()
 		return
 	}
-	var oldRoomKey, oldToken string
+	var oldRoomID string
 	var cancelSSE context.CancelFunc
 	if roomKey != "" && c.roomKey != roomKey {
-		oldRoomKey, oldToken, cancelSSE = c.resetPerRoomStateLocked(roomKey, isHost)
+		oldRoomID, cancelSSE = c.resetPerRoomStateLocked(roomKey, isHost)
 	}
-	c.applyAcceptRoomVoiceLocked(secret)
+	c.applyAcceptRoomVoiceLocked()
 	c.mu.Unlock()
-	c.finishDetachRoomSession(oldRoomKey, oldToken, cancelSSE)
+	c.finishDetachRoomSession(oldRoomID, cancelSSE)
 	c.wakeRunLoop(true)
 	c.notifyUI(true)
 }
@@ -289,7 +280,7 @@ func (c *Controller) AcceptRoomVoiceForRoom(expectedRoomKey string) bool {
 	}
 	now := time.Now()
 	c.mu.Lock()
-	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	roomKey, _, isHost, _ := c.desiredRoomSessionLocked(now)
 	if roomKey != expectedRoomKey || c.roomKey != roomKey || !c.roomVCEnabled {
 		c.mu.Unlock()
 		return false
@@ -302,57 +293,47 @@ func (c *Controller) AcceptRoomVoiceForRoom(expectedRoomKey string) bool {
 		c.mu.Unlock()
 		return false
 	}
-	c.applyAcceptRoomVoiceLocked(secret)
+	c.applyAcceptRoomVoiceLocked()
 	c.mu.Unlock()
 	c.wakeRunLoop(true)
 	c.notifyUI(true)
 	return true
 }
 
-func (c *Controller) applyAcceptRoomVoiceLocked(secret string) {
+func (c *Controller) applyAcceptRoomVoiceLocked() {
 	c.guestDecision = RoomDecisionAccepted
 	c.userOptedIn = true
 	c.manualDisconnected = false
-	c.manualDisconnectedSecret = ""
-	c.manualJoinSecret = secret
-	c.manualJoinPending = secret == ""
 	c.rateLimitUntil = time.Time{}
 	c.callRetryAt = time.Time{}
 	c.callFailCount = 0
 	c.lastError = ""
 	c.lastRoomVCSyncErr = false
-	c.lastLeaveErrLobbyID = 0
 	c.missingSnapSince = time.Time{}
+	c.lobbyWaitStartedAt = time.Time{}
 }
 
-// DeclineRoomVoice declines VC for the current room and disconnects if already connected.
+// DeclineRoomVoice declines VC for the current room and disconnects the voice call if active.
 func (c *Controller) DeclineRoomVoice() {
 	now := time.Now()
 	c.mu.Lock()
-	roomKey, secret, _, _, isHost, _ := c.desiredRoomSessionLocked(now)
-	var oldRoomKey, oldToken string
+	roomKey, _, isHost, _ := c.desiredRoomSessionLocked(now)
+	var oldRoomID string
 	var cancelSSE context.CancelFunc
 	if roomKey != "" && c.roomKey != roomKey {
-		oldRoomKey, oldToken, cancelSSE = c.resetPerRoomStateLocked(roomKey, isHost)
-	}
-	if secret == "" {
-		secret = c.currentSecret
+		oldRoomID, cancelSSE = c.resetPerRoomStateLocked(roomKey, isHost)
 	}
 	c.guestDecision = RoomDecisionDeclined
 	c.userOptedIn = false
 	c.manualDisconnected = true
-	c.manualDisconnectedSecret = secret
-	c.manualJoinSecret = ""
-	c.manualJoinPending = false
 	c.roomCallEpochFloor = c.callEpoch
 	c.lastError = ""
 	c.lastRoomVCSyncErr = false
-	c.lastLeaveErrLobbyID = 0
 	c.callRetryAt = time.Time{}
 	c.callFailCount = 0
 	c.mu.Unlock()
 
-	c.finishDetachRoomSession(oldRoomKey, oldToken, cancelSSE)
+	c.finishDetachRoomSession(oldRoomID, cancelSSE)
 	c.leaveActiveLobbyAndCall()
 	c.notifyUI(true)
 }

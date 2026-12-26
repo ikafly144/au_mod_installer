@@ -26,6 +26,7 @@ type Store interface {
 	MGet(ctx context.Context, keys ...string) (map[string]string, error)
 	Set(ctx context.Context, key string, value string, ttl time.Duration) error
 	SetNX(ctx context.Context, key string, value string, ttl time.Duration) (bool, error)
+	Expire(ctx context.Context, key string, ttl time.Duration) (bool, error)
 	Del(ctx context.Context, keys ...string) error
 	// IncrWithWindow atomically increments key and sets its TTL to window on creation.
 	IncrWithWindow(ctx context.Context, key string, window time.Duration) (int64, error)
@@ -204,6 +205,11 @@ func (c *Client) SetNX(ctx context.Context, key string, value string, ttl time.D
 		return false, err
 	}
 	return true, nil
+}
+
+func (c *Client) Expire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	ms := max(ttl.Milliseconds(), int64(1))
+	return c.client.Do(ctx, c.client.B().Pexpire().Key(key).Milliseconds(ms).Build()).AsBool()
 }
 
 func (c *Client) Del(ctx context.Context, keys ...string) error {

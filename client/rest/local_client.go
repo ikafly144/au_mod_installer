@@ -170,38 +170,54 @@ func (f *FileClient) GetModThumbnail(modID string) ([]byte, error) {
 	return nil, fmt.Errorf("not implemented")
 }
 
-func (f *FileClient) ShareGame(aupack []byte, room rest.RoomInfo) (*rest.ShareGameResponse, error) {
-	return nil, fmt.Errorf("local mode: share game not available")
-}
-
-func (f *FileClient) DeleteSharedGame(sessionID, hostKey string) error {
-	return fmt.Errorf("local mode: delete shared game not available")
-}
-
-func (f *FileClient) UpdateSharedGameExpiration(sessionID, hostKey string) (*rest.ShareGameResponse, error) {
-	return nil, fmt.Errorf("local mode: update shared game expiration not available")
-}
-
-func (f *FileClient) GetJoinGameDownload(sessionID string) (*rest.JoinGameDownloadResponse, error) {
-	return nil, fmt.Errorf("local mode: join game download not available")
-}
-
-func (f *FileClient) JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+func (f *FileClient) CreateOrJoinRoom(context.Context, rest.RoomCreateRequest) (*rest.RoomSnapshotResponse, error) {
 	return nil, ErrRoomVoiceUnavailable
 }
 
-func (f *FileClient) UpdateRoomVoiceSession(token string, req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error) {
+func (f *FileClient) GetRoom(context.Context, string) (*rest.RoomSnapshotResponse, error) {
 	return nil, ErrRoomVoiceUnavailable
 }
 
-func (f *FileClient) LeaveRoomVoiceSession(roomKey, token string) error {
+func (f *FileClient) CloseRoom(context.Context, string) error {
 	return ErrRoomVoiceUnavailable
 }
 
-func (f *FileClient) SetRoomVoiceState(token string, req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceSessionResponse, error) {
+func (f *FileClient) JoinRoom(context.Context, string, rest.RoomJoinRequest) (*rest.RoomSnapshotResponse, error) {
 	return nil, ErrRoomVoiceUnavailable
 }
 
-func (f *FileClient) SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(rest.RoomVoiceEvent)) error {
+func (f *FileClient) HeartbeatRoom(context.Context, string, rest.RoomHeartbeatRequest) (*rest.RoomSnapshotResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) LeaveRoom(context.Context, string) error {
+	return ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) TransferRoomHost(context.Context, string, string) (*rest.RoomSnapshotResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) KickRoomMember(context.Context, string, string) (*rest.RoomSnapshotResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) UpdateRoomVoice(context.Context, string, rest.RoomVoiceUpdateRequest) (*rest.RoomSnapshotResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) PutRoomShare(context.Context, string, []byte, string, *rest.RoomInfo) (*rest.RoomShareResponse, error) {
+	return nil, fmt.Errorf("local mode: share game not available")
+}
+
+func (f *FileClient) DeleteRoomShare(context.Context, string) error {
+	return fmt.Errorf("local mode: delete shared game not available")
+}
+
+func (f *FileClient) GetRoomJoinDownload(context.Context, string) (*rest.RoomJoinDownloadResponse, error) {
+	return nil, fmt.Errorf("local mode: join game download not available")
+}
+
+func (f *FileClient) SubscribeRoomEvents(context.Context, string, func(rest.RoomSnapshotResponse), func(rest.RoomEvent)) error {
 	return ErrRoomVoiceUnavailable
 }

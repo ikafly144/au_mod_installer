@@ -329,3 +329,122 @@ func TestService_ReapOnce_PromotesHostAndClosesExpiredRooms(t *testing.T) {
 	assert.Contains(t, dc.deletedLobbies, "888000222")
 	assert.Empty(t, policy.activeSlots)
 }
+
+func TestService_GuestCreatedRoomHostHandoverHeartbeatAndShareTTL(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	vk := valkey.NewMemoryStore()
+	vk.SetClock(func() time.Time { return now })
+	defer vk.Close()
+
+	dc := &fakeDiscordLobbies{nextLobbyID: "555000333"}
+	policy := newFakeVoicePolicy(5)
+	policy.hostAllowed["real-host"] = true
+	identity := fakeIdentity{
+		"real-host": "300000000000000001",
+		// guest-1 initially missing so AddLobbyMember is skipped on join and retried on heartbeat.
+	}
+
+	svc, err := NewService(ServiceOptions{
+		Valkey:        vk,
+		Discord:       dc,
+		Identity:      identity,
+		VoicePolicy:   policy,
+		Now:           func() time.Time { return now },
+		RoomTTL:       60 * time.Minute,
+		MemberTimeout: 90 * time.Second,
+		ShareTTL:      30 * time.Minute,
+	})
+	require.NoError(t, err)
+	defer svc.Close()
+
+	roomKey := strings.Repeat("cd", 32)
+	// Guest creates room first (ClientID=2, HostClientID=1).
+	guestSnap, err := svc.CreateOrJoinRoom(ctx, "guest-1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{
+		RoomKey:      roomKey,
+		ClientID:     2,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+	roomID := guestSnap.Room.RoomID
+	assert.Equal(t, "guest-1", guestSnap.Room.HostAccountID)
+
+	_, evCh, unsub, err := svc.SubscribeEvents(ctx, "guest-1", roomID)
+	require.NoError(t, err)
+	defer unsub()
+
+	// Real host joins (ClientID=1, HostClientID=1) and immediately becomes host.
+	hostSnap, err := svc.CreateOrJoinRoom(ctx, "real-host", "v2.1.0", "198.51.100.2", rest.RoomCreateRequest{
+		RoomKey:      roomKey,
+		ClientID:     1,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, roomID, hostSnap.Room.RoomID)
+	assert.True(t, hostSnap.IsAuthorizedHost)
+	assert.Equal(t, rest.RoomRoleHost, hostSnap.SelfRole)
+	assert.Equal(t, "real-host", hostSnap.Room.HostAccountID)
+
+	ev := <-evCh
+	assert.Equal(t, rest.RoomEventHostChanged, ev.Type)
+	assert.Equal(t, "real-host", ev.Room.HostAccountID)
+
+	// Heartbeat with ClientID=0 does not clobber existing ClientID=1.
+	hbSnap, err := svc.Heartbeat(ctx, "real-host", "v2.1.0", "198.51.100.2", roomID, rest.RoomHeartbeatRequest{
+		ClientID:     0,
+		HostClientID: 0,
+	})
+	require.NoError(t, err)
+	var hostClientID int
+	for _, m := range hbSnap.Room.Members {
+		if m.AccountID == "real-host" {
+			hostClientID = m.ClientID
+		}
+	}
+	assert.Equal(t, 1, hostClientID)
+
+	// Host uploads share; heartbeat refreshes Share.ExpiresAt and Valkey TTL.
+	share, err := svc.PutShare(ctx, "real-host", "198.51.100.2", roomID, []byte("pack-v3"), rest.RoomVisibilityPublic, nil)
+	require.NoError(t, err)
+	origExp := share.ExpiresAt
+
+	now = now.Add(20 * time.Minute)
+	hbShareSnap, err := svc.Heartbeat(ctx, "real-host", "v2.1.0", "198.51.100.2", roomID, rest.RoomHeartbeatRequest{
+		ClientID:     1,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, hbShareSnap.Room.Share)
+	assert.True(t, hbShareSnap.Room.Share.ExpiresAt.After(origExp))
+	assert.Equal(t, now.Add(30*time.Minute), hbShareSnap.Room.Share.ExpiresAt)
+
+	// Past original expiry (now + 15m = 35m after upload), share aupack is still present in Valkey.
+	now = now.Add(15 * time.Minute)
+	dl, err := svc.GetJoinDownload(ctx, roomID)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("pack-v3"), dl.Aupack)
+
+	// Host enables VC while guest-1 identity is still unresolved.
+	enabled := true
+	_, err = svc.UpdateVoice(ctx, "real-host", "v2.1.0", "198.51.100.2", roomID, rest.RoomVoiceUpdateRequest{
+		Enabled: &enabled,
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, dc.addedMembers, "555000333:300000000000000002")
+
+	// Once guest-1 identity resolves, guest heartbeat retries AddLobbyMember and sets InVoice=true.
+	identity["guest-1"] = "300000000000000002"
+	guestHB, err := svc.Heartbeat(ctx, "guest-1", "v2.1.0", "198.51.100.1", roomID, rest.RoomHeartbeatRequest{
+		ClientID:     2,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, dc.addedMembers, "555000333:300000000000000002")
+	var guestInVoice bool
+	for _, m := range guestHB.Room.Members {
+		if m.AccountID == "guest-1" {
+			guestInVoice = m.InVoice
+		}
+	}
+	assert.True(t, guestInVoice)
+}

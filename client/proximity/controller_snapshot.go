@@ -1,9 +1,12 @@
 package proximity
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,6 +83,8 @@ func (c *Controller) evaluateStep(now time.Time) {
 	defaultCfg := c.defaultCfg
 	stereoEnabled := c.stereoEnabled
 	localLauncherVer := c.launcherVersion
+	voiceCfg := maps.Clone(c.roomVoiceConfig)
+	roomMembers := slices.Clone(c.roomMembers)
 	prefs := UserAudioPrefs{
 		ParticipantVolumes: maps.Clone(c.userPrefs.ParticipantVolumes),
 		LocalMuted:         maps.Clone(c.userPrefs.LocalMuted),
@@ -96,7 +101,8 @@ func (c *Controller) evaluateStep(now time.Time) {
 		return
 	}
 
-	c.mapper.SyncMembers(lobbySnap.Members)
+	mergedMembers := mergeRoomMembersIntoLobbyMembers(lobbySnap.Members, roomMembers)
+	c.mapper.SyncMembers(mergedMembers)
 
 	var evalSnap *GameSnapshot
 	if ipcConn && snap != nil && now.Sub(snapAt) <= ipcStaleThreshold {
@@ -122,7 +128,13 @@ func (c *Controller) evaluateStep(now time.Time) {
 	if isLocalHost {
 		activeCfg = defaultCfg
 		hostVerified = true
-	} else if parsedCfg, resolvedUID, verified := DecodeHostConfigFromMember(lobbySnap.Members, hostClientID, c.mapper); verified {
+	} else if parsedCfg, ok := decodeRoomConfigFromMap(voiceCfg); ok {
+		activeCfg = parsedCfg
+		hostVerified = true
+		if mappedUID, found := c.mapper.DiscordUserByClientID(hostClientID); found {
+			hostUID = mappedUID
+		}
+	} else if parsedCfg, resolvedUID, verified := DecodeHostConfigFromMember(mergedMembers, hostClientID, c.mapper); verified {
 		activeCfg = parsedCfg
 		hostUID = resolvedUID
 		hostVerified = true
@@ -133,7 +145,10 @@ func (c *Controller) evaluateStep(now time.Time) {
 	if isLocalHost {
 		hostLauncherVer = localLauncherVer
 	} else if hostVerified {
-		rawHostVer := extractHostLauncherVersion(lobbySnap, hostUID)
+		rawHostVer := strings.TrimSpace(voiceCfg[MetaKeyLauncherVersion])
+		if rawHostVer == "" {
+			rawHostVer = extractHostLauncherVersion(lobbySnap, hostUID)
+		}
 		matched, normHost, _ := versioning.CheckLauncherVersionMatch(rawHostVer, localLauncherVer)
 		hostLauncherVer = normHost
 		launcherVerMismatch = !matched
@@ -224,6 +239,50 @@ func (c *Controller) evaluateStep(now time.Time) {
 	c.voice.ApplyTargets(targets)
 }
 
+func decodeRoomConfigFromMap(cfgMap map[string]string) (RoomConfig, bool) {
+	rawCfg := strings.TrimSpace(cfgMap[MetaKeyRoomConfig])
+	if rawCfg == "" {
+		return DefaultRoomConfig(), false
+	}
+	var parsed RoomConfig
+	if err := json.Unmarshal([]byte(rawCfg), &parsed); err != nil {
+		return DefaultRoomConfig(), false
+	}
+	return parsed.Sanitize(), true
+}
+
+func mergeRoomMembersIntoLobbyMembers(lobbyMembers []LobbyMemberInfo, roomMembers []RoomVoiceMember) []LobbyMemberInfo {
+	if len(roomMembers) == 0 {
+		return lobbyMembers
+	}
+	byUID := make(map[uint64]int, len(lobbyMembers))
+	out := make([]LobbyMemberInfo, len(lobbyMembers), len(lobbyMembers)+len(roomMembers))
+	for i, m := range lobbyMembers {
+		cp := m
+		cp.Metadata = maps.Clone(m.Metadata)
+		byUID[m.UserID] = i
+		out[i] = cp
+	}
+	for _, rm := range roomMembers {
+		if rm.DiscordUserID == 0 || rm.ClientID <= 0 {
+			continue
+		}
+		if idx, ok := byUID[rm.DiscordUserID]; ok {
+			if out[idx].Metadata == nil {
+				out[idx].Metadata = make(map[string]string, 1)
+			}
+			out[idx].Metadata[MemberMetaClientID] = strconv.Itoa(rm.ClientID)
+			continue
+		}
+		byUID[rm.DiscordUserID] = len(out)
+		out = append(out, LobbyMemberInfo{
+			UserID:   rm.DiscordUserID,
+			Metadata: map[string]string{MemberMetaClientID: strconv.Itoa(rm.ClientID)},
+		})
+	}
+	return out
+}
+
 func extractHostLauncherVersion(lobbySnap *LobbyStateSnapshot, hostUID uint64) string {
 	if lobbySnap == nil {
 		return ""
@@ -256,7 +315,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	snap := c.lastSnapshot
 	snapAt := c.lastSnapshotAt
 	legacy := c.legacyRoom
-	roomKey, _, _, _, _, hasReadyIDs := c.desiredRoomSessionLocked(now)
+	roomKey, _, _, hasReadyIDs := c.desiredRoomSessionLocked(now)
 	sameRoom := roomKey != "" && c.roomKey == roomKey
 	roomVCEnabled := sameRoom && c.roomVCEnabled
 	userOptedIn := sameRoom && c.userOptedIn
@@ -271,7 +330,7 @@ func (c *Controller) SnapshotViewState() ViewState {
 	}
 	roomDetectedAt := c.roomDetectedAt
 	lobbyID := c.activeLobbyID
-	joiningSecret := c.joiningSecret
+	serverLobbyID := c.roomDiscordLobbyID
 	callStartedLobbyID := c.callStartedLobbyID
 	manualDisconnected := c.manualDisconnected
 	isHost := c.isLocalHost
@@ -382,7 +441,9 @@ func (c *Controller) SnapshotViewState() ViewState {
 	} else {
 		vs.CallStatus = CallStatusDisconnected
 	}
-	vs.Joining = (joiningSecret != "") || (lobbyID != 0 && callStartedLobbyID == 0 && !manualDisconnected && roomVCEnabled && userOptedIn && vs.CallStatus == CallStatusDisconnected && !vs.RateLimited)
+	vs.Joining = (roomVCEnabled && userOptedIn && vs.DiscordLoggedIn && !manualDisconnected) &&
+		((lobbyID == 0 && serverLobbyID != 0) || (lobbyID != 0 && callStartedLobbyID == 0 && vs.CallStatus == CallStatusDisconnected)) &&
+		!vs.RateLimited
 	vs.ConnectedToVCRoom = vs.InGameRoom && roomVCEnabled && userOptedIn && vs.DiscordLoggedIn && !manualDisconnected
 	vs.NeedsHostEnablePrompt = vs.InGameRoom && inGameHost && hostVCFlagAllowed && !legacyIPCBlocked && !wasNonHostInRoom && !roomVCEnabled && !hostDefaultPrompted && hostPromptState == RoomDecisionUndecided && hasReadyIDs && !roomDetectedAt.IsZero() && now.Sub(roomDetectedAt) >= roomPromptSettleDelay
 	vs.NeedsGuestJoinPrompt = false
@@ -632,9 +693,11 @@ func (c *Controller) notifyUI(force bool) {
 func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 	now := time.Now()
 	c.mu.Lock()
+	roomID := c.roomID
 	roomKey := c.roomKey
+	serverLobbyID := c.roomDiscordLobbyID
 	roomVCEnabled := c.roomVCEnabled
-	roomSessionActive := c.roomSessionToken != ""
+	roomSessionActive := c.roomID != ""
 	roomSSEConnected := c.roomSSEConnected
 	roomEffectiveHostID := c.roomSessionEffectiveHost
 	roomAuthorizedHost := c.roomSessionAuthorizedHost
@@ -647,7 +710,6 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 	snapAt := c.lastSnapshotAt
 	legacy := c.legacyRoom
 	lobbyID := c.activeLobbyID
-	currentSecret := c.currentSecret
 	isHost := c.isLocalHost
 	hostVerified := c.hostVerified
 	rateLimitUntil := c.rateLimitUntil
@@ -660,7 +722,9 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 
 	ds := DiagnosticSnapshot{
 		GeneratedAt:              now,
+		RoomID:                   roomID,
 		RoomKey:                  roomKey,
+		ServerDiscordLobbyID:     serverLobbyID,
 		RoomVCEnabled:            roomVCEnabled,
 		RoomVoiceSessionActive:   roomSessionActive,
 		RoomVoiceSSEConnected:    roomSSEConnected,
@@ -686,13 +750,6 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 		},
 	}
 
-	if currentSecret != "" {
-		if len(currentSecret) > 12 {
-			ds.LobbySecretPrefix = currentSecret[:12] + "..."
-		} else {
-			ds.LobbySecretPrefix = currentSecret
-		}
-	}
 	if !snapAt.IsZero() {
 		ds.LastSnapshotAgeMs = now.Sub(snapAt).Milliseconds()
 	}

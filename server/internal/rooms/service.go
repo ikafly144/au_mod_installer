@@ -356,9 +356,28 @@ func (s *Service) JoinRoom(ctx context.Context, accountID, clientVersion, _ stri
 			LastSeenAt:   now,
 		}
 	} else {
-		member.ClientID = req.ClientID
-		member.HostClientID = req.HostClientID
+		if req.ClientID > 0 {
+			member.ClientID = req.ClientID
+		}
+		if req.HostClientID > 0 {
+			member.HostClientID = req.HostClientID
+		}
 		member.LastSeenAt = now
+	}
+
+	evType := rest.RoomEventMemberJoined
+	if alreadyMember {
+		evType = rest.RoomEventUpdated
+	}
+
+	room.Members[accountID] = member
+	if room.HostAccountID != accountID && req.ClientID > 0 && req.HostClientID == req.ClientID {
+		curHost := room.Members[room.HostAccountID]
+		if curHost.ClientID != req.HostClientID && (curHost.HostClientID == req.HostClientID || curHost.HostClientID == 0) {
+			setHostMember(room, accountID)
+			member = room.Members[accountID]
+			evType = rest.RoomEventHostChanged
+		}
 	}
 
 	if room.Voice.Enabled && room.Voice.Entitled && !member.InVoice {
@@ -396,15 +415,11 @@ func (s *Service) JoinRoom(ctx context.Context, accountID, clientVersion, _ stri
 	if err := s.store.saveRoom(ctx, room, s.roomTTL, s.memberTimeout); err != nil {
 		return nil, err
 	}
-	evType := rest.RoomEventMemberJoined
-	if alreadyMember {
-		evType = rest.RoomEventUpdated
-	}
 	s.store.publishEvent(ctx, room.ID, s.newEvent(evType, room, accountID, accountID, now))
 	return room.snapshotFor(accountID, now, true), nil
 }
 
-func (s *Service) Heartbeat(ctx context.Context, accountID, _, _ string, roomID string, req rest.RoomHeartbeatRequest) (*rest.RoomSnapshotResponse, error) {
+func (s *Service) Heartbeat(ctx context.Context, accountID, clientVersion, _ string, roomID string, req rest.RoomHeartbeatRequest) (*rest.RoomSnapshotResponse, error) {
 	roomID = strings.TrimSpace(roomID)
 	unlock := s.lockRoom(roomID)
 	defer unlock()
@@ -425,12 +440,20 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, _, _ string, roomID 
 		return nil, ErrNotMember
 	}
 
-	member.ClientID = req.ClientID
-	member.HostClientID = req.HostClientID
+	evType := ""
+	if req.ClientID > 0 && req.ClientID != member.ClientID {
+		member.ClientID = req.ClientID
+		if room.HostAccountID == accountID {
+			room.EffectiveHostClientID = member.ClientID
+		}
+		evType = rest.RoomEventUpdated
+	}
+	if req.HostClientID > 0 {
+		member.HostClientID = req.HostClientID
+	}
 	member.LastSeenAt = now
 	room.Members[accountID] = member
 
-	evType := ""
 	if room.HostAccountID == accountID {
 		if req.State != "" {
 			if req.State != rest.RoomStateLobby && req.State != rest.RoomStateInMatch {
@@ -445,12 +468,57 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, _, _ string, roomID 
 			room.Room = *req.Room
 			evType = rest.RoomEventUpdated
 		}
-		if req.HostClientID > 0 && req.HostClientID != req.ClientID {
+		if req.HostClientID > 0 && req.HostClientID != member.ClientID {
 			for otherID, other := range room.Members {
 				if otherID != accountID && other.ClientID == req.HostClientID {
 					setHostMember(room, otherID)
 					evType = rest.RoomEventHostChanged
 					break
+				}
+			}
+		}
+		if room.Share != nil {
+			refreshed, err := s.store.refreshShareAupackTTL(ctx, room.ID, s.shareTTL)
+			if err != nil {
+				slog.WarnContext(ctx, "Failed to refresh room share aupack TTL", "room_id", room.ID, "error", err)
+			} else if refreshed {
+				room.Share.ExpiresAt = now.Add(s.shareTTL)
+			} else {
+				room.Share = nil
+				evType = rest.RoomEventUpdated
+			}
+		}
+	}
+
+	if room.Voice.Enabled && room.Voice.Entitled && !member.InVoice {
+		allowed := true
+		if accountID != room.HostAccountID && s.policy != nil {
+			var policyErr error
+			allowed, policyErr = s.policy.CheckGuestJoin(ctx, accountID, clientVersion)
+			if policyErr != nil {
+				slog.WarnContext(ctx, "Guest join policy check failed during heartbeat voice retry", "room_id", room.ID, "account_id", accountID, "error", policyErr)
+				allowed = false
+			}
+		}
+		if allowed && s.discord != nil && s.identity != nil && room.Voice.DiscordLobbyID != "" {
+			discordUID, idErr := s.identity.ResolveDiscordSDKUserID(ctx, accountID)
+			if idErr != nil {
+				slog.WarnContext(ctx, "Could not resolve Discord user ID during heartbeat voice retry", "room_id", room.ID, "account_id", accountID, "error", idErr)
+			} else {
+				meta := map[string]string{"role": member.Role}
+				if member.ClientID > 0 {
+					meta["client_id"] = fmt.Sprintf("%d", member.ClientID)
+				}
+				if _, addErr := s.discord.AddLobbyMember(ctx, room.Voice.DiscordLobbyID, discordUID, meta, 0); addErr != nil {
+					slog.WarnContext(ctx, "Failed to add member to Discord lobby during heartbeat retry", "room_id", room.ID, "account_id", accountID, "error", addErr)
+				} else {
+					member = room.Members[accountID]
+					member.DiscordUserID = discordUID
+					member.InVoice = true
+					room.Members[accountID] = member
+					if evType == "" {
+						evType = rest.RoomEventUpdated
+					}
 				}
 			}
 		}

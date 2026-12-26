@@ -73,12 +73,24 @@ func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision prox
 		slog.Error("Failed to parse join URI", "error", err, "uri", s)
 		return
 	}
+	serverBase := l.state.Rest.ServerBaseURL()
 	sessionID := uri.Query().Get("session_id")
 	if sessionID == "" {
 		path := strings.TrimPrefix(uri.Path, "/")
-		if after, ok := strings.CutPrefix(path, "v2/"); ok {
-			sessionID = after
-		} else if after, ok := strings.CutPrefix(path, "v1/"); ok {
+		if idx := strings.Index(path, "rooms/"); idx >= 0 {
+			restPath := path[idx+len("rooms/"):]
+			if rid, _, _ := strings.Cut(restPath, "/"); rid != "" {
+				sessionID = rid
+				if uri.Scheme != "" && uri.Host != "" {
+					prefix := strings.TrimSuffix(path[:idx], "/")
+					if prefix != "" {
+						serverBase = uri.Scheme + "://" + uri.Host + "/" + prefix
+					} else {
+						serverBase = uri.Scheme + "://" + uri.Host
+					}
+				}
+			}
+		} else if after, ok := strings.CutPrefix(path, "v3/"); ok {
 			sessionID = after
 		} else if !strings.Contains(path, "/") && path != "" {
 			sessionID = path
@@ -89,7 +101,7 @@ func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision prox
 	}
 	gameLink := &core.JoinGameLink{
 		SessionID:  sessionID,
-		ServerBase: l.state.Rest.ServerBaseURL(),
+		ServerBase: serverBase,
 	}
 	l.handleGameLinkWithVoiceDecision(gameLink, presetDecision, allowDiscordFallback)
 }
@@ -564,7 +576,7 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 			}
 			sameVoiceServer := l.state != nil && l.state.Rest != nil && profiles.SameAPIServerBase(joinURI.ServerBase, l.state.Rest.ServerBaseURL())
 			if joinInfo != nil && joinInfo.VoiceEnabled && sameVoiceServer {
-				loggedIn := l.state.Core != nil && l.state.Core.DiscordService != nil && l.state.Core.DiscordService.IsLoggedIn()
+				loggedIn := l.state.Core != nil && l.state.Core.DiscordService != nil && l.state.Core.DiscordService.IsSessionActive()
 				msgText := lang.LocalizeKey("voice.join_prompt.message", "Proximity voice chat is enabled in this room. Join voice chat when entering?")
 				if !loggedIn {
 					msgText = lang.LocalizeKey("voice.join_prompt.message_login_required", "Proximity voice chat is enabled in this room. Sign in with Discord to join voice chat.")
