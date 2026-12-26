@@ -24,6 +24,9 @@ var (
 	ErrDiscordNotConfigured       = errors.New("discord integration not configured")
 	ErrDiscordUserNonProvisional  = errors.New("discord user is already merged into a non-provisional account")
 	ErrDiscordAlreadyLinked       = errors.New("discord account already linked to another account")
+	ErrBlocked                    = errors.New("user is blocked")
+	ErrAlreadyFriends             = errors.New("users are already friends")
+	ErrFriendRequestExists        = errors.New("friend request already exists")
 )
 
 type Client interface {
@@ -58,4 +61,23 @@ type Client interface {
 	DeleteRoomShare(ctx context.Context, roomID string) error
 	GetRoomJoinDownload(ctx context.Context, roomID string) (*rest.RoomJoinDownloadResponse, error)
 	SubscribeRoomEvents(ctx context.Context, roomID string, onSnapshot func(rest.RoomSnapshotResponse), onEvent func(rest.RoomEvent)) error
+	GetMyProfile(ctx context.Context) (*rest.UserProfileView, error)
+	UpdateMyProfile(ctx context.Context, req rest.UpdateProfileRequest) (*rest.UserProfileView, error)
+	RotateFriendCode(ctx context.Context) (*rest.RotateFriendCodeResponse, error)
+	UpdateMyPresence(ctx context.Context, req rest.UpdatePresenceRequest) (*rest.PresenceState, error)
+	ListRecentPlayers(ctx context.Context) (*rest.RecentPlayersResponse, error)
+	ListFriends(ctx context.Context) (*rest.FriendsListResponse, error)
+	RemoveFriend(ctx context.Context, accountID string) error
+	ListFriendRequests(ctx context.Context) (*rest.FriendRequestsListResponse, error)
+	SendFriendRequest(ctx context.Context, req rest.CreateFriendRequest) (*rest.FriendRequestView, error)
+	AcceptFriendRequest(ctx context.Context, requestID string) (*rest.FriendView, error)
+	DeclineFriendRequest(ctx context.Context, requestID string) error
+	CancelFriendRequest(ctx context.Context, requestID string) error
+	ListBlocks(ctx context.Context) (*rest.BlocksListResponse, error)
+	AddBlock(ctx context.Context, accountID string) error
+	RemoveBlock(ctx context.Context, accountID string) error
+	SendRoomInvite(ctx context.Context, roomID string, targetAccountID string) error
+	SendRoomJoinRequest(ctx context.Context, roomID string) (*rest.RoomJoinRequestResponse, error)
+	ReplyRoomJoinRequest(ctx context.Context, roomID string, requesterAccountID string, approve bool) error
+	SubscribeUserEvents(ctx context.Context, onEvent func(rest.UserEvent)) error
 }
