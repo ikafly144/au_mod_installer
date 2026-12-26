@@ -22,6 +22,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/discordapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/friends"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/config"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/db"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/migrations"
@@ -271,8 +272,9 @@ func runServer(ctx context.Context, args []string) error {
 		slog.InfoContext(ctx, "Configured Discord API v10 client", "app_id", cfg.DiscordAppID)
 	}
 
+	authStore := auth.NewSQLStore(pg.SQL)
 	authSvc, err := auth.NewService(auth.ServiceOptions{
-		Store:              auth.NewSQLStore(pg.SQL),
+		Store:              authStore,
 		Tokens:             tokenMgr,
 		Limiter:            limiter,
 		Valkey:             vkStore,
@@ -304,6 +306,18 @@ func runServer(ctx context.Context, args []string) error {
 	roomsV3Svc.StartReaper()
 	defer roomsV3Svc.Close()
 
+	friendsSvc, err := friends.NewService(friends.ServiceOptions{
+		Store:           friends.NewSQLStore(pg.SQL),
+		Valkey:          vkStore,
+		Limiter:         limiter,
+		DiscordIdentity: authStore,
+		Rooms:           roomInviteAdapter{rooms: roomsV3Svc},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to initialize friends service: %w", err)
+	}
+	roomsV3Svc.SetCoPlayerRecorder(friendsSvc.RecordCoPlayers)
+
 	versionSvc := catalog.NewVersionInfoService(catalog.VersionInfoOptions{
 		HTTPClient: &http.Client{Timeout: 10 * time.Second},
 		Token:      cfg.GitHubToken,
@@ -320,6 +334,7 @@ func runServer(ctx context.Context, args []string) error {
 		Catalog:     catalogSvc,
 		Rooms:       roomsSvc,
 		RoomsV3:     roomsV3Svc,
+		Friends:     friendsSvc,
 		VersionInfo: versionSvc,
 		Auth:        authSvc,
 		Flags:       flagsSvc,
@@ -432,4 +447,26 @@ func runServer(ctx context.Context, args []string) error {
 
 	slog.InfoContext(ctx, "Server exiting")
 	return nil
+}
+
+type roomInviteAdapter struct {
+	rooms *rooms.Service
+}
+
+func (a roomInviteAdapter) GetRoomInviteInfo(ctx context.Context, roomID string) (*friends.RoomInviteInfo, error) {
+	summary, err := a.rooms.GetRoomInviteSummary(ctx, roomID)
+	if err != nil {
+		if errors.Is(err, rooms.ErrRoomNotFound) || errors.Is(err, rooms.ErrRoomClosed) {
+			return nil, friends.ErrRoomNotFound
+		}
+		return nil, err
+	}
+	return &friends.RoomInviteInfo{
+		RoomID:         summary.RoomID,
+		HostAccountID:  summary.HostAccountID,
+		Visibility:     summary.Visibility,
+		ShareAvailable: summary.ShareAvailable,
+		VoiceEnabled:   summary.VoiceEnabled,
+		MemberIDs:      summary.MemberIDs,
+	}, nil
 }

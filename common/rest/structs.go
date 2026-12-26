@@ -20,6 +20,8 @@ const (
 	ErrorCodeDiscordUserNonProvisional = "discord_user_non_provisional"
 	ErrorCodeDiscordAlreadyLinked      = "discord_already_linked"
 	ErrorCodeDiscordUpstreamError      = "discord_upstream_error"
+	ErrorCodeBlocked                   = "blocked"
+	ErrorCodeAlreadyFriends            = "already_friends"
 
 	FlagProximityVoiceHostEnabled      = "proximity_voice.host_enabled"
 	FlagProximityVoiceGuestJoinEnabled = "proximity_voice.guest_join_enabled"

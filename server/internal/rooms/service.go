@@ -65,10 +65,74 @@ type Service struct {
 	locksMu sync.Mutex
 	locks   map[string]*roomLockEntry
 
+	coPlayerMu       sync.RWMutex
+	coPlayerRecorder func(ctx context.Context, accountIDs []string)
+
 	reaperOnce sync.Once
 	closeOnce  sync.Once
 	stopCh     chan struct{}
 	wg         sync.WaitGroup
+}
+
+// RoomInviteSummary exposes minimal room metadata for friend invites and join requests.
+type RoomInviteSummary struct {
+	RoomID         string
+	HostAccountID  string
+	Visibility     string
+	ShareAvailable bool
+	VoiceEnabled   bool
+	MemberIDs      map[string]bool
+}
+
+// SetCoPlayerRecorder registers a callback invoked when a member joins a room with >= 2 members.
+func (s *Service) SetCoPlayerRecorder(fn func(ctx context.Context, accountIDs []string)) {
+	s.coPlayerMu.Lock()
+	s.coPlayerRecorder = fn
+	s.coPlayerMu.Unlock()
+}
+
+func (s *Service) recordCoPlayers(ctx context.Context, members map[string]RoomMember) {
+	if len(members) < 2 {
+		return
+	}
+	s.coPlayerMu.RLock()
+	fn := s.coPlayerRecorder
+	s.coPlayerMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	ids := make([]string, 0, len(members))
+	for id := range members {
+		ids = append(ids, id)
+	}
+	fn(ctx, ids)
+}
+
+// GetRoomInviteSummary returns minimal metadata for friend invites and join requests.
+func (s *Service) GetRoomInviteSummary(ctx context.Context, roomID string) (*RoomInviteSummary, error) {
+	room, hit, err := s.store.loadRoom(ctx, strings.TrimSpace(roomID))
+	if err != nil {
+		return nil, err
+	}
+	if !hit {
+		return nil, ErrRoomNotFound
+	}
+	now := s.now().UTC()
+	if room.State == rest.RoomStateClosed || !now.Before(room.ExpiresAt) {
+		return nil, ErrRoomClosed
+	}
+	memberIDs := make(map[string]bool, len(room.Members))
+	for id := range room.Members {
+		memberIDs[id] = true
+	}
+	return &RoomInviteSummary{
+		RoomID:         room.ID,
+		HostAccountID:  room.HostAccountID,
+		Visibility:     room.Visibility,
+		ShareAvailable: room.Share != nil && now.Before(room.Share.ExpiresAt),
+		VoiceEnabled:   room.Voice.Enabled,
+		MemberIDs:      memberIDs,
+	}, nil
 }
 
 // NewService creates a v3 Rooms Service.
@@ -415,6 +479,7 @@ func (s *Service) JoinRoom(ctx context.Context, accountID, clientVersion, _ stri
 	if err := s.store.saveRoom(ctx, room, s.roomTTL, s.memberTimeout); err != nil {
 		return nil, err
 	}
+	s.recordCoPlayers(ctx, room.Members)
 	s.store.publishEvent(ctx, room.ID, s.newEvent(evType, room, accountID, accountID, now))
 	return room.snapshotFor(accountID, now, true), nil
 }
