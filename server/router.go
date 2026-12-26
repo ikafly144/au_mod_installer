@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 
@@ -15,6 +16,8 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	flagshttp "github.com/ikafly144/au_mod_installer/v2/server/internal/flags/httpapi"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/friends"
+	friendshttp "github.com/ikafly144/au_mod_installer/v2/server/internal/friends/httpapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/rooms"
 	roomshttp "github.com/ikafly144/au_mod_installer/v2/server/internal/rooms/httpapi"
@@ -24,6 +27,7 @@ type RouterDeps struct {
 	Catalog     *catalog.Service
 	Rooms       *roomlegacy.Service
 	RoomsV3     *rooms.Service
+	Friends     *friends.Service
 	VersionInfo catalog.VersionInfoProvider
 	Auth        *auth.Service
 	Flags       *flags.Service
@@ -192,6 +196,13 @@ func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.Ha
 					BuildDeepLink: func(ctx *gin.Context, roomID, errorType string) string {
 						serverBase := absoluteURL(ctx, combinePath(pathPrefix, mountBasePath, ""), trustProxyHeaders)
 						return buildJoinGameDeepLink(rest.APIVersionV3, serverBase, roomID, errorType)
+					},
+				})
+			}
+			if deps.Friends != nil {
+				friendshttp.RegisterV3Routes(api, deps.Auth, deps.Friends, friendshttp.RouteOptions{
+					BuildRoomJoinURL: func(ctx *gin.Context, roomID string) string {
+						return absoluteURL(ctx, combinePath(pathPrefix, mountBasePath, "/rooms/"+url.PathEscape(roomID)+"/join"), trustProxyHeaders)
 					},
 				})
 			}
