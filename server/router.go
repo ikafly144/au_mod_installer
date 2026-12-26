@@ -16,11 +16,14 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	flagshttp "github.com/ikafly144/au_mod_installer/v2/server/internal/flags/httpapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/rooms"
+	roomshttp "github.com/ikafly144/au_mod_installer/v2/server/internal/rooms/httpapi"
 )
 
 type RouterDeps struct {
 	Catalog     *catalog.Service
 	Rooms       *roomlegacy.Service
+	RoomsV3     *rooms.Service
 	VersionInfo catalog.VersionInfoProvider
 	Auth        *auth.Service
 	Flags       *flags.Service
@@ -179,6 +182,18 @@ func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.Ha
 			authhttp.RegisterDiscordV3Routes(api, deps.Auth)
 			if deps.Flags != nil {
 				flagshttp.RegisterPublicRoutes(api, deps.Auth, deps.Flags)
+			}
+			if deps.RoomsV3 != nil {
+				roomshttp.RegisterV3Routes(api, deps.Auth, deps.RoomsV3, roomshttp.RouteOptions{
+					BuildURL: func(ctx *gin.Context, routePath string) string {
+						return absoluteURL(ctx, combinePath(pathPrefix, mountBasePath, routePath), trustProxyHeaders)
+					},
+					JoinHTML: joinGameHTML,
+					BuildDeepLink: func(ctx *gin.Context, roomID, errorType string) string {
+						serverBase := absoluteURL(ctx, combinePath(pathPrefix, mountBasePath, ""), trustProxyHeaders)
+						return buildJoinGameDeepLink(rest.APIVersionV3, serverBase, roomID, errorType)
+					},
+				})
 			}
 		}
 	}

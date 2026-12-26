@@ -1,0 +1,136 @@
+package rooms
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json/v2"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
+)
+
+const (
+	roomKeyPrefix      = "v3:room:"
+	roomKeyIndexPrefix = "v3:room_key:"
+	roomShareSuffix    = ":aupack"
+	roomEventsPrefix   = "v3:room_events:"
+	activeIndexKey     = "v3:rooms:active_index"
+)
+
+type store struct {
+	vk valkey.Store
+}
+
+func roomRedisKey(roomID string) string      { return roomKeyPrefix + roomID }
+func roomIndexKey(roomKey string) string     { return roomKeyIndexPrefix + roomKey }
+func roomShareKey(roomID string) string      { return roomKeyPrefix + roomID + roomShareSuffix }
+func roomEventChannel(roomID string) string  { return roomEventsPrefix + roomID }
+func vcCapacityRoomKey(roomID string) string { return "v3:" + roomID }
+
+func (st *store) saveRoom(ctx context.Context, room *Room, ttl time.Duration, memberTimeout time.Duration) error {
+	raw, err := json.Marshal(room)
+	if err != nil {
+		return fmt.Errorf("marshal room: %w", err)
+	}
+	effTTL := max(ttl, time.Second)
+	if err := st.vk.Set(ctx, roomRedisKey(room.ID), string(raw), effTTL); err != nil {
+		return fmt.Errorf("save room: %w", err)
+	}
+	if room.RoomKey != "" {
+		if err := st.vk.Set(ctx, roomIndexKey(room.RoomKey), room.ID, effTTL); err != nil {
+			slog.WarnContext(ctx, "Failed to refresh room_key index TTL", "room_id", room.ID, "error", err)
+		}
+	}
+	if err := st.vk.ZAdd(ctx, activeIndexKey, room.ID, room.nextCheckScore(memberTimeout)); err != nil {
+		return fmt.Errorf("update active room index: %w", err)
+	}
+	return nil
+}
+
+func (st *store) loadRoom(ctx context.Context, roomID string) (*Room, bool, error) {
+	raw, hit, err := st.vk.Get(ctx, roomRedisKey(roomID))
+	if err != nil {
+		return nil, false, err
+	}
+	if !hit {
+		return nil, false, nil
+	}
+	var room Room
+	if err := json.Unmarshal([]byte(raw), &room); err != nil {
+		return nil, false, fmt.Errorf("decode room %s: %w", roomID, err)
+	}
+	if room.Members == nil {
+		room.Members = make(map[string]RoomMember)
+	}
+	return &room, true, nil
+}
+
+func (st *store) deleteRoom(ctx context.Context, room *Room) error {
+	keys := []string{roomRedisKey(room.ID), roomShareKey(room.ID)}
+	if room.RoomKey != "" {
+		keys = append(keys, roomIndexKey(room.RoomKey))
+	}
+	if err := st.vk.Del(ctx, keys...); err != nil {
+		return err
+	}
+	return st.vk.ZRem(ctx, activeIndexKey, room.ID)
+}
+
+func (st *store) removeActiveIndex(ctx context.Context, roomID string) error {
+	return st.vk.ZRem(ctx, activeIndexKey, roomID)
+}
+
+func (st *store) setRoomKeyNX(ctx context.Context, roomKey, roomID string, ttl time.Duration) (bool, error) {
+	return st.vk.SetNX(ctx, roomIndexKey(roomKey), roomID, max(ttl, time.Second))
+}
+
+func (st *store) getRoomIDByKey(ctx context.Context, roomKey string) (string, bool, error) {
+	return st.vk.Get(ctx, roomIndexKey(roomKey))
+}
+
+func (st *store) delRoomKey(ctx context.Context, roomKey string) error {
+	return st.vk.Del(ctx, roomIndexKey(roomKey))
+}
+
+func (st *store) saveShareAupack(ctx context.Context, roomID string, data []byte, ttl time.Duration) error {
+	encoded := base64.StdEncoding.EncodeToString(data)
+	return st.vk.Set(ctx, roomShareKey(roomID), encoded, max(ttl, time.Second))
+}
+
+func (st *store) loadShareAupack(ctx context.Context, roomID string) ([]byte, bool, error) {
+	encoded, hit, err := st.vk.Get(ctx, roomShareKey(roomID))
+	if err != nil || !hit {
+		return nil, hit, err
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, false, fmt.Errorf("decode share aupack: %w", err)
+	}
+	return data, true, nil
+}
+
+func (st *store) deleteShareAupack(ctx context.Context, roomID string) error {
+	return st.vk.Del(ctx, roomShareKey(roomID))
+}
+
+func (st *store) listDueRooms(ctx context.Context, maxScoreUnix int64) ([]string, error) {
+	return st.vk.ZRangeByScore(ctx, activeIndexKey, 0, maxScoreUnix)
+}
+
+func (st *store) publishEvent(ctx context.Context, roomID string, ev rest.RoomEvent) {
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		slog.WarnContext(ctx, "Failed to marshal v3 room event", "room_id", roomID, "type", ev.Type, "error", err)
+		return
+	}
+	if err := st.vk.Publish(ctx, roomEventChannel(roomID), string(payload)); err != nil {
+		slog.WarnContext(ctx, "Failed to publish v3 room event", "room_id", roomID, "type", ev.Type, "error", err)
+	}
+}
+
+func (st *store) subscribeEvents(ctx context.Context, roomID string) (<-chan valkey.PubSubMessage, func(), error) {
+	return st.vk.Subscribe(ctx, roomEventChannel(roomID))
+}

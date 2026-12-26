@@ -1,0 +1,207 @@
+package rooms
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ikafly144/au_mod_installer/v2/common/rest"
+)
+
+const (
+	DefaultRoomTTL           = 10 * time.Minute
+	DefaultMemberTimeout     = 90 * time.Second
+	DefaultShareTTL          = 30 * time.Minute
+	DefaultReaperInterval    = 15 * time.Second
+	MaxRoomMembers           = 32
+	MaxShareAupackBytes      = 10 << 20 // 10 MiB
+	RoomSSEKeepaliveInterval = 25 * time.Second
+	RoomSSEWriteTimeout      = 10 * time.Second
+)
+
+var (
+	ErrInvalidInput         = errors.New("invalid room input")
+	ErrRoomNotFound         = errors.New("room not found")
+	ErrRoomClosed           = errors.New("room closed")
+	ErrRoomFull             = errors.New("room member limit reached")
+	ErrNotMember            = errors.New("caller is not a room member")
+	ErrNotHost              = errors.New("caller is not room host")
+	ErrForbidden            = errors.New("forbidden")
+	ErrRateLimited          = errors.New("rate limited")
+	ErrFeatureNotEnabled    = errors.New("feature not enabled")
+	ErrVCCapacityReached    = errors.New("active vc room capacity reached")
+	ErrDiscordNotConfigured = errors.New("discord integration not configured")
+	ErrDiscordUpstream      = errors.New("discord upstream error")
+	ErrShareNotFound        = errors.New("shared game not found")
+	ErrShareExpired         = errors.New("shared game expired")
+)
+
+// VoicePolicy enforces feature flags and global active VC room capacity.
+type VoicePolicy interface {
+	CheckHostEnable(ctx context.Context, accountID, clientVersion string) (allowed bool, maxRooms int64, err error)
+	GlobalMaxActiveVCRooms(ctx context.Context) (int64, error)
+	CheckGuestJoin(ctx context.Context, accountID, clientVersion string) (bool, error)
+	AcquireActiveVCRoom(ctx context.Context, roomKey string, maxRooms int64) (bool, error)
+	TouchActiveVCRoom(ctx context.Context, roomKey string) (bool, error)
+	ReleaseActiveVCRoom(ctx context.Context, roomKey string) error
+}
+
+// DiscordIdentityResolver returns a server-verified Discord SDK user ID (snowflake) for an account.
+type DiscordIdentityResolver interface {
+	ResolveDiscordSDKUserID(ctx context.Context, accountID string) (string, error)
+}
+
+type RoomMember struct {
+	AccountID     string    `json:"account_id"`
+	DiscordUserID string    `json:"discord_user_id,omitempty"`
+	ClientID      int       `json:"client_id"`
+	HostClientID  int       `json:"host_client_id,omitempty"`
+	Role          string    `json:"role"`
+	InVoice       bool      `json:"in_voice"`
+	Attested      bool      `json:"attested"`
+	JoinedAt      time.Time `json:"joined_at"`
+	LastSeenAt    time.Time `json:"last_seen_at"`
+}
+
+type RoomVoice struct {
+	Enabled            bool              `json:"enabled"`
+	Entitled           bool              `json:"entitled"`
+	DiscordLobbyID     string            `json:"discord_lobby_id,omitempty"`
+	DiscordLobbySecret string            `json:"discord_lobby_secret,omitempty"`
+	Config             map[string]string `json:"config,omitempty"`
+}
+
+type RoomShare struct {
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type Room struct {
+	ID                    string                `json:"id"`
+	RoomKey               string                `json:"room_key,omitempty"`
+	State                 string                `json:"state"`
+	Version               uint64                `json:"version"`
+	Visibility            string                `json:"visibility"`
+	HostAccountID         string                `json:"host_account_id"`
+	EffectiveHostClientID int                   `json:"effective_host_client_id"`
+	Room                  rest.RoomInfo         `json:"room"`
+	Voice                 RoomVoice             `json:"voice"`
+	Share                 *RoomShare            `json:"share,omitempty"`
+	Members               map[string]RoomMember `json:"members"`
+	CreatedAt             time.Time             `json:"created_at"`
+	UpdatedAt             time.Time             `json:"updated_at"`
+	ExpiresAt             time.Time             `json:"expires_at"`
+}
+
+func isValidRoomKeyHex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeVisibility(v string) (string, bool) {
+	switch strings.TrimSpace(strings.ToLower(v)) {
+	case "", rest.RoomVisibilityInviteOnly:
+		return rest.RoomVisibilityInviteOnly, true
+	case rest.RoomVisibilityPublic:
+		return rest.RoomVisibilityPublic, true
+	default:
+		return "", false
+	}
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	maps.Copy(dst, src)
+	return dst
+}
+
+func (r *Room) toView(now time.Time, includePrivate bool) rest.RoomView {
+	view := rest.RoomView{
+		RoomID:                r.ID,
+		State:                 r.State,
+		Version:               r.Version,
+		Visibility:            r.Visibility,
+		HostAccountID:         r.HostAccountID,
+		EffectiveHostClientID: r.EffectiveHostClientID,
+		Room:                  r.Room,
+		Voice: rest.RoomVoiceView{
+			Enabled:  r.Voice.Enabled,
+			Entitled: r.Voice.Entitled,
+			Config:   cloneStringMap(r.Voice.Config),
+		},
+		Members:   []rest.RoomMemberView{},
+		CreatedAt: r.CreatedAt,
+		UpdatedAt: r.UpdatedAt,
+		ExpiresAt: r.ExpiresAt,
+	}
+	if r.Share != nil && now.Before(r.Share.ExpiresAt) {
+		view.Share = &rest.RoomShareView{
+			Available: true,
+			ExpiresAt: r.Share.ExpiresAt,
+		}
+	}
+	if includePrivate {
+		view.RoomKey = r.RoomKey
+		view.Voice.DiscordLobbyID = r.Voice.DiscordLobbyID
+		members := make([]rest.RoomMemberView, 0, len(r.Members))
+		for _, m := range r.Members {
+			members = append(members, rest.RoomMemberView{
+				AccountID:     m.AccountID,
+				DiscordUserID: m.DiscordUserID,
+				ClientID:      m.ClientID,
+				Role:          m.Role,
+				InVoice:       m.InVoice,
+				Attested:      m.Attested,
+				JoinedAt:      m.JoinedAt,
+				LastSeenAt:    m.LastSeenAt,
+			})
+		}
+		slices.SortFunc(members, func(a, b rest.RoomMemberView) int {
+			if cmp := a.JoinedAt.Compare(b.JoinedAt); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.AccountID, b.AccountID)
+		})
+		view.Members = members
+	}
+	return view
+}
+
+func (r *Room) snapshotFor(accountID string, now time.Time, includePrivate bool) *rest.RoomSnapshotResponse {
+	role := ""
+	isHost := false
+	if m, ok := r.Members[accountID]; ok {
+		role = m.Role
+		isHost = r.HostAccountID == accountID
+	}
+	return &rest.RoomSnapshotResponse{
+		Room:             r.toView(now, includePrivate),
+		SelfRole:         role,
+		IsAuthorizedHost: isHost,
+	}
+}
+
+func (r *Room) nextCheckScore(memberTimeout time.Duration) int64 {
+	earliest := r.ExpiresAt
+	for _, m := range r.Members {
+		due := m.LastSeenAt.Add(memberTimeout)
+		if due.Before(earliest) {
+			earliest = due
+		}
+	}
+	return earliest.Unix()
+}

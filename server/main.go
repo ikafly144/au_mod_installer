@@ -28,6 +28,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/roomlegacy"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/rooms"
 	gormrepo "github.com/ikafly144/au_mod_installer/v2/server/repository/gorm"
 )
 
@@ -274,6 +275,7 @@ func runServer(ctx context.Context, args []string) error {
 		Store:              auth.NewSQLStore(pg.SQL),
 		Tokens:             tokenMgr,
 		Limiter:            limiter,
+		Valkey:             vkStore,
 		IPHashSalt:         cfg.IPHashSalt,
 		RefreshTTL:         cfg.RefreshTokenTTL,
 		Discord:            discordClient,
@@ -286,7 +288,21 @@ func runServer(ctx context.Context, args []string) error {
 	flagsSvc := flags.NewService(flags.NewSQLStore(pg.SQL), vkStore)
 	flagsSvc.SetDiscordIdentityLookup(authSvc)
 	auditStore := audit.NewSQLStore(pg.SQL)
-	roomsSvc.SetVoicePolicy(flags.NewRoomVoicePolicy(authSvc, flagsSvc))
+	voicePolicy := flags.NewRoomVoicePolicy(authSvc, flagsSvc)
+	roomsSvc.SetVoicePolicy(voicePolicy)
+
+	roomsV3Svc, err := rooms.NewService(rooms.ServiceOptions{
+		Valkey:      vkStore,
+		Limiter:     limiter,
+		Discord:     discordClient,
+		Identity:    authSvc,
+		VoicePolicy: voicePolicy,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to initialize v3 rooms service: %w", err)
+	}
+	roomsV3Svc.StartReaper()
+	defer roomsV3Svc.Close()
 
 	versionSvc := catalog.NewVersionInfoService(catalog.VersionInfoOptions{
 		HTTPClient: &http.Client{Timeout: 10 * time.Second},
@@ -303,6 +319,7 @@ func runServer(ctx context.Context, args []string) error {
 	handler, err := newRouter(RouterDeps{
 		Catalog:     catalogSvc,
 		Rooms:       roomsSvc,
+		RoomsV3:     roomsV3Svc,
 		VersionInfo: versionSvc,
 		Auth:        authSvc,
 		Flags:       flagsSvc,
@@ -394,6 +411,7 @@ func runServer(ctx context.Context, args []string) error {
 	}
 
 	slog.InfoContext(ctx, "Server shutting down")
+	roomsV3Svc.Close()
 	roomsSvc.Close()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)

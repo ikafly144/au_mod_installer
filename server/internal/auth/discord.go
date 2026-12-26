@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,7 +32,104 @@ const (
 	discordTransientMaxAttempts = 3
 	discordRetryBaseDelay       = 150 * time.Millisecond
 	discordRetryMaxDelay        = 2 * time.Second
+	provDiscordUIDKeyPrefix     = "auth:prov_discord_uid:"
 )
+
+func isNumericSnowflake(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func extractJWTSubject(idToken string) string {
+	parts := strings.Split(strings.TrimSpace(idToken), ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return ""
+	}
+	sub := strings.TrimSpace(claims.Sub)
+	if !isNumericSnowflake(sub) {
+		return ""
+	}
+	return sub
+}
+
+func (s *Service) cacheProvisionalDiscordUID(ctx context.Context, accountID, discordUserID string, expiresIn int) {
+	if s.valkey == nil || accountID == "" || !isNumericSnowflake(discordUserID) {
+		return
+	}
+	ttl := max(time.Duration(expiresIn)*time.Second, time.Hour)
+	if err := s.valkey.Set(ctx, provDiscordUIDKeyPrefix+accountID, discordUserID, ttl); err != nil {
+		slog.WarnContext(ctx, "Failed to cache provisional Discord user ID", "error", err)
+	}
+}
+
+func (s *Service) resolveProvisionalTokenUID(ctx context.Context, tok *discordapi.ProvisionalTokenResponse) (string, error) {
+	if tok == nil {
+		return "", fmt.Errorf("%w: empty provisional token response", ErrDiscordUpstream)
+	}
+	if sub := extractJWTSubject(tok.IDToken); sub != "" {
+		return sub, nil
+	}
+	user, err := s.getCurrentDiscordUserWithRetry(ctx, tok.AccessToken)
+	if err != nil {
+		return "", mapDiscordError(err)
+	}
+	if !isNumericSnowflake(user.ID) {
+		return "", fmt.Errorf("%w: invalid provisional discord user id", ErrDiscordUpstream)
+	}
+	return user.ID, nil
+}
+
+// ResolveDiscordSDKUserID returns the server-verified Discord SDK user ID (snowflake)
+// for accountID, preferring a linked full Discord account and falling back to a cached
+// or freshly resolved Bot-issued provisional account ID.
+func (s *Service) ResolveDiscordSDKUserID(ctx context.Context, accountID string) (string, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return "", ErrAccountNotFound
+	}
+	if linkedID, ok, err := s.store.GetCredentialSubject(ctx, accountID, ProviderDiscord); err != nil {
+		return "", err
+	} else if ok && isNumericSnowflake(linkedID) {
+		return linkedID, nil
+	}
+	if s.valkey != nil {
+		if cached, hit, err := s.valkey.Get(ctx, provDiscordUIDKeyPrefix+accountID); err != nil {
+			slog.WarnContext(ctx, "Failed to read cached provisional Discord user ID", "error", err)
+		} else if hit && isNumericSnowflake(cached) {
+			return cached, nil
+		}
+	}
+	if s.discord == nil {
+		return "", ErrDiscordNotConfigured
+	}
+	tok, err := s.discord.IssueProvisionalToken(ctx, accountID)
+	if err != nil {
+		return "", mapDiscordError(err)
+	}
+	uid, err := s.resolveProvisionalTokenUID(ctx, tok)
+	if err != nil {
+		return "", err
+	}
+	s.cacheProvisionalDiscordUID(ctx, accountID, uid, tok.ExpiresIn)
+	return uid, nil
+}
 
 // GetDiscordUserID returns the server-verified Discord snowflake linked to accountID, if any.
 func (s *Service) GetDiscordUserID(ctx context.Context, accountID string) (string, bool, error) {
@@ -150,6 +249,12 @@ func (s *Service) IssueDiscordProvisionalToken(ctx context.Context, accountID, i
 	if err != nil {
 		return nil, mapDiscordError(err)
 	}
+	uid, uidErr := s.resolveProvisionalTokenUID(ctx, tok)
+	if uidErr != nil {
+		slog.WarnContext(ctx, "Could not resolve Discord snowflake for provisional token", "error", uidErr)
+	} else {
+		s.cacheProvisionalDiscordUID(ctx, acc.ID, uid, tok.ExpiresIn)
+	}
 	now := s.now().UTC()
 	return &rest.AuthDiscordProvisionalTokenResponse{
 		AccessToken:    tok.AccessToken,
@@ -157,6 +262,7 @@ func (s *Service) IssueDiscordProvisionalToken(ctx context.Context, accountID, i
 		ExpiresIn:      tok.ExpiresIn,
 		ExpiresAt:      now.Add(time.Duration(tok.ExpiresIn) * time.Second),
 		ExternalUserID: acc.ID,
+		DiscordUserID:  uid,
 		Scopes:         tok.Scope,
 	}, nil
 }

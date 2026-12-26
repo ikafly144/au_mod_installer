@@ -140,6 +140,7 @@ type AuthDiscordProvisionalTokenResponse struct {
 	ExpiresIn      int       `json:"expires_in"`
 	ExpiresAt      time.Time `json:"expires_at"`
 	ExternalUserID string    `json:"external_user_id"`
+	DiscordUserID  string    `json:"discord_user_id,omitempty"`
 	Scopes         string    `json:"scopes,omitempty"`
 }
 

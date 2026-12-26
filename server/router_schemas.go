@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	DefaultAPISchemasSpec = "v1,v2"
+	DefaultAPISchemasSpec = "v1,v2,v3"
 )
 
 type APISchemaTarget string
