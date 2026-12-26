@@ -445,6 +445,7 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	}
 	state.Core.StartActivityPolling(ctx)
 	state.Core.StartFlagsPolling(ctx)
+	state.Core.StartFriendsSync(ctx)
 	state.StartPeriodicUpdateChecker(ctx)
 	w.SetOnClosed(onClosed)
 	fyne.Do(func() {

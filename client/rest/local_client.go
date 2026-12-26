@@ -221,3 +221,79 @@ func (f *FileClient) GetRoomJoinDownload(context.Context, string) (*rest.RoomJoi
 func (f *FileClient) SubscribeRoomEvents(context.Context, string, func(rest.RoomSnapshotResponse), func(rest.RoomEvent)) error {
 	return ErrRoomVoiceUnavailable
 }
+
+func (f *FileClient) GetMyProfile(context.Context) (*rest.UserProfileView, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) UpdateMyProfile(context.Context, rest.UpdateProfileRequest) (*rest.UserProfileView, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) RotateFriendCode(context.Context) (*rest.RotateFriendCodeResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) UpdateMyPresence(context.Context, rest.UpdatePresenceRequest) (*rest.PresenceState, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) ListRecentPlayers(context.Context) (*rest.RecentPlayersResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) ListFriends(context.Context) (*rest.FriendsListResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) RemoveFriend(context.Context, string) error {
+	return ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) ListFriendRequests(context.Context) (*rest.FriendRequestsListResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) SendFriendRequest(context.Context, rest.CreateFriendRequest) (*rest.FriendRequestView, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) AcceptFriendRequest(context.Context, string) (*rest.FriendView, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) DeclineFriendRequest(context.Context, string) error {
+	return ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) CancelFriendRequest(context.Context, string) error {
+	return ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) ListBlocks(context.Context) (*rest.BlocksListResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) AddBlock(context.Context, string) error {
+	return ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) RemoveBlock(context.Context, string) error {
+	return ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) SendRoomInvite(context.Context, string, string) error {
+	return ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) SendRoomJoinRequest(context.Context, string) (*rest.RoomJoinRequestResponse, error) {
+	return nil, ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) ReplyRoomJoinRequest(context.Context, string, string, bool) error {
+	return ErrRoomVoiceUnavailable
+}
+
+func (f *FileClient) SubscribeUserEvents(context.Context, func(rest.UserEvent)) error {
+	return ErrRoomVoiceUnavailable
+}

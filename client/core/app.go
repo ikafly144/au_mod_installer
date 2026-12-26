@@ -23,6 +23,7 @@ import (
 	sdk "github.com/ikafly144/discord_social_sdk"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/core/epic"
+	"github.com/ikafly144/au_mod_installer/v2/client/core/friends"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/invites"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/ports"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/updater"
@@ -61,6 +62,8 @@ type App struct {
 	Voice          *voice.Manager
 	Epic           *epic.Service
 	Invites        *invites.Manager
+	Friends        *friends.Service
+	BlockList      *friends.CompositeBlockListProvider
 
 	// Running profile state
 	ipcDispatchMu      sync.Mutex
@@ -88,6 +91,13 @@ type App struct {
 	roomShareMu         sync.Mutex
 	roomShareGenerating bool
 	roomShareCache      SharedRoomLink
+
+	// Throttled native presence state
+	presenceMu                 sync.Mutex
+	lastNativePresence         commonrest.UpdatePresenceRequest
+	lastNativePresenceAt       time.Time
+	nativePresenceBackoffUntil time.Time
+	nativePresenceInFlight     bool
 
 	// Server-evaluated feature flags
 	flags            flagsState
@@ -152,6 +162,7 @@ type SharedRoomLink struct {
 const (
 	discordMinJoinSecretLen = 2
 	discordMaxJoinSecretLen = 128
+	nativePresenceThrottle  = 20 * time.Second
 )
 
 // MatchesLobby reports whether this cached share link matches the running host lobby
@@ -360,16 +371,105 @@ func (a *App) RefreshRichPresence() {
 	go a.updateRichPresence()
 }
 
-func (a *App) updateRichPresence() {
-	if a.DiscordService == nil {
+func (a *App) StartFriendsSync(ctx context.Context) {
+	if a == nil || a.Friends == nil {
 		return
 	}
+	a.Friends.Start(ctx)
+}
 
+func (a *App) buildNativePresenceRequest(profileID uuid.UUID, lobby *IPCLobbyInfo) commonrest.UpdatePresenceRequest {
+	if profileID == uuid.Nil() {
+		return commonrest.UpdatePresenceRequest{
+			Status: commonrest.PresenceStatusOnline,
+		}
+	}
+	req := commonrest.UpdatePresenceRequest{
+		Status: commonrest.PresenceStatusInMenu,
+	}
+	if prof, ok := a.ProfileManager.Get(profileID); ok {
+		req.ProfileName = prof.Name
+	}
+	if lobby != nil && lobby.IsConnected {
+		if strings.EqualFold(lobby.GameState, "Started") {
+			req.Status = commonrest.PresenceStatusInGame
+		} else {
+			req.Status = commonrest.PresenceStatusInLobby
+		}
+		req.PlayerCount = lobby.JoinedPlayers
+		req.MaxPlayers = lobby.MaxPlayers
+		share, canAcceptJoin := a.activeJoinableShareForLobby(profileID, lobby, time.Now())
+		if canAcceptJoin {
+			req.RoomID = share.RoomID
+			req.Joinable = true
+		} else if cached := a.GetSharedRoom(); cached.RoomID != "" && cached.MatchesLobby(lobby, profileID) {
+			req.RoomID = cached.RoomID
+		}
+		if a.Preferences().BoolWithFallback("public_party", true) {
+			req.RoomPrivacy = commonrest.RoomVisibilityPublic
+		} else {
+			req.RoomPrivacy = commonrest.RoomVisibilityInviteOnly
+		}
+	}
+	return req
+}
+
+func (a *App) syncNativePresenceAsync(profileID uuid.UUID, lobby *IPCLobbyInfo) {
+	if a == nil || a.Friends == nil {
+		return
+	}
+	req := a.buildNativePresenceRequest(profileID, lobby)
+	now := time.Now()
+
+	a.presenceMu.Lock()
+	if a.nativePresenceInFlight {
+		a.presenceMu.Unlock()
+		return
+	}
+	if req == a.lastNativePresence && !a.lastNativePresenceAt.IsZero() && now.Sub(a.lastNativePresenceAt) < nativePresenceThrottle {
+		a.presenceMu.Unlock()
+		return
+	}
+	if !a.nativePresenceBackoffUntil.IsZero() && now.Before(a.nativePresenceBackoffUntil) {
+		a.presenceMu.Unlock()
+		return
+	}
+	a.nativePresenceInFlight = true
+	a.presenceMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := a.Friends.UpdatePresence(ctx, req)
+
+		a.presenceMu.Lock()
+		a.nativePresenceInFlight = false
+		if err != nil {
+			a.nativePresenceBackoffUntil = time.Now().Add(nativePresenceThrottle)
+		} else {
+			a.lastNativePresence = req
+			a.lastNativePresenceAt = time.Now()
+			a.nativePresenceBackoffUntil = time.Time{}
+		}
+		a.presenceMu.Unlock()
+		if err != nil {
+			slog.Debug("Failed to update native presence", "error", err)
+		}
+	}()
+}
+
+func (a *App) updateRichPresence() {
 	a.runningProfileMu.Lock()
 	profileID := a.runningProfileID
 	lobby := a.lobbyInfo
 	runningStartedAt := a.runningStartedAt
 	a.runningProfileMu.Unlock()
+
+	a.syncNativePresenceAsync(profileID, lobby)
+
+	if a.DiscordService == nil {
+		return
+	}
 
 	if profileID == uuid.Nil() {
 		a.DiscordService.ClearActivity()
@@ -489,9 +589,17 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 	a.Updater = updater.New(restClient, a.Preferences(), version, a.IsAnyProfileBusy)
 	a.Epic = epic.New(a.EpicApi, a.EpicSessionManager)
 	a.Invites = invites.NewManager(discordInviteTransport{ds: activityService}, invites.DefaultTTL, nil)
+	var discordBlockProvider proximity.BlockListProvider
+	if activityService != nil {
+		discordBlockProvider = activityService
+	}
+	a.BlockList = friends.NewCompositeBlockListProvider(discordBlockProvider)
+	if restClient != nil {
+		a.Friends = friends.NewService(restClient, friends.WithBlocksUpdatedCallback(a.BlockList.SetNativeBlocks))
+	}
 
 	if activityService != nil {
-		a.Proximity = proximity.NewController(discordLobbyBackend{DiscordService: activityService}, activityService.Voice())
+		a.Proximity = proximity.NewController(discordLobbyBackend{DiscordService: activityService, blockList: a.BlockList}, activityService.Voice())
 		a.Proximity.SetHostVCFlagAllowed(false)
 		a.Proximity.SetGuestVCJoinFlagAllowed(true)
 		a.Proximity.SetRoomVoiceBackend(restRoomVoiceBackend{client: restClient})
@@ -529,10 +637,41 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 
 type discordLobbyBackend struct {
 	*discord.DiscordService
+	blockList *friends.CompositeBlockListProvider
 }
 
 func (b discordLobbyBackend) IsLoggedIn() bool {
 	return b.DiscordService != nil && b.IsSessionActive()
+}
+
+func (b discordLobbyBackend) BlockedUserIDs() []uint64 {
+	if b.blockList != nil {
+		return b.blockList.BlockedUserIDs()
+	}
+	if b.DiscordService != nil {
+		return b.DiscordService.BlockedUserIDs()
+	}
+	return nil
+}
+
+func (b discordLobbyBackend) AddBlockListChangedCallback(cb func()) int {
+	if b.blockList != nil {
+		return b.blockList.AddBlockListChangedCallback(cb)
+	}
+	if b.DiscordService != nil {
+		return b.DiscordService.AddBlockListChangedCallback(cb)
+	}
+	return 0
+}
+
+func (b discordLobbyBackend) RemoveBlockListChangedCallback(id int) {
+	if b.blockList != nil {
+		b.blockList.RemoveBlockListChangedCallback(id)
+		return
+	}
+	if b.DiscordService != nil {
+		b.DiscordService.RemoveBlockListChangedCallback(id)
+	}
 }
 
 var (
@@ -702,6 +841,9 @@ func (a *App) Close() {
 	}
 	if a.Proximity != nil {
 		a.Proximity.Close()
+	}
+	if a.BlockList != nil {
+		a.BlockList.Close()
 	}
 }
 
