@@ -1357,6 +1357,25 @@ func TestRouter_DiscordV3AuthRoutes(t *testing.T) {
 	acc, err := authSvc.CreateAnonymous(context.Background(), "v2.1.0", "198.51.100.1")
 	require.NoError(t, err)
 
+	// Read-only PAT must NOT access Discord auth endpoints (403 Forbidden).
+	_, patToken, err := authSvc.CreateAPIKey(context.Background(), acc.AccountID, "ro-key", []string{"mods:read"}, nil, nil)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/api/v3/auth/discord/provisional-token", ""},
+		{"/api/v3/auth/discord/token", `{"code":"a","code_verifier":"b","redirect_uri":"http://127.0.0.1/callback"}`},
+		{"/api/v3/auth/discord/refresh", `{"refresh_token":"ref"}`},
+		{"/api/v3/auth/discord/revoke", `{"token":"tok"}`},
+	} {
+		patReq := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		patReq.Header.Set("Authorization", "Bearer "+patToken)
+		patRec := httptest.NewRecorder()
+		handler.ServeHTTP(patRec, patReq)
+		assert.Equal(t, http.StatusForbidden, patRec.Code, tc.path)
+	}
+
 	// Provisional token endpoint.
 	provReq := httptest.NewRequest(http.MethodPost, "/api/v3/auth/discord/provisional-token", nil)
 	provReq.Header.Set("Authorization", "Bearer "+acc.AccessToken)

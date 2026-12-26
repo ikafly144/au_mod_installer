@@ -27,6 +27,9 @@ const (
 	discordRevokeRateLimit      = int64(30)
 	discordRevokeRateWindow     = 5 * time.Minute
 	discordBestEffortTimeout    = 3 * time.Second
+	discordTransientMaxAttempts = 3
+	discordRetryBaseDelay       = 150 * time.Millisecond
+	discordRetryMaxDelay        = 2 * time.Second
 )
 
 // GetDiscordUserID returns the server-verified Discord snowflake linked to accountID, if any.
@@ -158,9 +161,58 @@ func (s *Service) IssueDiscordProvisionalToken(ctx context.Context, accountID, i
 	}, nil
 }
 
+func isTransientDiscordError(err error) bool {
+	if errors.Is(err, discordapi.ErrRateLimited) {
+		return true
+	}
+	var apiErr *discordapi.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= 500
+	}
+	return errors.Is(err, discordapi.ErrUpstream)
+}
+
+func discordRetryDelay(err error, attempt int) time.Duration {
+	delay := discordRetryBaseDelay << attempt
+	var apiErr *discordapi.APIError
+	if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
+		delay = time.Duration(apiErr.RetryAfter * float64(time.Second))
+	}
+	if delay > discordRetryMaxDelay {
+		return discordRetryMaxDelay
+	}
+	if delay <= 0 {
+		return discordRetryBaseDelay
+	}
+	return delay
+}
+
+func (s *Service) getCurrentDiscordUserWithRetry(ctx context.Context, accessToken string) (*discordapi.User, error) {
+	var lastErr error
+	for attempt := range discordTransientMaxAttempts {
+		user, err := s.discord.GetCurrentUser(ctx, accessToken)
+		if err == nil {
+			return user, nil
+		}
+		lastErr = err
+		if !isTransientDiscordError(err) || attempt == discordTransientMaxAttempts-1 {
+			return nil, err
+		}
+		timer := time.NewTimer(discordRetryDelay(err, attempt))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, lastErr
+}
+
 // ExchangeDiscordCode exchanges a PKCE OAuth2 authorization code via Confidential OAuth2.
-// When req.MergeProvisional is true, the server mints its own Bot-issued provisional token
-// and submits it during the token exchange (never accepting a client-supplied token).
+// When req.MergeProvisional is true and the account has no existing Discord link,
+// the server mints its own Bot-issued provisional token and submits it during the token exchange
+// (never accepting a client-supplied token).
 func (s *Service) ExchangeDiscordCode(ctx context.Context, accountID string, req rest.AuthDiscordTokenRequest, ip string) (*rest.AuthDiscordTokenResponse, error) {
 	if err := s.allowDiscordRate(ctx, discordTokenRateNamespace, accountID, ip, discordTokenRateLimit, discordTokenRateWindow); err != nil {
 		return nil, err
@@ -190,17 +242,25 @@ func (s *Service) ExchangeDiscordCode(ctx context.Context, accountID string, req
 	}
 	merged := false
 	if req.MergeProvisional {
-		prov, err := s.discord.IssueProvisionalToken(ctx, acc.ID)
-		switch {
-		case err == nil:
-			exchangeReq.ExternalAuthType = discordapi.ExternalAuthTypeDiscordBotIssuedAccessToken
-			exchangeReq.ExternalAuthToken = prov.AccessToken
-			merged = true
-		case errors.Is(err, discordapi.ErrUserNonProvisional):
-			// Already merged into a full Discord account; proceed with regular exchange.
-			merged = false
-		default:
-			return nil, mapDiscordError(err)
+		// Never start a provisional account merge if this account already has an active Discord link;
+		// we cannot verify whether the incoming OAuth code belongs to the same Discord user until after exchange.
+		existingSubject, linked, err := s.store.GetCredentialSubject(ctx, acc.ID, ProviderDiscord)
+		if err != nil {
+			return nil, err
+		}
+		if !linked || existingSubject == "" {
+			prov, err := s.discord.IssueProvisionalToken(ctx, acc.ID)
+			switch {
+			case err == nil:
+				exchangeReq.ExternalAuthType = discordapi.ExternalAuthTypeDiscordBotIssuedAccessToken
+				exchangeReq.ExternalAuthToken = prov.AccessToken
+				merged = true
+			case errors.Is(err, discordapi.ErrUserNonProvisional):
+				// Already merged into a full Discord account; proceed with regular exchange.
+				merged = false
+			default:
+				return nil, mapDiscordError(err)
+			}
 		}
 	}
 
@@ -209,7 +269,7 @@ func (s *Service) ExchangeDiscordCode(ctx context.Context, accountID string, req
 		return nil, mapDiscordError(err)
 	}
 
-	user, err := s.discord.GetCurrentUser(ctx, tok.AccessToken)
+	user, err := s.getCurrentDiscordUserWithRetry(ctx, tok.AccessToken)
 	if err != nil {
 		return nil, mapDiscordError(err)
 	}
@@ -257,7 +317,7 @@ func (s *Service) RefreshDiscordToken(ctx context.Context, accountID, refreshTok
 		return nil, mapDiscordError(err)
 	}
 
-	user, err := s.discord.GetCurrentUser(ctx, tok.AccessToken)
+	user, err := s.getCurrentDiscordUserWithRetry(ctx, tok.AccessToken)
 	if err != nil {
 		return nil, mapDiscordError(err)
 	}

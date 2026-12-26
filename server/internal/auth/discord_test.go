@@ -253,26 +253,60 @@ func TestService_ExchangeDiscordCode_MergeConflictsAndRefresh(t *testing.T) {
 	assert.Equal(t, []string{ProviderDiscord}, me.Providers)
 	assert.Equal(t, "100000000000000001", me.DiscordUserID)
 
-	// 2. When account is already non-provisional (530010), merge falls back to regular exchange.
-	provErr = &discordapi.APIError{StatusCode: 400, Code: discordapi.CodeUserNonProvisional, Message: "already merged"}
-	exRes, err = svc.ExchangeDiscordCode(ctx, acc1.AccountID, rest.AuthDiscordTokenRequest{
-		Code:             "code-u1",
+	// 2. When account is already linked to U1, MergeProvisional=true must NOT mint a provisional
+	// token or send external_auth_token (prevents starting a merge against a conflicting account).
+	provCalled := false
+	dc.issueProvFn = func(_ context.Context, _ string) (*discordapi.ProvisionalTokenResponse, error) {
+		provCalled = true
+		return nil, errors.New("should not mint provisional token when already linked")
+	}
+	lastExchangeReq = discordapi.ExchangeCodeRequest{}
+	revokedTokens = nil
+	_, err = svc.ExchangeDiscordCode(ctx, acc1.AccountID, rest.AuthDiscordTokenRequest{
+		Code:             "code-u2",
 		CodeVerifier:     "verifier-1",
 		RedirectURI:      "http://127.0.0.1/callback",
 		MergeProvisional: true,
 	}, "198.51.100.1")
+	assert.ErrorIs(t, err, ErrCredentialConflict)
+	assert.False(t, provCalled, "must not call IssueProvisionalToken when account already has a Discord link")
+	assert.Empty(t, lastExchangeReq.ExternalAuthToken, "must not send external_auth_token when account already has a Discord link")
+	assert.Equal(t, []string{"access-u2"}, revokedTokens)
+
+	// 2b. For an unlinked account that is already non-provisional (530010), merge falls back to regular exchange.
+	dc.issueProvFn = func(_ context.Context, extID string) (*discordapi.ProvisionalTokenResponse, error) {
+		if provErr != nil {
+			return nil, provErr
+		}
+		return &discordapi.ProvisionalTokenResponse{
+			AccessToken: "server-prov-" + extID,
+			TokenType:   "Bearer",
+			ExpiresIn:   604800,
+		}, nil
+	}
+	provErr = &discordapi.APIError{StatusCode: 400, Code: discordapi.CodeUserNonProvisional, Message: "already merged"}
+	exRes, err = svc.ExchangeDiscordCode(ctx, acc2.AccountID, rest.AuthDiscordTokenRequest{
+		Code:             "code-u2",
+		CodeVerifier:     "verifier-1",
+		RedirectURI:      "http://127.0.0.1/callback",
+		MergeProvisional: true,
+	}, "198.51.100.2")
 	require.NoError(t, err)
 	assert.False(t, exRes.Merged)
 	assert.Empty(t, lastExchangeReq.ExternalAuthToken)
 	provErr = nil
 
+	// Use a fresh unlinked account for the remaining conflict checks against acc1.
+	acc3, err := svc.CreateAnonymous(ctx, "v2.1.0", "198.51.100.3")
+	require.NoError(t, err)
+
 	// 3. Linking same Discord ID to another account returns ErrCredentialConflict and best-effort revokes.
 	revokedTokens = nil
-	_, err = svc.ExchangeDiscordCode(ctx, acc2.AccountID, rest.AuthDiscordTokenRequest{
+	_, err = svc.ExchangeDiscordCode(ctx, acc3.AccountID, rest.AuthDiscordTokenRequest{
 		Code:         "code-u1",
 		CodeVerifier: "verifier-2",
 		RedirectURI:  "http://127.0.0.1/callback",
-	}, "198.51.100.2")
+	}, "198.51.100.3")
 	assert.ErrorIs(t, err, ErrCredentialConflict)
 	assert.Equal(t, []string{"access-u1"}, revokedTokens)
 
@@ -287,17 +321,30 @@ func TestService_ExchangeDiscordCode_MergeConflictsAndRefresh(t *testing.T) {
 	assert.Equal(t, []string{"access-u2"}, revokedTokens)
 
 	// 5. Invalid redirect URI fails with ErrInvalidRequest.
-	_, err = svc.ExchangeDiscordCode(ctx, acc2.AccountID, rest.AuthDiscordTokenRequest{
+	_, err = svc.ExchangeDiscordCode(ctx, acc3.AccountID, rest.AuthDiscordTokenRequest{
 		Code:         "code-u2",
 		CodeVerifier: "verifier-4",
 		RedirectURI:  "https://attacker.example/callback",
-	}, "198.51.100.2")
+	}, "198.51.100.3")
 	assert.ErrorIs(t, err, ErrInvalidRequest)
 
-	// 6. Refresh succeeds for matching Discord owner and rejects mismatched owner.
+	// 6. Refresh retries transient /users/@me errors (429 with RetryAfter) and succeeds.
+	getUserAttempts := 0
+	dc.getUserFn = func(_ context.Context, bearer string) (*discordapi.User, error) {
+		if bearer == "access-r1" && getUserAttempts == 0 {
+			getUserAttempts++
+			return nil, &discordapi.APIError{StatusCode: 429, Message: "rate limited", RetryAfter: 0.01}
+		}
+		id, ok := userByToken[bearer]
+		if !ok {
+			return nil, discordapi.ErrUnauthorized
+		}
+		return &discordapi.User{ID: id, Username: "user-" + id}, nil
+	}
 	refRes, err := svc.RefreshDiscordToken(ctx, acc1.AccountID, "refresh-access-u1", "198.51.100.1")
 	require.NoError(t, err)
 	assert.Equal(t, "100000000000000001", refRes.DiscordUserID)
+	assert.Equal(t, 1, getUserAttempts)
 
 	revokedTokens = nil
 	_, err = svc.RefreshDiscordToken(ctx, acc1.AccountID, "refresh-u2", "198.51.100.1")

@@ -78,8 +78,10 @@ func RegisterPublicRoutes(api *gin.RouterGroup, svc *auth.Service) {
 }
 
 // RegisterDiscordV3Routes mounts the v3 Bot-mediated Discord auth endpoints onto api.
+// Only user session JWTs are permitted so API keys (PATs) cannot mint provisional tokens
+// or link/refresh/revoke Discord credentials on behalf of the key owner.
 func RegisterDiscordV3Routes(api *gin.RouterGroup, svc *auth.Service) {
-	requireAuth := RequireAuth(svc)
+	requireAuth := RequireJWTAuth(svc)
 
 	api.POST(rest.EndpointAuthDiscordProvisionalToken.Route, requireAuth, func(ctx *gin.Context) {
 		principal, ok := PrincipalFromContext(ctx)
