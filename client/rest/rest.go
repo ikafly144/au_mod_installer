@@ -19,6 +19,9 @@ var (
 	ErrRoomVoiceRateLimited       = errors.New("room voice rate limited")
 	ErrRoomVoiceFeatureNotEnabled = errors.New("feature not enabled")
 	ErrRoomVoiceVCCapacityReached = errors.New("active vc room capacity reached")
+	ErrDiscordNotConfigured       = errors.New("discord integration not configured")
+	ErrDiscordUserNonProvisional  = errors.New("discord user is already merged into a non-provisional account")
+	ErrDiscordAlreadyLinked       = errors.New("discord account already linked to another account")
 )
 
 type Client interface {
@@ -26,6 +29,10 @@ type Client interface {
 	EnsureAccount(ctx context.Context) (string, error)
 	AccountID() string
 	GetAuthMe(ctx context.Context) (*rest.AuthMeResponse, error)
+	IssueDiscordProvisionalToken(ctx context.Context) (*rest.AuthDiscordProvisionalTokenResponse, error)
+	ExchangeDiscordCode(ctx context.Context, req rest.AuthDiscordTokenRequest) (*rest.AuthDiscordTokenResponse, error)
+	RefreshDiscordToken(ctx context.Context, refreshToken string) (*rest.AuthDiscordTokenResponse, error)
+	RevokeDiscordToken(ctx context.Context, token string) error
 	GetFlags(ctx context.Context, etag string) (*rest.FlagsResponse, string, bool, error)
 	GetHealthStatus() (*rest.HealthStatus, error)
 	GetVersionInfo() (*rest.VersionInfo, error)

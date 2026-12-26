@@ -209,6 +209,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 	} else {
 		slog.Info("Running in server mode", "server", server)
 		client = rest.NewClient(server, rest.WithAccountAuth(rest.NewDefaultCredentialStore(server), version))
+		activityService.SetTokenBroker(client)
 	retry:
 		if _, err := client.GetHealthStatus(); err != nil {
 			if errors.Is(err, rest.ErrAPIVersionDeprecated) {

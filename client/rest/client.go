@@ -32,6 +32,13 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("request failed with status code %d", e.StatusCode)
 }
 
+func (e *HTTPStatusError) HTTPStatus() int {
+	if e == nil {
+		return 0
+	}
+	return e.StatusCode
+}
+
 func (e *HTTPStatusError) Unwrap() error {
 	if e != nil && e.StatusCode == http.StatusGone && e.Code == rest.ErrorCodeAPIVersionDeprecated {
 		return ErrAPIVersionDeprecated
@@ -169,6 +176,71 @@ func (c *clientImpl) GetAuthMe(ctx context.Context) (*rest.AuthMeResponse, error
 		return nil, err
 	}
 	return &me, nil
+}
+
+func mapDiscordBrokerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.Code {
+		case rest.ErrorCodeDiscordNotConfigured:
+			return fmt.Errorf("%w: %w", ErrDiscordNotConfigured, err)
+		case rest.ErrorCodeDiscordUserNonProvisional:
+			return fmt.Errorf("%w: %w", ErrDiscordUserNonProvisional, err)
+		case rest.ErrorCodeDiscordAlreadyLinked:
+			return fmt.Errorf("%w: %w", ErrDiscordAlreadyLinked, err)
+		}
+	}
+	return err
+}
+
+func (c *clientImpl) IssueDiscordProvisionalToken(ctx context.Context) (*rest.AuthDiscordProvisionalTokenResponse, error) {
+	if c.auth == nil {
+		return nil, ErrDiscordNotConfigured
+	}
+	var out rest.AuthDiscordProvisionalTokenResponse
+	if err := c.doAuthenticated(ctx, c.HTTPClient, rest.EndpointAuthDiscordProvisionalToken.Compile(nil), nil, nil, &out); err != nil {
+		return nil, mapDiscordBrokerError(err)
+	}
+	return &out, nil
+}
+
+func (c *clientImpl) ExchangeDiscordCode(ctx context.Context, req rest.AuthDiscordTokenRequest) (*rest.AuthDiscordTokenResponse, error) {
+	if c.auth == nil {
+		return nil, ErrDiscordNotConfigured
+	}
+	var out rest.AuthDiscordTokenResponse
+	if err := c.doAuthenticated(ctx, c.HTTPClient, rest.EndpointAuthDiscordToken.Compile(nil), nil, req, &out); err != nil {
+		return nil, mapDiscordBrokerError(err)
+	}
+	return &out, nil
+}
+
+func (c *clientImpl) RefreshDiscordToken(ctx context.Context, refreshToken string) (*rest.AuthDiscordTokenResponse, error) {
+	if c.auth == nil {
+		return nil, ErrDiscordNotConfigured
+	}
+	var out rest.AuthDiscordTokenResponse
+	if err := c.doAuthenticated(ctx, c.HTTPClient, rest.EndpointAuthDiscordRefresh.Compile(nil), nil, rest.AuthDiscordRefreshRequest{
+		RefreshToken: refreshToken,
+	}, &out); err != nil {
+		return nil, mapDiscordBrokerError(err)
+	}
+	return &out, nil
+}
+
+func (c *clientImpl) RevokeDiscordToken(ctx context.Context, token string) error {
+	if c.auth == nil {
+		return ErrDiscordNotConfigured
+	}
+	if err := c.doAuthenticated(ctx, c.HTTPClient, rest.EndpointAuthDiscordRevoke.Compile(nil), nil, rest.AuthDiscordRevokeRequest{
+		Token: token,
+	}, nil); err != nil {
+		return mapDiscordBrokerError(err)
+	}
+	return nil
 }
 
 // GetFlags fetches evaluated feature flags for the authenticated account.

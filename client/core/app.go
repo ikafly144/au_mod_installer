@@ -89,7 +89,8 @@ type App struct {
 	roomShareCache      SharedRoomLink
 
 	// Server-evaluated feature flags
-	flags flagsState
+	flags            flagsState
+	discordReadyCbID int
 
 	// UI-agnostic injected ports
 	prefs     ports.PreferencesStore
@@ -466,11 +467,23 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 	a.Invites = invites.NewManager(discordInviteTransport{ds: activityService}, invites.DefaultTTL, nil)
 
 	if activityService != nil {
-		a.Proximity = proximity.NewController(activityService, activityService.Voice())
+		a.Proximity = proximity.NewController(discordLobbyBackend{DiscordService: activityService}, activityService.Voice())
 		a.Proximity.SetHostVCFlagAllowed(false)
 		a.Proximity.SetGuestVCJoinFlagAllowed(true)
 		a.Proximity.SetRoomVoiceBackend(restRoomVoiceBackend{client: restClient})
 		a.Proximity.SetLauncherVersion(version)
+		a.discordReadyCbID = activityService.AddClientReadyCallback(func() {
+			if !activityService.IsLoggedIn() {
+				return
+			}
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := a.RefreshFlags(ctx); err != nil {
+					slog.Warn("Failed to refresh flags after Discord login", "error", err)
+				}
+			}()
+		})
 		activityService.AddNoAudioInputCallback(func(inputDetected bool) {
 			if a.Proximity != nil {
 				a.Proximity.SetNoAudioInputWarning(!inputDetected)
@@ -489,6 +502,19 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 
 	return a, nil
 }
+
+type discordLobbyBackend struct {
+	*discord.DiscordService
+}
+
+func (b discordLobbyBackend) IsLoggedIn() bool {
+	return b.DiscordService != nil && b.IsSessionActive()
+}
+
+var (
+	_ proximity.LobbyBackend      = discordLobbyBackend{}
+	_ proximity.BlockListProvider = discordLobbyBackend{}
+)
 
 type restRoomVoiceBackend struct {
 	client rest.Client
@@ -611,6 +637,10 @@ func (b restRoomVoiceBackend) SubscribeRoomVoiceEvents(ctx context.Context, room
 func (a *App) Close() {
 	a.StopLobbyPolling()
 	a.StopProximityIPC()
+	if a.DiscordService != nil && a.discordReadyCbID != 0 {
+		a.DiscordService.RemoveClientReadyCallback(a.discordReadyCbID)
+		a.discordReadyCbID = 0
+	}
 	if a.Invites != nil {
 		a.Invites.Close()
 	}
