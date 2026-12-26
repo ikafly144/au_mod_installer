@@ -124,14 +124,14 @@ func (y *YouBar) showProfileEditDialog() {
 	}
 	var copyBtn *widget.Button
 	copyBtn = widget.NewButtonWithIcon(
-		lang.LocalizeKey("settings.modofus_account.copy_id", "Copy"),
+		lang.LocalizeKey("common.copy", "Copy"),
 		theme.ContentCopyIcon(),
 		func() {
 			if currentCode == "" {
 				return
 			}
 			fyne.CurrentApp().Clipboard().SetContent(currentCode)
-			copyBtn.SetText(lang.LocalizeKey("settings.modofus_account.copied", "Copied"))
+			copyBtn.SetText(lang.LocalizeKey("common.copied", "Copied"))
 		},
 	)
 	copyBtn.Importance = widget.LowImportance
@@ -163,6 +163,7 @@ func (y *YouBar) showProfileEditDialog() {
 								currentCode = res.FriendCode
 								codeValueLbl.SetText(currentCode)
 								copyBtn.Enable()
+								copyBtn.SetText(lang.LocalizeKey("common.copy", "Copy"))
 							}
 							y.Refresh()
 						})

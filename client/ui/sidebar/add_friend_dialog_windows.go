@@ -45,11 +45,11 @@ func (s *FriendsSidebar) showAddFriendDialog() {
 			codeLabel := widget.NewLabelWithStyle(prof.FriendCode, fyne.TextAlignLeading, fyne.TextStyle{Monospace: true, Bold: true})
 			var copyBtn *widget.Button
 			copyBtn = widget.NewButtonWithIcon(
-				lang.LocalizeKey("settings.modofus_account.copy_id", "Copy"),
+				lang.LocalizeKey("common.copy", "Copy"),
 				theme.ContentCopyIcon(),
 				func() {
 					fyne.CurrentApp().Clipboard().SetContent(prof.FriendCode)
-					copyBtn.SetText(lang.LocalizeKey("settings.modofus_account.copied", "Copied"))
+					copyBtn.SetText(lang.LocalizeKey("common.copied", "Copied"))
 				},
 			)
 			copyBtn.Importance = widget.LowImportance

@@ -8,6 +8,21 @@ import (
 	"unicode/utf16"
 )
 
+func shouldRunFileDialogInline(ownerHWND uintptr, currentThreadID, ownerThreadID uint32) bool {
+	return ownerHWND != 0 && ownerThreadID != 0 && currentThreadID == ownerThreadID
+}
+
+func copyUTF16Buffer(dst, src []uint16) {
+	if len(dst) == 0 {
+		return
+	}
+	n := copy(dst[:len(dst)-1], src)
+	if n > 0 && n < len(src) && dst[n-1] >= 0xD800 && dst[n-1] <= 0xDBFF {
+		n--
+	}
+	dst[n] = 0
+}
+
 func buildDialogFilterUTF16(fileType, ext string) []uint16 {
 	return utf16.Encode([]rune(fileType + " (" + ext + ")\x00" + ext + "\x00\x00"))
 }
