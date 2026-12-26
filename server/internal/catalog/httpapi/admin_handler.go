@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -226,6 +227,112 @@ func validateSafeExtractPath(p string) bool {
 		}
 	}
 	return true
+}
+
+func validatePublisherDownloadRepo(rawURL, repoConstraint string) error {
+	if repoConstraint == "" {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return catalog.ErrInvalidURL
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "github.com" || host == "raw.githubusercontent.com" {
+		prefix := "/" + strings.ToLower(repoConstraint) + "/"
+		if !strings.HasPrefix(strings.ToLower(u.EscapedPath()), prefix) {
+			return errors.New("github download url must belong to the mod's source_repo")
+		}
+	}
+	return nil
+}
+
+func verifyAndBuildVersionFiles(
+	ctx *gin.Context,
+	verifier catalog.FileVerifier,
+	modID string,
+	verID string,
+	files []rest.AdminModVersionFileInput,
+	repoConstraint string,
+) ([]model.ModVersionFile, bool) {
+	verFiles := make([]model.ModVersionFile, 0, len(files))
+	for _, f := range files {
+		if !isValidContentType(f.ContentType) {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid content_type")
+			return nil, false
+		}
+		if !isValidTargetPlatform(f.TargetPlatform) {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid target_platform")
+			return nil, false
+		}
+		if len(f.Downloads) == 0 || len(f.Downloads) > maxDownloadsPerFile {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "downloads must contain between 1 and 5 urls")
+			return nil, false
+		}
+
+		var (
+			verifiedSHA  string
+			verifiedSize int64
+			verifiedName string
+			cleanURLs    []string
+		)
+		for idx, rawURL := range f.Downloads {
+			if err := validatePublisherDownloadRepo(rawURL, repoConstraint); err != nil {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, err.Error())
+				return nil, false
+			}
+			expected := f.ExpectedSHA256
+			if idx > 0 {
+				expected = verifiedSHA
+			}
+			vf, err := verifier.VerifyExternalFile(ctx.Request.Context(), rawURL, expected)
+			if err != nil {
+				writeVerifierError(ctx, err)
+				return nil, false
+			}
+			if idx == 0 {
+				verifiedSHA = vf.SHA256
+				verifiedSize = vf.Size
+				verifiedName = vf.Filename
+			} else if vf.Size != verifiedSize || vf.SHA256 != verifiedSHA {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "mirror download urls do not match in size or sha256")
+				return nil, false
+			}
+			cleanURLs = append(cleanURLs, vf.URL)
+		}
+
+		filename := strings.TrimSpace(f.Filename)
+		if filename == "" {
+			filename = verifiedName
+		}
+		if !validateSafeFilename(filename) {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid filename")
+			return nil, false
+		}
+		if f.ExtractPath != nil && *f.ExtractPath != "" && !validateSafeExtractPath(*f.ExtractPath) {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid extract_path")
+			return nil, false
+		}
+		tp := f.TargetPlatform
+		if tp == "" {
+			tp = restmodel.TargetPlatformAny
+		}
+		mID := modID
+		vID := verID
+		verFiles = append(verFiles, model.ModVersionFile{
+			ID:             uuid.NewV7().String(),
+			ModID:          &mID,
+			VersionID:      &vID,
+			Filename:       filename,
+			ContentType:    model.FileType(f.ContentType),
+			Size:           verifiedSize,
+			ExtractPath:    f.ExtractPath,
+			TargetPlatform: model.TargetPlatform(tp),
+			Hashes:         model.StringMap{"sha256": verifiedSHA},
+			Downloads:      model.StringArray(cleanURLs),
+		})
+	}
+	return verFiles, true
 }
 
 func isValidTargetPlatform(tp restmodel.TargetPlatform) bool {
@@ -507,78 +614,9 @@ func RegisterAdminRoutes(admin *gin.RouterGroup, svc *catalog.Service, verifier 
 
 		verID := uuid.NewV7().String()
 		publisherID := p.AccountID
-		verFiles := make([]model.ModVersionFile, 0, len(req.Files))
-		for _, f := range req.Files {
-			if !isValidContentType(f.ContentType) {
-				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid content_type")
-				return
-			}
-			if !isValidTargetPlatform(f.TargetPlatform) {
-				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid target_platform")
-				return
-			}
-			if len(f.Downloads) == 0 || len(f.Downloads) > maxDownloadsPerFile {
-				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "downloads must contain between 1 and 5 urls")
-				return
-			}
-
-			var (
-				verifiedSHA  string
-				verifiedSize int64
-				verifiedName string
-				cleanURLs    []string
-			)
-			for idx, rawURL := range f.Downloads {
-				expected := f.ExpectedSHA256
-				if idx > 0 {
-					expected = verifiedSHA
-				}
-				vf, err := verifier.VerifyExternalFile(ctx.Request.Context(), rawURL, expected)
-				if err != nil {
-					writeVerifierError(ctx, err)
-					return
-				}
-				if idx == 0 {
-					verifiedSHA = vf.SHA256
-					verifiedSize = vf.Size
-					verifiedName = vf.Filename
-				} else if vf.Size != verifiedSize || vf.SHA256 != verifiedSHA {
-					httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "mirror download urls do not match in size or sha256")
-					return
-				}
-				cleanURLs = append(cleanURLs, vf.URL)
-			}
-
-			filename := strings.TrimSpace(f.Filename)
-			if filename == "" {
-				filename = verifiedName
-			}
-			if !validateSafeFilename(filename) {
-				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid filename")
-				return
-			}
-			if f.ExtractPath != nil && *f.ExtractPath != "" && !validateSafeExtractPath(*f.ExtractPath) {
-				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid extract_path")
-				return
-			}
-			tp := f.TargetPlatform
-			if tp == "" {
-				tp = restmodel.TargetPlatformAny
-			}
-			mID := modID
-			vID := verID
-			verFiles = append(verFiles, model.ModVersionFile{
-				ID:             uuid.NewV7().String(),
-				ModID:          &mID,
-				VersionID:      &vID,
-				Filename:       filename,
-				ContentType:    model.FileType(f.ContentType),
-				Size:           verifiedSize,
-				ExtractPath:    f.ExtractPath,
-				TargetPlatform: model.TargetPlatform(tp),
-				Hashes:         model.StringMap{"sha256": verifiedSHA},
-				Downloads:      model.StringArray(cleanURLs),
-			})
+		verFiles, ok := verifyAndBuildVersionFiles(ctx, verifier, modID, verID, req.Files, "")
+		if !ok {
+			return
 		}
 
 		if err := validateDependencies(req.Dependencies); err != nil {

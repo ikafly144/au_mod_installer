@@ -61,6 +61,11 @@ func cloneTimePtr(p *time.Time) *time.Time {
 func cloneMod(m model.ModDetails) model.ModDetails {
 	m.ThumbnailURI = cloneStrPtr(m.ThumbnailURI)
 	m.SourceRepo = cloneStrPtr(m.SourceRepo)
+	m.AllowedOIDCRefPattern = cloneStrPtr(m.AllowedOIDCRefPattern)
+	m.ApprovedAt = cloneTimePtr(m.ApprovedAt)
+	m.ApprovedByAccountID = cloneStrPtr(m.ApprovedByAccountID)
+	m.SuspendedAt = cloneTimePtr(m.SuspendedAt)
+	m.SuspendedReason = cloneStrPtr(m.SuspendedReason)
 	m.LatestVersionID = cloneStrPtr(m.LatestVersionID)
 	m.Versions = nil
 	m.Files = nil
@@ -346,6 +351,43 @@ func applyModUpdatesLocked(mod *model.ModDetails, updates map[string]any) {
 			} else {
 				s := v.(string)
 				mod.SourceRepo = &s
+			}
+		case "status":
+			mod.Status = v.(string)
+		case "allowed_oidc_ref_pattern":
+			if v == nil {
+				mod.AllowedOIDCRefPattern = nil
+			} else {
+				s := v.(string)
+				mod.AllowedOIDCRefPattern = &s
+			}
+		case "approved_at":
+			if v == nil {
+				mod.ApprovedAt = nil
+			} else {
+				t := v.(time.Time)
+				mod.ApprovedAt = &t
+			}
+		case "approved_by_account_id":
+			if v == nil {
+				mod.ApprovedByAccountID = nil
+			} else {
+				s := v.(string)
+				mod.ApprovedByAccountID = &s
+			}
+		case "suspended_at":
+			if v == nil {
+				mod.SuspendedAt = nil
+			} else {
+				t := v.(time.Time)
+				mod.SuspendedAt = &t
+			}
+		case "suspended_reason":
+			if v == nil {
+				mod.SuspendedReason = nil
+			} else {
+				s := v.(string)
+				mod.SuspendedReason = &s
 			}
 		case "latest_version_id":
 			if v == nil {

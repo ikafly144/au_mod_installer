@@ -66,18 +66,25 @@ func (a *StringArray) Scan(value any) error {
 }
 
 const (
-	StatusPublished = "published"
-	StatusYanked    = "yanked"
+	StatusPublished     = "published"
+	StatusPendingReview = "pending_review"
+	StatusSuspended     = "suspended"
+	StatusYanked        = "yanked"
 )
 
 type ModDetails struct {
-	ID           string  `gorm:"primaryKey" json:"id"`
-	Name         string  `gorm:"not null" json:"name"`
-	Description  string  `gorm:"not null" json:"description"`
-	Author       string  `gorm:"not null" json:"author"`
-	ThumbnailURI *string `gorm:"default:null" json:"-"`
-	Status       string  `gorm:"not null;default:'published'" json:"status,omitempty"`
-	SourceRepo   *string `gorm:"default:null" json:"source_repo,omitempty"`
+	ID                    string     `gorm:"primaryKey" json:"id"`
+	Name                  string     `gorm:"not null" json:"name"`
+	Description           string     `gorm:"not null" json:"description"`
+	Author                string     `gorm:"not null" json:"author"`
+	ThumbnailURI          *string    `gorm:"default:null" json:"-"`
+	Status                string     `gorm:"not null;default:'published'" json:"status,omitempty"`
+	SourceRepo            *string    `gorm:"default:null" json:"source_repo,omitempty"`
+	AllowedOIDCRefPattern *string    `gorm:"column:allowed_oidc_ref_pattern;default:null" json:"allowed_oidc_ref_pattern,omitempty"`
+	ApprovedAt            *time.Time `gorm:"column:approved_at;default:null" json:"approved_at,omitzero"`
+	ApprovedByAccountID   *string    `gorm:"column:approved_by_account_id;type:uuid;default:null" json:"approved_by_account_id,omitempty"`
+	SuspendedAt           *time.Time `gorm:"column:suspended_at;default:null" json:"suspended_at,omitzero"`
+	SuspendedReason       *string    `gorm:"column:suspended_reason;default:null" json:"suspended_reason,omitempty"`
 
 	LatestVersionID       *string `gorm:"index;default:null;" json:"-"`
 	LatestVersionExternal string  `gorm:"-" json:"latest_version"`

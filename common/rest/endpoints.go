@@ -75,6 +75,8 @@ var (
 	EndpointV3RoomInviteSend            = NewEndpoint("POST", "/rooms/:room_id/invites")
 	EndpointV3RoomJoinRequestSend       = NewEndpoint("POST", "/rooms/:room_id/join-requests")
 	EndpointV3RoomJoinRequestReply      = NewEndpoint("POST", "/rooms/:room_id/join-requests/:account_id/reply")
+	EndpointPublisherCreateModVersion   = NewEndpoint("POST", "/publisher/mods/:mod_id/versions")
+	EndpointPublisherYankModVersion     = NewEndpoint("POST", "/publisher/mods/:mod_id/versions/:version_id/yank")
 )
 
 func NewEndpoint(method, path string) *Endpoint {

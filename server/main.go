@@ -330,8 +330,22 @@ func runServer(ctx context.Context, args []string) error {
 		slog.InfoContext(ctx, "TRUSTED_PROXIES not set; forwarded IP headers will be ignored")
 	}
 
+	fileVerifier := catalog.NewExternalFileVerifier(cfg.AllowedModHosts, cfg.MaxModFileBytes)
+	var oidcVerifier auth.OIDCVerifier
+	if cfg.GitHubOIDCAudience != "" {
+		oidcVerifier = auth.NewGitHubOIDCVerifier(auth.GitHubOIDCConfig{
+			Issuer:   cfg.GitHubOIDCIssuer,
+			Audience: cfg.GitHubOIDCAudience,
+		})
+		slog.InfoContext(ctx, "Configured GitHub Actions OIDC verifier", "issuer", cfg.GitHubOIDCIssuer, "audience", cfg.GitHubOIDCAudience)
+	}
+
 	handler, err := newRouter(RouterDeps{
 		Catalog:     catalogSvc,
+		Verifier:    fileVerifier,
+		OIDC:        oidcVerifier,
+		Limiter:     limiter,
+		IPHashSalt:  cfg.IPHashSalt,
 		Rooms:       roomsSvc,
 		RoomsV3:     roomsV3Svc,
 		Friends:     friendsSvc,
@@ -358,11 +372,10 @@ func runServer(ctx context.Context, args []string) error {
 	errCh := make(chan error, 2)
 	var adminSrv *http.Server
 	if cfg.AdminAddr != "" {
-		verifier := catalog.NewExternalFileVerifier(cfg.AllowedModHosts, cfg.MaxModFileBytes)
 		adminHandler := newAdminRouter(AdminRouterDeps{
 			Auth:       authSvc,
 			Catalog:    catalogSvc,
-			Verifier:   verifier,
+			Verifier:   fileVerifier,
 			Flags:      flagsSvc,
 			Audit:      auditStore,
 			IPHashSalt: cfg.IPHashSalt,
