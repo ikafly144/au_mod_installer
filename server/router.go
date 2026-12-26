@@ -176,6 +176,7 @@ func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.Ha
 	case rest.APIVersionV3:
 		if deps.Auth != nil {
 			authhttp.RegisterPublicRoutes(api, deps.Auth)
+			authhttp.RegisterDiscordV3Routes(api, deps.Auth)
 			if deps.Flags != nil {
 				flagshttp.RegisterPublicRoutes(api, deps.Auth, deps.Flags)
 			}

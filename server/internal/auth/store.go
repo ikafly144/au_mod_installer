@@ -13,6 +13,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 )
 
@@ -21,6 +23,8 @@ type Store interface {
 	CreateAnonymousAccount(ctx context.Context, acc Account, sess Session) error
 	GetAccountByID(ctx context.Context, accountID string) (*Account, error)
 	GetAccountProviders(ctx context.Context, accountID string) ([]string, error)
+	GetCredentialSubject(ctx context.Context, accountID, provider string) (string, bool, error)
+	UpsertAccountCredential(ctx context.Context, accountID, provider, subject string, now time.Time) error
 	RotateSession(ctx context.Context, oldTokenHash, rotationIDHash []byte, newSess Session, now time.Time) (*Account, error)
 	LookupAPIKeyByHash(ctx context.Context, keyHash []byte, now time.Time) (*APIKey, *Account, error)
 	TouchAPIKeyLastUsed(ctx context.Context, keyID string, now time.Time) error
@@ -127,6 +131,116 @@ func (s *SQLStore) GetAccountProviders(ctx context.Context, accountID string) ([
 		providers = append(providers, p)
 	}
 	return providers, rows.Err()
+}
+
+func (s *SQLStore) GetCredentialSubject(ctx context.Context, accountID, provider string) (string, bool, error) {
+	if s == nil || s.db == nil {
+		return "", false, fmt.Errorf("auth store database not initialized")
+	}
+	var subject string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT provider_subject
+		FROM account_credentials
+		WHERE account_id = $1 AND provider = $2 AND revoked_at IS NULL
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1
+	`, accountID, provider).Scan(&subject)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return subject, true, nil
+}
+
+func (s *SQLStore) UpsertAccountCredential(ctx context.Context, accountID, provider, subject string, now time.Time) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("auth store database not initialized")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin upsert credential tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var lockedID string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT id
+		FROM accounts
+		WHERE id = $1
+		FOR UPDATE
+	`, accountID).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrAccountNotFound
+		}
+		return fmt.Errorf("lock account for credential upsert: %w", err)
+	}
+
+	var existingForAccount string
+	err = tx.QueryRowContext(ctx, `
+		SELECT provider_subject
+		FROM account_credentials
+		WHERE account_id = $1 AND provider = $2 AND revoked_at IS NULL
+		LIMIT 1
+		FOR UPDATE
+	`, accountID, provider).Scan(&existingForAccount)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check existing account credential: %w", err)
+	}
+	if err == nil && existingForAccount != subject {
+		return ErrCredentialConflict
+	}
+
+	var (
+		credID            string
+		existingAccountID string
+		revokedAt         sql.NullTime
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, account_id, revoked_at
+		FROM account_credentials
+		WHERE provider = $1 AND provider_subject = $2
+		FOR UPDATE
+	`, provider, subject).Scan(&credID, &existingAccountID, &revokedAt)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO account_credentials (id, account_id, provider, provider_subject, created_at)
+			VALUES ($1, $2, $3, $4, $5)
+		`, uuid.NewV7().String(), accountID, provider, subject, now); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return ErrCredentialConflict
+			}
+			return fmt.Errorf("insert account credential: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("lookup credential by subject: %w", err)
+	case !revokedAt.Valid:
+		if existingAccountID != accountID {
+			return ErrCredentialConflict
+		}
+	case existingAccountID == accountID:
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE account_credentials SET revoked_at = NULL WHERE id = $1
+		`, credID); err != nil {
+			return fmt.Errorf("restore account credential: %w", err)
+		}
+	default:
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE account_credentials SET account_id = $1, revoked_at = NULL, created_at = $2 WHERE id = $3
+		`, accountID, now, credID); err != nil {
+			return fmt.Errorf("reassign revoked account credential: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit upsert credential tx: %w", err)
+	}
+	return nil
 }
 
 func nullableBytes(b []byte) any {
@@ -558,14 +672,23 @@ func (s *SQLStore) RevokeAPIKeyWithAudit(ctx context.Context, keyID string, now 
 	return tx.Commit()
 }
 
+type memoryCredential struct {
+	accountID string
+	provider  string
+	subject   string
+	createdAt time.Time
+	revokedAt *time.Time
+}
+
 // MemoryStore is a thread-safe in-memory auth Store matching SQLStore semantics.
 type MemoryStore struct {
-	mu         sync.Mutex
-	accounts   map[string]Account
-	providers  map[string][]string
-	sessions   map[string]Session
-	apiKeys    map[string]APIKey
-	auditStore audit.Store
+	mu          sync.Mutex
+	accounts    map[string]Account
+	providers   map[string][]string
+	credentials map[string]memoryCredential
+	sessions    map[string]Session
+	apiKeys     map[string]APIKey
+	auditStore  audit.Store
 }
 
 // NewMemoryStore creates an in-memory auth Store for unit tests.
@@ -576,11 +699,12 @@ func NewMemoryStore() *MemoryStore {
 // NewMemoryStoreWithAudit creates an in-memory auth Store that records reuse audit entries atomically.
 func NewMemoryStoreWithAudit(auditStore audit.Store) *MemoryStore {
 	return &MemoryStore{
-		accounts:   make(map[string]Account),
-		providers:  make(map[string][]string),
-		sessions:   make(map[string]Session),
-		apiKeys:    make(map[string]APIKey),
-		auditStore: auditStore,
+		accounts:    make(map[string]Account),
+		providers:   make(map[string][]string),
+		credentials: make(map[string]memoryCredential),
+		sessions:    make(map[string]Session),
+		apiKeys:     make(map[string]APIKey),
+		auditStore:  auditStore,
 	}
 }
 
@@ -681,12 +805,85 @@ func (m *MemoryStore) GetAccountByID(_ context.Context, accountID string) (*Acco
 func (m *MemoryStore) GetAccountProviders(_ context.Context, accountID string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	list := append([]string(nil), m.providers[accountID]...)
-	slices.Sort(list)
-	if list == nil {
-		return []string{}, nil
+	seen := make(map[string]struct{})
+	list := make([]string, 0)
+	for _, p := range m.providers[accountID] {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			list = append(list, p)
+		}
 	}
+	for _, c := range m.credentials {
+		if c.accountID == accountID && c.revokedAt == nil {
+			if _, ok := seen[c.provider]; !ok {
+				seen[c.provider] = struct{}{}
+				list = append(list, c.provider)
+			}
+		}
+	}
+	slices.Sort(list)
 	return list, nil
+}
+
+func (m *MemoryStore) GetCredentialSubject(_ context.Context, accountID, provider string) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var (
+		best   memoryCredential
+		exists bool
+	)
+	for _, c := range m.credentials {
+		if c.accountID != accountID || c.provider != provider || c.revokedAt != nil {
+			continue
+		}
+		if !exists || c.createdAt.After(best.createdAt) {
+			best = c
+			exists = true
+		}
+	}
+	if !exists {
+		return "", false, nil
+	}
+	return best.subject, true, nil
+}
+
+func (m *MemoryStore) UpsertAccountCredential(_ context.Context, accountID, provider, subject string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.accounts[accountID]; !ok {
+		return ErrAccountNotFound
+	}
+	for _, c := range m.credentials {
+		if c.accountID == accountID && c.provider == provider && c.revokedAt == nil && c.subject != subject {
+			return ErrCredentialConflict
+		}
+	}
+	key := provider + "\x00" + subject
+	if existing, ok := m.credentials[key]; ok {
+		if existing.revokedAt == nil {
+			if existing.accountID != accountID {
+				return ErrCredentialConflict
+			}
+			return nil
+		}
+		if existing.accountID == accountID {
+			existing.revokedAt = nil
+			m.credentials[key] = existing
+			return nil
+		}
+		existing.accountID = accountID
+		existing.revokedAt = nil
+		existing.createdAt = now
+		m.credentials[key] = existing
+		return nil
+	}
+	m.credentials[key] = memoryCredential{
+		accountID: accountID,
+		provider:  provider,
+		subject:   subject,
+		createdAt: now,
+	}
+	return nil
 }
 
 func (m *MemoryStore) RotateSession(ctx context.Context, oldTokenHash, rotationIDHash []byte, newSess Session, now time.Time) (*Account, error) {

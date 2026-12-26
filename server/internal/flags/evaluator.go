@@ -66,6 +66,16 @@ func meetsMinVersion(clientVersion, minVersion string) bool {
 // 3. Deterministic rollout / A/B rules matching min_client_version
 // 4. Default variant
 func EvaluateFlag(flag FeatureFlag, overrides []Override, accountID, bucketSeed, clientVersion string, now time.Time) rest.EvaluatedFlag {
+	return EvaluateFlagWithTargets(flag, overrides, accountID, "", bucketSeed, clientVersion, now)
+}
+
+// EvaluateFlagWithTargets evaluates a single feature flag using strict precedence:
+// 1. Global kill switch (flag.Enabled == false)
+// 2. Non-expired account_id override
+// 3. Non-expired discord_user_id override
+// 4. Deterministic rollout / A/B rules matching min_client_version
+// 5. Default variant
+func EvaluateFlagWithTargets(flag FeatureFlag, overrides []Override, accountID, discordUserID, bucketSeed, clientVersion string, now time.Time) rest.EvaluatedFlag {
 	if !flag.Enabled {
 		return rest.EvaluatedFlag{
 			Enabled: false,
@@ -76,6 +86,18 @@ func EvaluateFlag(flag FeatureFlag, overrides []Override, accountID, bucketSeed,
 	if accountID != "" {
 		for _, ov := range overrides {
 			if ov.FlagKey != flag.Key || ov.TargetType != TargetTypeAccountID || ov.TargetID != accountID {
+				continue
+			}
+			if ov.ExpiresAt != nil && !ov.ExpiresAt.After(now) {
+				continue
+			}
+			return resolveVariant(flag, ov.Variant)
+		}
+	}
+
+	if discordUserID != "" {
+		for _, ov := range overrides {
+			if ov.FlagKey != flag.Key || ov.TargetType != TargetTypeDiscordUserID || ov.TargetID != discordUserID {
 				continue
 			}
 			if ov.ExpiresAt != nil && !ov.ExpiresAt.After(now) {

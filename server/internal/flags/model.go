@@ -7,6 +7,7 @@ import (
 
 const (
 	TargetTypeAccountID     = "account_id"
+	TargetTypeDiscordUserID = "discord_user_id"
 	DefaultMaxActiveVCRooms = int64(50)
 )
 

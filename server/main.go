@@ -20,6 +20,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/discordapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/config"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/db"
@@ -259,17 +260,31 @@ func runServer(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize token manager: %w", err)
 	}
+	var discordClient discordapi.Client
+	if cfg.DiscordAppID > 0 && (cfg.DiscordBotToken != "" || cfg.DiscordClientSecret != "") {
+		discordClient = discordapi.NewHTTPClient(discordapi.Config{
+			AppID:        cfg.DiscordAppID,
+			BotToken:     cfg.DiscordBotToken,
+			ClientSecret: cfg.DiscordClientSecret,
+		})
+		slog.InfoContext(ctx, "Configured Discord API v10 client", "app_id", cfg.DiscordAppID)
+	}
+
 	authSvc, err := auth.NewService(auth.ServiceOptions{
-		Store:      auth.NewSQLStore(pg.SQL),
-		Tokens:     tokenMgr,
-		Limiter:    limiter,
-		IPHashSalt: cfg.IPHashSalt,
-		RefreshTTL: cfg.RefreshTokenTTL,
+		Store:              auth.NewSQLStore(pg.SQL),
+		Tokens:             tokenMgr,
+		Limiter:            limiter,
+		IPHashSalt:         cfg.IPHashSalt,
+		RefreshTTL:         cfg.RefreshTokenTTL,
+		Discord:            discordClient,
+		DiscordAppID:       cfg.DiscordAppID,
+		DiscordRedirectURI: cfg.DiscordRedirectURI,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize auth service: %w", err)
 	}
 	flagsSvc := flags.NewService(flags.NewSQLStore(pg.SQL), vkStore)
+	flagsSvc.SetDiscordIdentityLookup(authSvc)
 	auditStore := audit.NewSQLStore(pg.SQL)
 	roomsSvc.SetVoicePolicy(flags.NewRoomVoicePolicy(authSvc, flagsSvc))
 

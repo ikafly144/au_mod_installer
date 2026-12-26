@@ -269,3 +269,102 @@ func TestService_UpsertFlagValidation(t *testing.T) {
 	})
 	assert.ErrorIs(t, err, ErrInvalidFlag)
 }
+
+type staticDiscordLookup map[string]string
+
+func (m staticDiscordLookup) GetDiscordUserID(_ context.Context, accountID string) (string, bool, error) {
+	id, ok := m[accountID]
+	return id, ok, nil
+}
+
+func TestDiscordUserIDOverridePrecedenceAndLookup(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour)
+	past := now.Add(-time.Hour)
+
+	store := NewMemoryStore()
+	store.SeedDefaults()
+	svc := NewService(store, valkey.NewMemoryStore())
+	svc.now = func() time.Time { return now }
+
+	// Validate snowflake constraint on UpsertOverride.
+	_, err := svc.UpsertOverride(ctx, Override{
+		FlagKey:    rest.FlagProximityVoiceHostEnabled,
+		TargetType: TargetTypeDiscordUserID,
+		TargetID:   "not-a-snowflake",
+		Variant:    "on",
+	})
+	assert.ErrorIs(t, err, ErrInvalidFlag)
+
+	_, err = svc.UpsertOverride(ctx, Override{
+		FlagKey:    rest.FlagProximityVoiceHostEnabled,
+		TargetType: TargetTypeDiscordUserID,
+		TargetID:   "123456789012345678",
+		Variant:    "on",
+		ExpiresAt:  &future,
+	})
+	require.NoError(t, err)
+
+	// Enable flag globally with default off.
+	f, err := store.GetFlag(ctx, rest.FlagProximityVoiceHostEnabled)
+	require.NoError(t, err)
+	f.Enabled = true
+	require.NoError(t, store.UpsertFlag(ctx, *f))
+	require.NoError(t, svc.InvalidateDefinitionsCache(ctx))
+
+	acc := &auth.Account{ID: "acc-d1", Role: auth.RoleUser, Status: auth.StatusActive, BucketSeed: "seed-d1"}
+
+	// Before linking Discord, override does not apply.
+	beforeResp, beforeETag, err := svc.EvaluateAll(ctx, acc, "v2.1.0")
+	require.NoError(t, err)
+	assert.False(t, beforeResp.Flags[rest.FlagProximityVoiceHostEnabled].Enabled)
+
+	// After linking Discord, discord_user_id override enables flag and changes ETag.
+	svc.SetDiscordIdentityLookup(staticDiscordLookup{"acc-d1": "123456789012345678"})
+	afterResp, afterETag, err := svc.EvaluateAll(ctx, acc, "v2.1.0")
+	require.NoError(t, err)
+	assert.True(t, afterResp.Flags[rest.FlagProximityVoiceHostEnabled].Enabled)
+	assert.NotEqual(t, beforeETag, afterETag)
+
+	// EvaluateOne matches EvaluateAll.
+	evOne, err := svc.EvaluateOne(ctx, acc, rest.FlagProximityVoiceHostEnabled, "v2.1.0")
+	require.NoError(t, err)
+	assert.True(t, evOne.Enabled)
+
+	// account_id override takes precedence over discord_user_id override.
+	_, err = svc.UpsertOverride(ctx, Override{
+		FlagKey:    rest.FlagProximityVoiceHostEnabled,
+		TargetType: TargetTypeAccountID,
+		TargetID:   "acc-d1",
+		Variant:    "off",
+	})
+	require.NoError(t, err)
+	evAccWins, err := svc.EvaluateOne(ctx, acc, rest.FlagProximityVoiceHostEnabled, "v2.1.0")
+	require.NoError(t, err)
+	assert.False(t, evAccWins.Enabled)
+
+	// Global kill switch beats discord_user_id override.
+	f.Enabled = false
+	require.NoError(t, store.UpsertFlag(ctx, *f))
+	require.NoError(t, svc.InvalidateDefinitionsCache(ctx))
+	evKill := EvaluateFlagWithTargets(*f, []Override{{
+		FlagKey:    f.Key,
+		TargetType: TargetTypeDiscordUserID,
+		TargetID:   "123456789012345678",
+		Variant:    "on",
+		ExpiresAt:  &future,
+	}}, "acc-d2", "123456789012345678", "seed-d2", "v2.1.0", now)
+	assert.False(t, evKill.Enabled)
+
+	// Expired discord_user_id override is ignored.
+	f.Enabled = true
+	evExp := EvaluateFlagWithTargets(*f, []Override{{
+		FlagKey:    f.Key,
+		TargetType: TargetTypeDiscordUserID,
+		TargetID:   "123456789012345678",
+		Variant:    "on",
+		ExpiresAt:  &past,
+	}}, "acc-d2", "123456789012345678", "seed-d2", "v2.1.0", now)
+	assert.False(t, evExp.Enabled)
+}

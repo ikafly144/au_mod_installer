@@ -22,6 +22,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/audit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/auth"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/catalog"
+	"github.com/ikafly144/au_mod_installer/v2/server/internal/discordapi"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/flags"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/ratelimit"
 	"github.com/ikafly144/au_mod_installer/v2/server/internal/platform/valkey"
@@ -1278,4 +1279,137 @@ func TestRouter_V3MountIsolation(t *testing.T) {
 		"lobby_code": "V2OK",
 	}, []byte("pack"))
 	assert.Equal(t, http.StatusOK, v2Share.Code)
+}
+
+func TestRouter_DiscordV3AuthRoutes(t *testing.T) {
+	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/partner-sdk/token/bot":
+			_, _ = w.Write([]byte(`{"access_token":"prov-tok","token_type":"Bearer","expires_in":604800,"scope":"sdk.social_layer"}`))
+		case "/oauth2/token":
+			require.NoError(t, r.ParseForm())
+			if r.Form.Get("grant_type") == "authorization_code" {
+				assert.Equal(t, discordapi.ExternalAuthTypeDiscordBotIssuedAccessToken, r.Form.Get("external_auth_type"))
+				assert.Equal(t, "prov-tok", r.Form.Get("external_auth_token"))
+				_, _ = w.Write([]byte(`{"access_token":"real-tok","refresh_token":"ref-tok","token_type":"Bearer","expires_in":3600,"scope":"identify"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"real-tok-2","refresh_token":"ref-tok-2","token_type":"Bearer","expires_in":3600,"scope":"identify"}`))
+		case "/users/@me":
+			_, _ = w.Write([]byte(`{"id":"123456789012345678","username":"crew"}`))
+		case "/oauth2/token/revoke":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer discordSrv.Close()
+
+	vk := valkey.NewMemoryStore()
+	rooms := roomlegacy.NewService()
+	defer rooms.Close()
+
+	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte{0x88}, 32), 20*time.Minute)
+	require.NoError(t, err)
+	authSvc, err := auth.NewService(auth.ServiceOptions{
+		Store:              auth.NewMemoryStoreWithAudit(audit.NewMemoryStore()),
+		Tokens:             tokens,
+		Limiter:            ratelimit.New(vk),
+		IPHashSalt:         "test-salt",
+		Discord:            discordapi.NewHTTPClient(discordapi.Config{AppID: 12345, BotToken: "bot", ClientSecret: "sec", BaseURL: discordSrv.URL}),
+		DiscordAppID:       12345,
+		DiscordRedirectURI: "http://127.0.0.1/callback",
+	})
+	require.NoError(t, err)
+
+	mounts, err := ParseAPISchemas("v1,v2,v3")
+	require.NoError(t, err)
+	handler, err := newRouter(RouterDeps{
+		Catalog:     catalog.NewService(nil),
+		Rooms:       rooms,
+		VersionInfo: staticVersionInfoProvider{},
+		Auth:        authSvc,
+	}, RouterConfig{
+		PathPrefix: "/api",
+		Mounts:     mounts,
+	})
+	require.NoError(t, err)
+
+	// v1 and v2 must NOT mount /auth/discord/*.
+	for _, p := range []string{
+		"/api/v1/auth/discord/provisional-token",
+		"/api/v2/auth/discord/provisional-token",
+		"/api/v2/auth/discord/token",
+		"/api/v2/auth/discord/refresh",
+		"/api/v2/auth/discord/revoke",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, p)
+	}
+
+	// Unauthenticated call on v3 returns 401.
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodPost, "/api/v3/auth/discord/provisional-token", nil))
+	assert.Equal(t, http.StatusUnauthorized, unauthRec.Code)
+
+	acc, err := authSvc.CreateAnonymous(context.Background(), "v2.1.0", "198.51.100.1")
+	require.NoError(t, err)
+
+	// Provisional token endpoint.
+	provReq := httptest.NewRequest(http.MethodPost, "/api/v3/auth/discord/provisional-token", nil)
+	provReq.Header.Set("Authorization", "Bearer "+acc.AccessToken)
+	provRec := httptest.NewRecorder()
+	handler.ServeHTTP(provRec, provReq)
+	require.Equal(t, http.StatusOK, provRec.Code)
+	var provRes restcommon.AuthDiscordProvisionalTokenResponse
+	require.NoError(t, json.Unmarshal(provRec.Body.Bytes(), &provRes))
+	assert.Equal(t, "prov-tok", provRes.AccessToken)
+
+	// Code exchange with merge_provisional.
+	tokBody, err := json.Marshal(restcommon.AuthDiscordTokenRequest{
+		Code:             "abc",
+		CodeVerifier:     "ver",
+		RedirectURI:      "http://127.0.0.1:50000/callback",
+		MergeProvisional: true,
+	})
+	require.NoError(t, err)
+	tokReq := httptest.NewRequest(http.MethodPost, "/api/v3/auth/discord/token", bytes.NewReader(tokBody))
+	tokReq.Header.Set("Authorization", "Bearer "+acc.AccessToken)
+	tokRec := httptest.NewRecorder()
+	handler.ServeHTTP(tokRec, tokReq)
+	require.Equal(t, http.StatusOK, tokRec.Code)
+	var tokRes restcommon.AuthDiscordTokenResponse
+	require.NoError(t, json.Unmarshal(tokRec.Body.Bytes(), &tokRes))
+	assert.Equal(t, "123456789012345678", tokRes.DiscordUserID)
+	assert.True(t, tokRes.Merged)
+
+	// /v3/auth/me exposes verified discord_user_id.
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v3/auth/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+acc.AccessToken)
+	meRec := httptest.NewRecorder()
+	handler.ServeHTTP(meRec, meReq)
+	require.Equal(t, http.StatusOK, meRec.Code)
+	var meRes restcommon.AuthMeResponse
+	require.NoError(t, json.Unmarshal(meRec.Body.Bytes(), &meRes))
+	assert.Equal(t, "123456789012345678", meRes.DiscordUserID)
+
+	// Refresh endpoint.
+	refBody, err := json.Marshal(restcommon.AuthDiscordRefreshRequest{RefreshToken: "ref-tok"})
+	require.NoError(t, err)
+	refReq := httptest.NewRequest(http.MethodPost, "/api/v3/auth/discord/refresh", bytes.NewReader(refBody))
+	refReq.Header.Set("Authorization", "Bearer "+acc.AccessToken)
+	refRec := httptest.NewRecorder()
+	handler.ServeHTTP(refRec, refReq)
+	require.Equal(t, http.StatusOK, refRec.Code)
+
+	// Revoke endpoint returns 204.
+	revBody, err := json.Marshal(restcommon.AuthDiscordRevokeRequest{Token: "real-tok"})
+	require.NoError(t, err)
+	revReq := httptest.NewRequest(http.MethodPost, "/api/v3/auth/discord/revoke", bytes.NewReader(revBody))
+	revReq.Header.Set("Authorization", "Bearer "+acc.AccessToken)
+	revRec := httptest.NewRecorder()
+	handler.ServeHTTP(revRec, revReq)
+	assert.Equal(t, http.StatusNoContent, revRec.Code)
 }

@@ -25,6 +25,7 @@ type Store interface {
 	DeleteFlag(ctx context.Context, key string) error
 	DeleteFlagWithAudit(ctx context.Context, key string, auditEntry *audit.Entry) error
 	ListAccountOverrides(ctx context.Context, accountID string) ([]Override, error)
+	ListOverridesByTarget(ctx context.Context, targetType, targetID string) ([]Override, error)
 	ListFlagOverrides(ctx context.Context, flagKey string) ([]Override, error)
 	UpsertOverride(ctx context.Context, ov Override) error
 	UpsertOverrideWithAudit(ctx context.Context, ov Override, auditEntry *audit.Entry) error
@@ -294,17 +295,21 @@ func (s *SQLStore) DeleteOverrideWithAudit(ctx context.Context, flagKey, overrid
 }
 
 func (s *SQLStore) ListAccountOverrides(ctx context.Context, accountID string) ([]Override, error) {
+	return s.ListOverridesByTarget(ctx, TargetTypeAccountID, accountID)
+}
+
+func (s *SQLStore) ListOverridesByTarget(ctx context.Context, targetType, targetID string) ([]Override, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("flags store database not initialized")
 	}
-	if accountID == "" {
+	if targetType == "" || targetID == "" {
 		return []Override{}, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, flag_key, target_type, target_id, variant, expires_at, reason, created_at
 		FROM feature_flag_overrides
 		WHERE target_type = $1 AND target_id = $2
-	`, TargetTypeAccountID, accountID)
+	`, targetType, targetID)
 	if err != nil {
 		return nil, err
 	}
@@ -576,12 +581,19 @@ func (m *MemoryStore) DeleteOverrideWithAudit(ctx context.Context, flagKey, over
 	return ErrOverrideNotFound
 }
 
-func (m *MemoryStore) ListAccountOverrides(_ context.Context, accountID string) ([]Override, error) {
+func (m *MemoryStore) ListAccountOverrides(ctx context.Context, accountID string) ([]Override, error) {
+	return m.ListOverridesByTarget(ctx, TargetTypeAccountID, accountID)
+}
+
+func (m *MemoryStore) ListOverridesByTarget(_ context.Context, targetType, targetID string) ([]Override, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if targetType == "" || targetID == "" {
+		return []Override{}, nil
+	}
 	out := make([]Override, 0)
 	for _, ov := range m.overrides {
-		if ov.TargetType == TargetTypeAccountID && ov.TargetID == accountID {
+		if ov.TargetType == targetType && ov.TargetID == targetID {
 			out = append(out, cloneOverride(ov))
 		}
 	}

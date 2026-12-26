@@ -25,11 +25,47 @@ const (
 	vcActiveRoomTTL  = 120 * time.Second
 )
 
+// DiscordIdentityLookup resolves a server-verified Discord user ID for an account.
+type DiscordIdentityLookup interface {
+	GetDiscordUserID(ctx context.Context, accountID string) (string, bool, error)
+}
+
 // Service evaluates feature flags with Valkey caching and tracks active VC room capacity.
 type Service struct {
-	store  Store
-	valkey valkey.Store
-	now    func() time.Time
+	store         Store
+	valkey        valkey.Store
+	discordLookup DiscordIdentityLookup
+	now           func() time.Time
+}
+
+// SetDiscordIdentityLookup configures optional discord_user_id override lookup.
+func (s *Service) SetDiscordIdentityLookup(l DiscordIdentityLookup) {
+	s.discordLookup = l
+}
+
+func (s *Service) loadOverridesForAccount(ctx context.Context, accountID string) (string, []Override, error) {
+	overrides, err := s.store.ListOverridesByTarget(ctx, TargetTypeAccountID, accountID)
+	if err != nil {
+		return "", nil, fmt.Errorf("load account flag overrides: %w", err)
+	}
+	if s.discordLookup == nil || accountID == "" {
+		return "", overrides, nil
+	}
+	discordUserID, ok, err := s.discordLookup.GetDiscordUserID(ctx, accountID)
+	if err != nil {
+		return "", nil, fmt.Errorf("lookup linked discord user id: %w", err)
+	}
+	if !ok || discordUserID == "" {
+		return "", overrides, nil
+	}
+	discordOverrides, err := s.store.ListOverridesByTarget(ctx, TargetTypeDiscordUserID, discordUserID)
+	if err != nil {
+		return "", nil, fmt.Errorf("load discord flag overrides: %w", err)
+	}
+	if len(discordOverrides) > 0 {
+		overrides = append(overrides, discordOverrides...)
+	}
+	return discordUserID, overrides, nil
 }
 
 // NewService constructs a feature flags Service.
@@ -112,21 +148,21 @@ func (s *Service) EvaluateAll(ctx context.Context, acc *auth.Account, clientVers
 	if err != nil {
 		return nil, "", fmt.Errorf("load feature flags: %w", err)
 	}
-	var accountID, bucketSeed string
+	var accountID, discordUserID, bucketSeed string
 	var overrides []Override
 	if acc != nil {
 		accountID = acc.ID
 		bucketSeed = acc.BucketSeed
-		overrides, err = s.store.ListAccountOverrides(ctx, accountID)
+		discordUserID, overrides, err = s.loadOverridesForAccount(ctx, accountID)
 		if err != nil {
-			return nil, "", fmt.Errorf("load account flag overrides: %w", err)
+			return nil, "", err
 		}
 	}
 
 	now := s.now().UTC()
 	evaluated := make(map[string]rest.EvaluatedFlag, len(defs))
 	for _, f := range defs {
-		evaluated[f.Key] = EvaluateFlag(f, overrides, accountID, bucketSeed, clientVersion, now)
+		evaluated[f.Key] = EvaluateFlagWithTargets(f, overrides, accountID, discordUserID, bucketSeed, clientVersion, now)
 	}
 
 	resp := &rest.FlagsResponse{
@@ -154,17 +190,17 @@ func (s *Service) EvaluateOne(ctx context.Context, acc *auth.Account, key, clien
 	if target == nil {
 		return rest.EvaluatedFlag{Enabled: false, Variant: "off"}, nil
 	}
-	var accountID, bucketSeed string
+	var accountID, discordUserID, bucketSeed string
 	var overrides []Override
 	if acc != nil {
 		accountID = acc.ID
 		bucketSeed = acc.BucketSeed
-		overrides, err = s.store.ListAccountOverrides(ctx, accountID)
+		discordUserID, overrides, err = s.loadOverridesForAccount(ctx, accountID)
 		if err != nil {
-			return rest.EvaluatedFlag{}, fmt.Errorf("load account flag overrides: %w", err)
+			return rest.EvaluatedFlag{}, err
 		}
 	}
-	return EvaluateFlag(*target, overrides, accountID, bucketSeed, clientVersion, s.now().UTC()), nil
+	return EvaluateFlagWithTargets(*target, overrides, accountID, discordUserID, bucketSeed, clientVersion, s.now().UTC()), nil
 }
 
 // GlobalMaxActiveVCRooms returns the single global concurrent active VC room limit
@@ -327,19 +363,41 @@ func (s *Service) UpsertOverride(ctx context.Context, ov Override) (*Override, e
 	return s.UpsertOverrideWithAudit(ctx, ov, nil)
 }
 
+func isValidDiscordSnowflake(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // UpsertOverrideWithAudit validates and atomically persists a target override alongside auditEntry.
 func (s *Service) UpsertOverrideWithAudit(ctx context.Context, ov Override, auditEntry *audit.Entry) (*Override, error) {
 	flag, err := s.store.GetFlag(ctx, ov.FlagKey)
 	if err != nil {
 		return nil, err
 	}
-	if ov.TargetType != TargetTypeAccountID || strings.TrimSpace(ov.TargetID) == "" {
-		return nil, fmt.Errorf("%w: target_type must be account_id and target_id is required", ErrInvalidFlag)
+	targetID := strings.TrimSpace(ov.TargetID)
+	if targetID == "" {
+		return nil, fmt.Errorf("%w: target_id is required", ErrInvalidFlag)
+	}
+	switch ov.TargetType {
+	case TargetTypeAccountID:
+	case TargetTypeDiscordUserID:
+		if !isValidDiscordSnowflake(targetID) {
+			return nil, fmt.Errorf("%w: discord_user_id target_id must be a numeric snowflake", ErrInvalidFlag)
+		}
+	default:
+		return nil, fmt.Errorf("%w: target_type must be account_id or discord_user_id", ErrInvalidFlag)
 	}
 	if _, ok := flag.Variants[ov.Variant]; !ok {
 		return nil, fmt.Errorf("%w: override variant %q not found in flag variants", ErrInvalidFlag, ov.Variant)
 	}
-	ov.TargetID = strings.TrimSpace(ov.TargetID)
+	ov.TargetID = targetID
 	ov.CreatedAt = s.now().UTC()
 	if err := s.store.UpsertOverrideWithAudit(ctx, ov, auditEntry); err != nil {
 		return nil, err
