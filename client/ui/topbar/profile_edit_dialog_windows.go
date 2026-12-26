@@ -139,22 +139,31 @@ func (y *YouBar) showProfileEditDialog() {
 		copyBtn.Disable()
 	}
 
-	rotateBtn := widget.NewButtonWithIcon(
+	var rotating bool
+	var rotateBtn *widget.Button
+	rotateBtn = widget.NewButtonWithIcon(
 		lang.LocalizeKey("profile_edit.rotate_code", "Rotate Code"),
 		theme.ViewRefreshIcon(),
 		func() {
+			if rotating {
+				return
+			}
 			dialog.ShowConfirm(
 				lang.LocalizeKey("profile_edit.rotate_confirm_title", "Rotate Friend Code"),
 				lang.LocalizeKey("profile_edit.rotate_confirm_message", "Generate a new friend code? The old code will stop working."),
 				func(confirm bool) {
-					if !confirm {
+					if !confirm || rotating {
 						return
 					}
+					rotating = true
+					rotateBtn.Disable()
 					go func() {
 						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 						defer cancel()
 						res, err := fs.RotateFriendCode(ctx)
 						fyne.Do(func() {
+							rotating = false
+							rotateBtn.Enable()
 							if err != nil {
 								y.state.ShowErrorDialog(errors.New(lang.LocalizeKey("profile_edit.rotate_failed", "Failed to rotate friend code.")))
 								return
