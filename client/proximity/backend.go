@@ -13,7 +13,7 @@ var (
 	ErrNotLoggedIn = errors.New("discord not logged in")
 	// ErrRoomVoiceUnavailable indicates the server room voice signaling API is unavailable.
 	ErrRoomVoiceUnavailable = errors.New("room voice api unavailable")
-	// ErrRoomVoiceUnauthorized indicates the room voice session token is invalid or expired.
+	// ErrRoomVoiceUnauthorized indicates the session credential is invalid or expired.
 	ErrRoomVoiceUnauthorized = errors.New("room voice session unauthorized")
 	// ErrRoomVoiceForbidden indicates host authority could not be confirmed for room voice control.
 	ErrRoomVoiceForbidden = errors.New("host authority could not be confirmed")
@@ -25,26 +25,45 @@ var (
 	ErrRoomVoiceFeatureNotEnabled = errors.New("feature not enabled")
 	// ErrRoomVoiceVCCapacityReached indicates the server has reached its global concurrent active VC room limit.
 	ErrRoomVoiceVCCapacityReached = errors.New("active vc room capacity reached")
+	// ErrRoomNotFound indicates the v3 room no longer exists on the server.
+	ErrRoomNotFound = errors.New("room not found")
+	// ErrRoomClosed indicates the v3 room has been closed.
+	ErrRoomClosed = errors.New("room closed")
 )
 
-// RoomVoiceState represents server-backed per-room VC session and enablement state.
+// RoomVoiceMember represents a server-authoritative room member entry from API v3.
+type RoomVoiceMember struct {
+	AccountID     string
+	DiscordUserID uint64
+	ClientID      int
+	Role          string
+	InVoice       bool
+}
+
+// RoomVoiceState represents server-authoritative room state and Bot-managed VC lobby info from API v3.
 type RoomVoiceState struct {
+	RoomID           string
 	RoomKey          string
-	SessionToken     string
+	State            string
 	Enabled          bool
+	Entitled         bool
+	DiscordLobbyID   uint64
+	VoiceConfig      map[string]string
+	HostAccountID    string
 	EffectiveHostID  int
 	IsAuthorizedHost bool
 	Version          uint64
+	Members          []RoomVoiceMember
 	ExpiresAt        time.Time
 }
 
-// RoomVoiceBackend abstracts server-backed per-room VC session signaling and SSE events.
+// RoomVoiceBackend abstracts server-authoritative room signaling and SSE events (API v3).
 type RoomVoiceBackend interface {
-	JoinRoomVoiceSession(roomKey string, clientID, hostClientID int, joinNonce string) (RoomVoiceState, error)
-	UpdateRoomVoiceSession(roomKey, token string, clientID, hostClientID int) (RoomVoiceState, error)
-	LeaveRoomVoiceSession(roomKey, token string) error
-	SetRoomVoiceState(roomKey, token string, enabled bool) (RoomVoiceState, error)
-	SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(RoomVoiceState)) error
+	CreateOrJoinRoom(ctx context.Context, roomKey string, clientID, hostClientID int, voiceConfig map[string]string) (RoomVoiceState, error)
+	HeartbeatRoom(ctx context.Context, roomID string, clientID, hostClientID int, gameState string) (RoomVoiceState, error)
+	LeaveRoom(ctx context.Context, roomID string) error
+	UpdateRoomVoice(ctx context.Context, roomID string, enabled *bool, voiceConfig map[string]string) (RoomVoiceState, error)
+	SubscribeRoomEvents(ctx context.Context, roomID string, onEvent func(RoomVoiceState)) error
 }
 
 // CallEpochVoiceBackend is optionally implemented by VoiceBackend implementations
@@ -72,7 +91,6 @@ type VoiceParticipantState struct {
 // LobbyStateSnapshot is a snapshot of the active Discord Lobby and its voice call participants.
 type LobbyStateSnapshot struct {
 	LobbyID              uint64
-	Secret               string
 	Metadata             map[string]string
 	Members              []LobbyMemberInfo
 	VoiceParticipants    []uint64
@@ -135,7 +153,9 @@ type DiagnosticMemberView struct {
 // DiagnosticSnapshot is a point-in-time diagnostic view emitted by Controller.
 type DiagnosticSnapshot struct {
 	GeneratedAt              time.Time
+	RoomID                   string
 	RoomKey                  string
+	ServerDiscordLobbyID     uint64
 	RoomVCEnabled            bool
 	RoomVoiceSessionActive   bool
 	RoomVoiceSSEConnected    bool
@@ -150,7 +170,6 @@ type DiagnosticSnapshot struct {
 	ActiveLobbyID            uint64
 	SDKActiveLobbyIDs        []uint64
 	LobbySecretKey           string
-	LobbySecretPrefix        string
 	LobbyMetadata            map[string]string
 	HostVerified             bool
 	IsHost                   bool
@@ -176,14 +195,12 @@ type DiagnosticSnapshot struct {
 	Members                  []DiagnosticMemberView
 }
 
-// LobbyBackend abstracts Discord Lobby management so proximity.Controller can be unit-tested without the SDK.
+// LobbyBackend abstracts Bot-managed Discord Lobby observation so proximity.Controller can be unit-tested without the SDK.
 type LobbyBackend interface {
 	IsLoggedIn() bool
 	IsClientReady() bool
 	CurrentUserID() (uint64, bool)
-	CreateOrJoinProximityLobby(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error))
-	UpdateProximityLobbyMetadata(lobbyID uint64, secret string, lobbyMeta, memberMeta map[string]string, cb func(err error))
-	LeaveProximityLobby(lobbyID uint64, cb func(err error))
+	SetActiveProximityLobby(lobbyID uint64)
 	GetProximityLobbySnapshot(lobbyID uint64) (*LobbyStateSnapshot, bool)
 	AddLobbyChangedCallback(cb func(lobbyID uint64)) int
 	RemoveLobbyChangedCallback(id int)

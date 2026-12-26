@@ -80,8 +80,6 @@ func NewDiscordService(client *discord.Client, opts ...Option) *DiscordService {
 		relationShipChangedCallbacks:  make(map[int]func([]discord.UserHandle)),
 		relationshipsUpdatedCallbacks: make(map[int]func()),
 		activityInviteCallbacks:       make(map[int]func(*discord.ActivityInvite)),
-		pendingCleanupLobbies:         make(map[uint64]pendingOrphanLobbyCleanup),
-		joiningSecrets:                make(map[joiningSecretKey]int),
 		lobbyChangedCallbacks:         make(map[int]func(uint64)),
 		lobbyDeletedCallbacks:         make(map[int]func(uint64)),
 		deviceChangeCallbacks:         make(map[int]func([]AudioDeviceInfo, []AudioDeviceInfo)),
@@ -135,6 +133,9 @@ func NewDiscordService(client *discord.Client, opts ...Option) *DiscordService {
 			cb(lobbyID)
 		}
 	}
+	client.SetLobbyCreatedCallback(func(lobbyID uint64) {
+		notifyLobby(lobbyID)
+	})
 	client.SetLobbyUpdatedCallback(func(lobbyID uint64) {
 		notifyLobby(lobbyID)
 	})
@@ -149,11 +150,8 @@ func NewDiscordService(client *discord.Client, opts ...Option) *DiscordService {
 	})
 	client.SetLobbyDeletedCallback(func(lobbyID uint64) {
 		ds.lobbyMu.Lock()
-		ds.lobbyGen++
-		delete(ds.pendingCleanupLobbies, lobbyID)
 		if ds.activeLobbyID == lobbyID {
 			ds.activeLobbyID = 0
-			ds.activeLobbySecret = ""
 		}
 		delCbs := make([]func(uint64), 0, len(ds.lobbyDeletedCallbacks))
 		for _, cb := range ds.lobbyDeletedCallbacks {
@@ -245,18 +243,8 @@ type DiscordService struct {
 	nextActivityInviteCallbackID int
 	activityInviteMu             sync.Mutex
 
-	// Lock order: lobbyOpMu -> lobbyMu. Async SDK callbacks must never acquire lobbyOpMu.
-	lobbyOpMu                  sync.Mutex
 	lobbyMu                    sync.RWMutex
-	lobbyGen                   uint64
 	activeLobbyID              uint64
-	activeLobbySecret          string
-	leavingLobbyDone           chan struct{}
-	pendingCleanupLobbies      map[uint64]pendingOrphanLobbyCleanup
-	joiningSecrets             map[joiningSecretKey]int
-	createOrJoinLobbyFn        func(secret string, lobbyMeta, memberMeta map[string]string, cb func(lobbyID uint64, err error))
-	leaveLobbyFn               func(lobbyID uint64, cb func(err error))
-	orphanLeaveRetryDelay      time.Duration
 	lobbyChangedCallbacks      map[int]func(uint64)
 	nextLobbyCallbackID        int
 	lobbyDeletedCallbacks      map[int]func(uint64)
@@ -272,17 +260,6 @@ type DiscordService struct {
 
 	voiceLogsMu sync.Mutex
 	voiceLogs   []string
-}
-
-type joiningSecretKey struct {
-	authGen uint64
-	secret  string
-}
-
-type pendingOrphanLobbyCleanup struct {
-	gen         uint64
-	secret      string
-	retriesLeft int
 }
 
 func (s *DiscordService) AppendVoiceLog(level, msg string) {

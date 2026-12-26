@@ -183,6 +183,7 @@ func buildVoiceDiagnosticReport(state *State, devCache *cachedAudioDevices) stri
 
 	b.WriteString("\n=== [Discord Client] ===\n")
 	fmt.Fprintf(&b, "RoomVCEnabled: %t  UserOptedIn: %t  RoomKey: %s\n", diag.RoomVCEnabled, diag.UserOptedIn, emptyDash(diag.RoomKey))
+	fmt.Fprintf(&b, "RoomID: %s  ServerLobbyID: %d\n", emptyDash(diag.RoomID), diag.ServerDiscordLobbyID)
 	fmt.Fprintf(&b, "RoomSession: active=%t  sse=%t  effHost=%d  authHost=%t  ver=%d\n", diag.RoomVoiceSessionActive, diag.RoomVoiceSSEConnected, diag.RoomVoiceEffectiveHostID, diag.RoomVoiceAuthorizedHost, diag.RoomVoiceVersion)
 	fmt.Fprintf(&b, "LoggedIn: %t  ClientReady: %t  LocalUserID: %d\n", diag.DiscordLoggedIn, diag.DiscordClientReady, diag.LocalDiscordUID)
 	if ds != nil {
@@ -193,7 +194,7 @@ func buildVoiceDiagnosticReport(state *State, devCache *cachedAudioDevices) stri
 	if ds != nil {
 		sdkLobbyIDs = ds.ActiveLobbyIDs()
 	}
-	fmt.Fprintf(&b, "ActiveLobbyID: %d  SDKLobbyIDs: %v  SecretPrefix: %s\n", diag.ActiveLobbyID, sdkLobbyIDs, emptyDash(diag.LobbySecretPrefix))
+	fmt.Fprintf(&b, "ActiveLobbyID: %d  SDKLobbyIDs: %v\n", diag.ActiveLobbyID, sdkLobbyIDs)
 	fmt.Fprintf(&b, "SecretKey: %s\n", emptyDash(diag.LobbySecretKey))
 	fmt.Fprintf(&b, "IsHost: %t  HostVerified: %t  RateLimited: %t\n", diag.IsHost, diag.HostVerified, diag.RateLimited)
 	if diag.RateLimited {

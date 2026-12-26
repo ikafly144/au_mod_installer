@@ -536,7 +536,7 @@ func (vp *voicePanel) syncPrompts(vs proximity.ViewState) {
 				return
 			}
 			ds := vp.launcher.state.Core.DiscordService
-			if ds != nil && ds.IsLoggedIn() {
+			if ds != nil && ds.IsSessionActive() {
 				vp.launcher.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
 				return
 			}

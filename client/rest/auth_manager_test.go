@@ -622,16 +622,13 @@ func TestAuthManager_PendingRotationPreWriteAndCrashRecovery(t *testing.T) {
 	assert.Empty(t, after.PendingRotationID)
 }
 
-func TestClientImpl_RoomVoice401DistinguishesRoomTokenVsAccountAuth(t *testing.T) {
-	roomKey := strings.Repeat("b", 64)
+func TestClientImpl_RoomsV3_401RefreshesAccountAuth(t *testing.T) {
 	var refreshCalls atomic.Int32
-	var roomAuthCode atomic.Value
-	roomAuthCode.Store("")
 	var retriedWithNewToken atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/v2/auth/refresh":
+		case "/api/v3/auth/refresh":
 			refreshCalls.Add(1)
 			_ = json.MarshalWrite(w, commonrest.AuthTokenResponse{
 				AccountID:        "acc-1",
@@ -641,23 +638,24 @@ func TestClientImpl_RoomVoice401DistinguishesRoomTokenVsAccountAuth(t *testing.T
 				RefreshToken:     "mus_rt_new",
 				RefreshExpiresAt: time.Now().Add(90 * 24 * time.Hour),
 			})
-		case "/api/v2/room_voice/state":
+		case "/api/v3/rooms/r-1/voice":
 			if r.Header.Get("Authorization") == "Bearer jwt-refreshed" {
 				retriedWithNewToken.Store(true)
-				_ = json.MarshalWrite(w, commonrest.RoomVoiceSessionResponse{RoomKey: roomKey, Enabled: true})
+				_ = json.MarshalWrite(w, commonrest.RoomSnapshotResponse{
+					Room: commonrest.RoomView{RoomID: "r-1", Voice: commonrest.RoomVoiceView{Enabled: true}},
+				})
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
-			code := roomAuthCode.Load().(string)
-			_ = json.MarshalWrite(w, commonrest.APIErrorResponse{Error: "unauthorized", Code: code})
+			_ = json.MarshalWrite(w, commonrest.APIErrorResponse{Error: "unauthorized", Code: commonrest.ErrorCodeUnauthorized})
 		}
 	}))
 	defer srv.Close()
 
 	store := NewMemoryCredentialStore()
 	require.NoError(t, store.Save(&AccountCredentials{AccountID: "acc-1", RefreshToken: "mus_rt_1"}))
-	c := NewClient(srv.URL+"/api/v2", WithAccountAuth(store, "v2.0.0"))
+	c := NewClient(srv.URL+"/api/v3", WithAccountAuth(store, "v2.1.0"))
 	c.auth.mu.Lock()
 	c.auth.loaded = true
 	c.auth.accountID = "acc-1"
@@ -665,17 +663,10 @@ func TestClientImpl_RoomVoice401DistinguishesRoomTokenVsAccountAuth(t *testing.T
 	c.auth.setAccessTokenLocked("jwt-initial", time.Now().Add(10*time.Minute))
 	c.auth.mu.Unlock()
 
-	// Room-token 401 (no error code) must NOT refresh account credentials.
-	_, err := c.SetRoomVoiceState("bad-room-tok", commonrest.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
-	require.ErrorIs(t, err, ErrRoomVoiceUnauthorized)
-	assert.Zero(t, refreshCalls.Load())
-	assert.False(t, retriedWithNewToken.Load())
-
-	// Account-auth 401 (code == "unauthorized") refreshes account credentials and retries.
-	roomAuthCode.Store(commonrest.ErrorCodeUnauthorized)
-	rs, err := c.SetRoomVoiceState("good-room-tok", commonrest.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	en := true
+	rs, err := c.UpdateRoomVoice(context.Background(), "r-1", commonrest.RoomVoiceUpdateRequest{Enabled: &en})
 	require.NoError(t, err)
-	assert.True(t, rs.Enabled)
+	assert.True(t, rs.Room.Voice.Enabled)
 	assert.Equal(t, int32(1), refreshCalls.Load())
 	assert.True(t, retriedWithNewToken.Load())
 }
@@ -755,47 +746,4 @@ func TestAuthManager_ZeroTimeoutClientUsesBoundedTimeout(t *testing.T) {
 	_, err := c.EnsureAccount(context.Background())
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 2*time.Second)
-}
-
-func TestClientImpl_RoomVoiceFallsBackUnauthenticatedWhenAuthHangs(t *testing.T) {
-	roomKey := strings.Repeat("a", 64)
-	releaseAuth := make(chan struct{})
-	var sawAuthHeader atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v2/auth/anonymous":
-			select {
-			case <-releaseAuth:
-			case <-r.Context().Done():
-			}
-		case "/api/v2/room_voice/sessions":
-			if r.Header.Get("Authorization") != "" {
-				sawAuthHeader.Store(true)
-			}
-			_ = json.MarshalWrite(w, commonrest.RoomVoiceSessionResponse{
-				RoomKey:          roomKey,
-				SessionToken:     "tok-unauth",
-				EffectiveHostID:  1,
-				IsAuthorizedHost: true,
-				Version:          1,
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer func() {
-		close(releaseAuth)
-		srv.Close()
-	}()
-
-	c := NewClient(srv.URL+"/api/v2", WithAccountAuth(NewMemoryCredentialStore(), "v2.0.0"))
-	c.roomVoiceTimeout = 500 * time.Millisecond
-	c.roomVoiceAuthTimeout = 80 * time.Millisecond
-
-	start := time.Now()
-	rs, err := c.JoinRoomVoiceSession(commonrest.RoomVoiceSessionRequest{RoomKey: roomKey, ClientID: 1, HostClientID: 1})
-	require.NoError(t, err)
-	assert.Equal(t, "tok-unauth", rs.SessionToken)
-	assert.False(t, sawAuthHeader.Load())
-	assert.Less(t, time.Since(start), 400*time.Millisecond)
 }

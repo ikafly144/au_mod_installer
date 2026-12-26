@@ -2,8 +2,6 @@ package proximity
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"maps"
 	"strings"
 	"sync"
@@ -16,12 +14,8 @@ const (
 	evalInterval                 = 50 * time.Millisecond // 20Hz audio spatial update
 	uiNotifyInterval             = 100 * time.Millisecond
 	ipcStaleThreshold            = 3 * time.Second
-	joinSettleDelay              = 350 * time.Millisecond
-	joinMaxWaitDelay             = 1500 * time.Millisecond
-	memberMetaDebounce           = 1500 * time.Millisecond
 	hostConfigDebounce           = 2000 * time.Millisecond
 	disconnectGraceDelay         = 3000 * time.Millisecond
-	rateLimitBackoff             = 2 * time.Minute
 	joiningTimeout               = 15 * time.Second
 	callRetryInitialBackoff      = 2 * time.Second
 	callRetryMaxBackoff          = 15 * time.Second
@@ -36,10 +30,11 @@ const (
 	roomSSEReconnectMax          = 15 * time.Second
 	roomVCHandoverTimeout        = 12 * time.Second
 	roomVCSyncRetryInterval      = 2 * time.Second
-	staleRoomLeaveRetryBaseDelay = 200 * time.Millisecond
-	staleRoomLeaveMaxRetries     = 3
 	presetGuestDecisionTTL       = 15 * time.Minute
 	maxPresetGuestDecisions      = 16
+	roomStateLobby               = "lobby"
+	roomStateInMatch             = "in_match"
+	roomStateClosed              = "closed"
 )
 
 type presetGuestDecision struct {
@@ -47,13 +42,8 @@ type presetGuestDecision struct {
 	setAt    time.Time
 }
 
-type staleRoomSessionKey struct {
-	roomKey  string
-	clientID int
-}
-
-// Controller coordinates Among Us game state, Discord lobby synchronization,
-// 20Hz spatial audio evaluation, and read-only UI ViewState notifications.
+// Controller coordinates Among Us game state, v3 Server-Authoritative Rooms,
+// Bot-managed Discord voice lobbies, 20Hz spatial audio evaluation, and UI ViewState notifications.
 type Controller struct {
 	lobby     LobbyBackend
 	voice     VoiceBackend
@@ -67,9 +57,13 @@ type Controller struct {
 	userPrefs       UserAudioPrefs
 	defaultCfg      RoomConfig
 
-	// Per-room VC activation & signaling state
+	// Per-room VC activation & v3 signaling state
 	roomStateGen               uint64
 	roomKey                    string
+	roomID                     string
+	roomDiscordLobbyID         uint64
+	roomVoiceConfig            map[string]string
+	roomMembers                []RoomVoiceMember
 	roomVCEnabled              bool
 	userOptedIn                bool
 	hostDefaultEnabled         bool
@@ -82,11 +76,9 @@ type Controller struct {
 	guestDecision              RoomDecision
 	pendingHostEnable          bool
 	wasHostInRoom              bool
-	roomSessionToken           string
-	roomJoinNonce              string
-	roomJoinNonceClientID      int
 	roomSessionClientID        int
 	roomSessionHostClientID    int
+	roomSessionGameState       string
 	roomSessionVersion         uint64
 	roomSessionEffectiveHost   int
 	roomSessionAuthorizedHost  bool
@@ -114,8 +106,6 @@ type Controller struct {
 	roomCallEpochFloor         uint64
 	roomVoiceGen               uint64
 	onRoomVoiceJoinDone        func()
-	pendingStaleLeaves         map[staleRoomSessionKey]int
-	staleLeaveRetryDelay       time.Duration
 
 	// Game / IPC state
 	ipcConnected    bool
@@ -125,32 +115,22 @@ type Controller struct {
 	legacyRoom      *legacyRoomInfo
 	legacyRoomSince time.Time
 
-	// Active Discord lobby / call state
-	sessionGen               uint64
-	joinAttemptID            uint64
-	currentSecret            string
-	joiningSecret            string
-	joiningStartedAt         time.Time
-	activeLobbyID            uint64
-	orphanLobbyID            uint64
-	manualDisconnected       bool
-	manualDisconnectedSecret string
-	manualJoinSecret         string
-	manualJoinPending        bool
-	callStartedLobbyID       uint64
-	callEpoch                uint64
-	activeCallEpoch          uint64
-	callStartedAt            time.Time
-	callRetryAt              time.Time
-	callFailCount            int
-	missingSnapSince         time.Time
-	lastSentMemberMeta       map[string]string
-	lastSentHostCfg          *RoomConfig
+	// Active Bot-managed Discord lobby / call state
+	sessionGen         uint64
+	activeLobbyID      uint64
+	lobbyWaitStartedAt time.Time
+	manualDisconnected bool
+	callStartedLobbyID uint64
+	callEpoch          uint64
+	activeCallEpoch    uint64
+	callStartedAt      time.Time
+	callRetryAt        time.Time
+	callFailCount      int
+	missingSnapSince   time.Time
 
 	// Timers / debouncing (timestamps evaluated in ticker or via scheduled timers)
 	roomDetectedAt      time.Time
 	disconnectedAt      time.Time
-	memberMetaDirtyAt   time.Time
 	hostConfigDirtyAt   time.Time
 	pendingHostCfg      *RoomConfig
 	hostCfgGen          uint64
@@ -158,7 +138,6 @@ type Controller struct {
 	hostUpdateGen       uint64
 	rateLimitUntil      time.Time
 	lastError           string
-	lastLeaveErrLobbyID uint64
 	noAudioInputWarning bool
 	pttActive           bool
 
@@ -222,7 +201,6 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 		},
 		prevTargets:          make(map[uint64]ParticipantAudioTarget),
 		revealedDeadPlayers:  make(map[int]bool),
-		pendingStaleLeaves:   make(map[staleRoomSessionKey]int),
 		presetGuestDecisions: make(map[string]presetGuestDecision),
 		listeners:            make(map[int]func(ViewState)),
 		reconcileCh:          make(chan struct{}, 1),
@@ -235,7 +213,8 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 	if lobby != nil {
 		c.lobbyCbID = lobby.AddLobbyChangedCallback(func(lobbyID uint64) {
 			c.mu.Lock()
-			match := c.activeLobbyID != 0 && c.activeLobbyID == lobbyID
+			match := (c.activeLobbyID != 0 && c.activeLobbyID == lobbyID) ||
+				(c.roomDiscordLobbyID != 0 && c.roomDiscordLobbyID == lobbyID)
 			c.mu.Unlock()
 			if match {
 				c.wakeRunLoop(false)
@@ -245,11 +224,6 @@ func NewController(lobby LobbyBackend, voice VoiceBackend) *Controller {
 		c.lobbyDeletedCbID = lobby.AddLobbyDeletedCallback(c.onLobbyDeleted)
 		if bp, ok := lobby.(BlockListProvider); ok {
 			c.blockListCbID = bp.AddBlockListChangedCallback(func() {
-				c.mu.Lock()
-				if c.activeLobbyID != 0 {
-					c.memberMetaDirtyAt = time.Now().Add(-memberMetaDebounce)
-				}
-				c.mu.Unlock()
 				c.wakeRunLoop(false)
 				c.notifyUI(true)
 			})
@@ -272,21 +246,10 @@ func (c *Controller) Close() {
 	c.mu.Lock()
 	c.sessionGen++
 	c.roomStateGen++
-	leaveGen := c.sessionGen
-	c.joiningSecret = ""
-	c.joiningStartedAt = time.Time{}
-	orphanID := c.orphanLobbyID
-	c.orphanLobbyID = 0
-	oldRoomKey, oldToken, cancelSSE := c.detachRoomSessionLocked()
+	oldRoomID, cancelSSE := c.detachRoomSessionLocked()
 	c.mu.Unlock()
 
-	if cancelSSE != nil {
-		cancelSSE()
-	}
-	c.finishDetachRoomSession(oldRoomKey, oldToken, nil)
-	if orphanID != 0 {
-		c.leaveLobbyWithRetry(orphanID, leaveGen, 0)
-	}
+	c.finishDetachRoomSession(oldRoomID, cancelSSE)
 	if c.cancel != nil {
 		c.cancel()
 	}
@@ -330,34 +293,42 @@ func (c *Controller) RemoveViewStateListener(id int) {
 	c.listenersMu.Unlock()
 }
 
-// SetRoomVoiceBackend sets the server-backed room voice signaling backend.
+// SetRoomVoiceBackend sets the server-authoritative v3 room signaling backend.
 func (c *Controller) SetRoomVoiceBackend(backend RoomVoiceBackend) {
 	c.mu.Lock()
 	oldBackend := c.roomVoice
-	oldRoomKey, oldToken, cancelSSE := c.detachRoomSessionLocked()
+	oldRoomID, cancelSSE := c.detachRoomSessionLocked()
 	c.roomVoice = backend
 	c.roomVoiceGen++
-	clear(c.pendingStaleLeaves)
 	c.roomSessionUnavailable = false
 	c.mu.Unlock()
 
 	if cancelSSE != nil {
 		cancelSSE()
 	}
-	if oldBackend != nil && oldRoomKey != "" && oldToken != "" {
+	if oldBackend != nil && oldRoomID != "" {
 		go func() {
-			_ = oldBackend.LeaveRoomVoiceSession(oldRoomKey, oldToken)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = oldBackend.LeaveRoom(ctx, oldRoomID)
 		}()
 	}
 	c.wakeRunLoop(false)
 }
 
-func generateRoomJoinNonce() string {
-	var buf [32]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return ""
+// CurrentRoomIDForKey returns the active v3 room ID and client IDs for roomKey if currently tracked.
+func (c *Controller) CurrentRoomIDForKey(roomKey string) (roomID string, localClientID, hostClientID int, ok bool) {
+	roomKey = strings.TrimSpace(roomKey)
+	if roomKey == "" {
+		return "", 0, 0, false
 	}
-	return base64.RawURLEncoding.EncodeToString(buf[:])
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	localClientID, hostClientID = c.extractRoomSessionIDsLocked(time.Now())
+	if c.roomKey == roomKey && c.roomID != "" {
+		return c.roomID, localClientID, hostClientID, true
+	}
+	return "", localClientID, hostClientID, false
 }
 
 func (c *Controller) hasRoomSessionIDsSourceLocked() bool {
@@ -388,15 +359,16 @@ func (c *Controller) endVoiceCall(lobbyID, epoch uint64) error {
 	return c.voice.EndCall(lobbyID)
 }
 
-func (c *Controller) detachRoomSessionLocked() (oldRoomKey, oldToken string, cancelSSE context.CancelFunc) {
-	oldRoomKey = c.roomKey
-	oldToken = c.roomSessionToken
+func (c *Controller) detachRoomSessionLocked() (oldRoomID string, cancelSSE context.CancelFunc) {
+	oldRoomID = c.roomID
 	cancelSSE = c.roomSSECancel
-	c.roomSessionToken = ""
-	c.roomJoinNonce = ""
-	c.roomJoinNonceClientID = 0
+	c.roomID = ""
+	c.roomDiscordLobbyID = 0
+	c.roomVoiceConfig = nil
+	c.roomMembers = nil
 	c.roomSessionClientID = 0
 	c.roomSessionHostClientID = 0
+	c.roomSessionGameState = ""
 	c.roomSessionVersion = 0
 	c.roomSessionEffectiveHost = 0
 	c.roomSessionAuthorizedHost = false
@@ -419,14 +391,15 @@ func (c *Controller) detachRoomSessionLocked() (oldRoomKey, oldToken string, can
 	c.roomVCSyncSeq++
 	c.lastRoomVCSyncAttemptAt = time.Time{}
 	c.lastRoomVCSyncErr = false
-	return oldRoomKey, oldToken, cancelSSE
+	c.lobbyWaitStartedAt = time.Time{}
+	return oldRoomID, cancelSSE
 }
 
-func (c *Controller) finishDetachRoomSession(oldRoomKey, oldToken string, cancelSSE context.CancelFunc) {
+func (c *Controller) finishDetachRoomSession(oldRoomID string, cancelSSE context.CancelFunc) {
 	if cancelSSE != nil {
 		cancelSSE()
 	}
-	if oldRoomKey == "" || oldToken == "" {
+	if oldRoomID == "" {
 		return
 	}
 	c.mu.Lock()
@@ -434,13 +407,15 @@ func (c *Controller) finishDetachRoomSession(oldRoomKey, oldToken string, cancel
 	c.mu.Unlock()
 	if backend != nil {
 		go func() {
-			_ = backend.LeaveRoomVoiceSession(oldRoomKey, oldToken)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = backend.LeaveRoom(ctx, oldRoomID)
 		}()
 	}
 }
 
-func (c *Controller) resetPerRoomStateLocked(newRoomKey string, isHost bool) (oldRoomKey, oldToken string, cancelSSE context.CancelFunc) {
-	oldRoomKey, oldToken, cancelSSE = c.detachRoomSessionLocked()
+func (c *Controller) resetPerRoomStateLocked(newRoomKey string, isHost bool) (oldRoomID string, cancelSSE context.CancelFunc) {
+	oldRoomID, cancelSSE = c.detachRoomSessionLocked()
 	c.roomStateGen++
 	c.roomKey = newRoomKey
 	c.roomVCEnabled = false
@@ -450,9 +425,6 @@ func (c *Controller) resetPerRoomStateLocked(newRoomKey string, isHost bool) (ol
 	c.wasHostInRoom = isHost
 	c.wasNonHostInRoom = false
 	c.manualDisconnected = false
-	c.manualDisconnectedSecret = ""
-	c.manualJoinSecret = ""
-	c.manualJoinPending = false
 	if newRoomKey != "" && !isHost {
 		if preset, ok := c.presetGuestDecisions[newRoomKey]; ok {
 			delete(c.presetGuestDecisions, newRoomKey)
@@ -468,14 +440,13 @@ func (c *Controller) resetPerRoomStateLocked(newRoomKey string, isHost bool) (ol
 			}
 		}
 	}
-	c.lastSentMemberMeta = nil
-	c.lastSentHostCfg = nil
+	c.pendingHostCfg = nil
+	c.hostConfigDirtyAt = time.Time{}
+	c.hostUpdateInFlight = false
 	c.lastError = ""
 	c.lastRoomVCSyncErr = false
-	c.lastLeaveErrLobbyID = 0
 	c.roomCallEpochFloor = c.callEpoch
-	c.joinAttemptID++
-	return oldRoomKey, oldToken, cancelSSE
+	return oldRoomID, cancelSSE
 }
 
 // SetStereoEnabled enables or disables left/right stereo panning without restarting the call.
@@ -491,7 +462,7 @@ func (c *Controller) SetStereoEnabled(enabled bool) {
 	c.notifyUI(true)
 }
 
-// SetLauncherVersion sets the local launcher version reported in lobby/member metadata
+// SetLauncherVersion sets the local launcher version reported in room voice config
 // and used to warn when connected to a host running a different launcher version.
 func (c *Controller) SetLauncherVersion(version string) {
 	norm := versioning.NormalizeLauncherVersion(version)
@@ -501,12 +472,15 @@ func (c *Controller) SetLauncherVersion(version string) {
 		return
 	}
 	c.launcherVersion = norm
-	active := c.activeLobbyID != 0
-	if active {
-		c.memberMetaDirtyAt = time.Now().Add(-memberMetaDebounce)
+	isHost := c.isLocalHost
+	if isHost && c.roomID != "" {
+		cfgCopy := c.defaultCfg
+		c.hostCfgGen++
+		c.pendingHostCfg = &cfgCopy
+		c.hostConfigDirtyAt = time.Now().Add(-hostConfigDebounce)
 	}
 	c.mu.Unlock()
-	if active {
+	if isHost {
 		c.wakeRunLoop(false)
 	}
 	c.notifyUI(true)
@@ -693,11 +667,6 @@ func (c *Controller) OnGameSnapshot(snap *GameSnapshot) {
 			if c.roomDetectedAt.IsZero() {
 				c.roomDetectedAt = now
 			}
-			// Check if local player identity metadata changed.
-			desiredMeta := encodeLocalMemberMeta(&cp)
-			if c.activeLobbyID != 0 && !memberIdentityMetaEqual(c.lastSentMemberMeta, desiredMeta) && c.memberMetaDirtyAt.IsZero() {
-				c.memberMetaDirtyAt = now
-			}
 		} else if c.disconnectedAt.IsZero() {
 			c.disconnectedAt = now
 			c.roomDetectedAt = time.Time{}
@@ -750,7 +719,7 @@ func (c *Controller) OnLegacyLobbyInfo(connected bool, lobbyCode, serverIP strin
 	c.mu.Unlock()
 }
 
-// OnGameExited immediately leaves the active voice call, Discord lobby, and room voice session when Among Us closes.
+// OnGameExited immediately leaves the active voice call and v3 room session when Among Us closes.
 // It intentionally does not disable room VC so host migration does not drop remaining participants.
 func (c *Controller) OnGameExited() {
 	c.mu.Lock()
@@ -759,11 +728,8 @@ func (c *Controller) OnGameExited() {
 	c.lastSnapshot = nil
 	c.legacyRoom = nil
 	c.legacyRoomSince = time.Time{}
-	oldRoomKey, oldToken, cancelSSE := c.resetPerRoomStateLocked("", false)
+	oldRoomID, cancelSSE := c.resetPerRoomStateLocked("", false)
 	c.pendingHostEnable = false
-	c.pendingHostCfg = nil
-	c.hostConfigDirtyAt = time.Time{}
-	c.hostUpdateInFlight = false
 	c.roomDetectedAt = time.Time{}
 	c.disconnectedAt = time.Time{}
 	c.hostLauncherVersion = ""
@@ -771,24 +737,20 @@ func (c *Controller) OnGameExited() {
 	c.resetGhostVisibilityLocked()
 	c.mu.Unlock()
 
-	c.finishDetachRoomSession(oldRoomKey, oldToken, cancelSSE)
+	c.finishDetachRoomSession(oldRoomID, cancelSSE)
 	c.mapper.ResetResolved()
 	c.leaveActiveLobbyAndCall()
 	c.notifyUI(true)
 }
 
-// OnDiscordLoggedOut tears down any active Discord lobby/call immediately upon account unlink.
+// OnDiscordLoggedOut tears down any active voice call immediately upon account unlink.
 func (c *Controller) OnDiscordLoggedOut() {
 	c.mu.Lock()
 	c.userOptedIn = false
 	c.manualDisconnected = false
-	c.manualDisconnectedSecret = ""
-	c.manualJoinSecret = ""
-	c.manualJoinPending = false
 	c.blockedByLocal = nil
 	c.lastError = ""
 	c.lastRoomVCSyncErr = false
-	c.lastLeaveErrLobbyID = 0
 	c.mu.Unlock()
 	c.leaveActiveLobbyAndCall()
 	c.notifyUI(true)
@@ -819,7 +781,6 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 	}
 	c.activeCallEpoch = 0
 	c.sessionGen++
-	c.joinAttemptID++
 	c.activeLobbyID = 0
 	c.callStartedLobbyID = 0
 	c.callStartedAt = time.Time{}
@@ -827,13 +788,14 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 	c.callFailCount = 0
 	c.missingSnapSince = time.Time{}
 	c.cachedSnapshot = nil
-	c.lastSentMemberMeta = nil
-	c.lastSentHostCfg = nil
 	c.hostLauncherVersion = ""
 	c.launcherVersionMismatch = false
 	c.prevTargets = make(map[uint64]ParticipantAudioTarget)
 	c.mu.Unlock()
 
+	if c.lobby != nil {
+		c.lobby.SetActiveProximityLobby(0)
+	}
 	c.mapper.ResetResolved()
 	if c.voice != nil {
 		go func() {
@@ -844,12 +806,12 @@ func (c *Controller) onLobbyDeleted(lobbyID uint64) {
 	c.notifyUI(true)
 }
 
-// ManualJoin manually joins (or rejoins) the Discord proximity lobby/call for the current room.
+// ManualJoin manually joins (or rejoins) the proximity voice call for the current room.
 func (c *Controller) ManualJoin() {
 	c.AcceptRoomVoice()
 }
 
-// ManualLeave manually disconnects from the Discord voice call and lobby until ManualJoin is pressed
+// ManualLeave manually disconnects from the Discord voice call until ManualJoin is pressed
 // or the player joins a new Among Us room.
 func (c *Controller) ManualLeave() {
 	c.DeclineRoomVoice()

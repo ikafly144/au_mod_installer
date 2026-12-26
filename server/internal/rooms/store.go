@@ -116,6 +116,10 @@ func (st *store) deleteShareAupack(ctx context.Context, roomID string) error {
 	return st.vk.Del(ctx, roomShareKey(roomID))
 }
 
+func (st *store) refreshShareAupackTTL(ctx context.Context, roomID string, ttl time.Duration) (bool, error) {
+	return st.vk.Expire(ctx, roomShareKey(roomID), max(ttl, time.Second))
+}
+
 func (st *store) listDueRooms(ctx context.Context, maxScoreUnix int64) ([]string, error) {
 	return st.vk.ZRangeByScore(ctx, activeIndexKey, 0, maxScoreUnix)
 }

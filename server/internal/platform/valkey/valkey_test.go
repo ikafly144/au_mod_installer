@@ -113,6 +113,31 @@ func TestMemoryStore_MGetAndSetNX(t *testing.T) {
 	ok, err = store.SetNX(ctx, "perm", "v2", 0)
 	require.NoError(t, err)
 	assert.False(t, ok)
+
+	// Expire extends live key TTL and returns false for missing or expired keys.
+	ok, err = store.Expire(ctx, "missing-key", 10*time.Second)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	require.NoError(t, store.Set(ctx, "exp:k", "v", 5*time.Second))
+	now = now.Add(3 * time.Second)
+	ok, err = store.Expire(ctx, "exp:k", 10*time.Second)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	now = now.Add(8 * time.Second)
+	val, exists, err = store.Get(ctx, "exp:k")
+	require.NoError(t, err)
+	assert.True(t, exists)
+	assert.Equal(t, "v", val)
+
+	now = now.Add(3 * time.Second)
+	ok, err = store.Expire(ctx, "exp:k", 10*time.Second)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	_, exists, err = store.Get(ctx, "exp:k")
+	require.NoError(t, err)
+	assert.False(t, exists)
 }
 
 func TestMemoryStore_ZSetOperations(t *testing.T) {

@@ -20,8 +20,6 @@ const (
 	MemberMetaPlayerName      = "au_name"
 	MemberMetaLauncherVersion = "launcher_ver"
 	MemberMetaMuteList        = "mute_list"
-
-	maxMuteListBytes = 1024
 )
 
 // DefaultRoomConfig returns balanced defaults matching standard Among Us proximity voice expectations.

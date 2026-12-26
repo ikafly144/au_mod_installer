@@ -17,7 +17,6 @@ import (
 const (
 	defaultHTTPTimeout      = 30 * time.Second
 	roomVoiceRequestTimeout = 10 * time.Second
-	roomVoiceAuthBudget     = 2 * time.Second
 	roomVoiceSSEIdleTimeout = 45 * time.Second
 )
 
@@ -65,17 +64,16 @@ func parseHTTPStatusError(statusCode int, body io.Reader) *HTTPStatusError {
 }
 
 type clientImpl struct {
-	BaseURL              string
-	UserAgent            string
-	HTTPClient           *http.Client
-	defaultTimeout       time.Duration
-	roomVoiceTimeout     time.Duration
-	roomVoiceAuthTimeout time.Duration
-	sseIdleTimeout       time.Duration
-	auth                 *authManager
-	authStore            AccountCredentialStore
-	authClientVer        string
-	authEnabled          bool
+	BaseURL          string
+	UserAgent        string
+	HTTPClient       *http.Client
+	defaultTimeout   time.Duration
+	roomVoiceTimeout time.Duration
+	sseIdleTimeout   time.Duration
+	auth             *authManager
+	authStore        AccountCredentialStore
+	authClientVer    string
+	authEnabled      bool
 }
 
 func (c *clientImpl) effectiveDefaultTimeout() time.Duration {
@@ -90,17 +88,6 @@ func (c *clientImpl) effectiveRoomVoiceTimeout() time.Duration {
 		return c.roomVoiceTimeout
 	}
 	return roomVoiceRequestTimeout
-}
-
-func (c *clientImpl) effectiveRoomVoiceAuthBudget(totalTimeout time.Duration) time.Duration {
-	budget := c.roomVoiceAuthTimeout
-	if budget <= 0 {
-		budget = roomVoiceAuthBudget
-	}
-	if half := totalTimeout / 2; half > 0 && budget > half {
-		budget = half
-	}
-	return budget
 }
 
 func (c *clientImpl) effectiveSSEIdleTimeout() time.Duration {
@@ -332,6 +319,18 @@ func authHTTPClient(base *http.Client, fallbackTimeout time.Duration) *http.Clie
 	return &cp
 }
 
+func (c *clientImpl) streamingAuthHTTPClient() *http.Client {
+	var cp http.Client
+	if c.HTTPClient != nil {
+		cp = *c.HTTPClient
+	}
+	cp.Timeout = 0
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return ErrAuthInsecureTransport
+	}
+	return &cp
+}
+
 func (c *clientImpl) doAuthenticated(ctx context.Context, httpClient *http.Client, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
 	if c.auth == nil {
 		return c.doWithClientContextAndHeaders(ctx, httpClient, endpoint, headers, rqBody, rsBody)
@@ -346,6 +345,9 @@ func (c *clientImpl) doAuthenticated(ctx context.Context, httpClient *http.Clien
 	}
 	reqHeaders := cloneHeaders(headers)
 	reqHeaders["Authorization"] = "Bearer " + token
+	if c.authClientVer != "" {
+		reqHeaders[rest.HeaderClientVersion] = c.authClientVer
+	}
 
 	err = c.doWithClientContextAndHeaders(ctx, secureClient, endpoint, reqHeaders, rqBody, rsBody)
 	var statusErr *HTTPStatusError
@@ -356,66 +358,22 @@ func (c *clientImpl) doAuthenticated(ctx context.Context, httpClient *http.Clien
 		}
 		retryHeaders := cloneHeaders(headers)
 		retryHeaders["Authorization"] = "Bearer " + newToken
+		if c.authClientVer != "" {
+			retryHeaders[rest.HeaderClientVersion] = c.authClientVer
+		}
 		return c.doWithClientContextAndHeaders(ctx, secureClient, endpoint, retryHeaders, rqBody, rsBody)
 	}
 	return err
 }
 
 func cloneHeaders(src map[string]string) map[string]string {
-	dst := make(map[string]string, len(src)+1)
+	dst := make(map[string]string, len(src)+2)
 	maps.Copy(dst, src)
 	return dst
 }
 
 func (c *clientImpl) do(endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {
 	return c.doWithContext(context.Background(), endpoint, rqBody, rsBody, tries)
-}
-
-func (c *clientImpl) roomVoiceHTTPClient(streaming bool) *http.Client {
-	var cp http.Client
-	if c.HTTPClient != nil {
-		cp = *c.HTTPClient
-	}
-	if streaming && cp.Timeout > 0 {
-		cp.Timeout = 0
-	}
-	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		return ErrRoomVoiceInsecureTransport
-	}
-	return &cp
-}
-
-func (c *clientImpl) doRoomVoiceWithHeaders(timeout time.Duration, endpoint *rest.CompiledEndpoint, headers map[string]string, rqBody any, rsBody any) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	baseHeaders := cloneHeaders(headers)
-	if c.authClientVer != "" {
-		baseHeaders[rest.HeaderClientVersion] = c.authClientVer
-	}
-	if c.auth != nil {
-		authBudget := c.effectiveRoomVoiceAuthBudget(timeout)
-		authCtx, authCancel := context.WithTimeout(ctx, authBudget)
-		token, err := c.auth.EnsureAccessToken(authCtx)
-		authCancel()
-		if err == nil && token != "" {
-			reqHeaders := cloneHeaders(baseHeaders)
-			reqHeaders["Authorization"] = "Bearer " + token
-			err = c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, reqHeaders, rqBody, rsBody)
-			var statusErr *HTTPStatusError
-			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized && statusErr.Code == rest.ErrorCodeUnauthorized {
-				retryAuthCtx, retryAuthCancel := context.WithTimeout(ctx, authBudget)
-				newToken, refreshErr := c.auth.RefreshAfterUnauthorized(retryAuthCtx, token)
-				retryAuthCancel()
-				if refreshErr == nil && newToken != "" {
-					retryHeaders := cloneHeaders(baseHeaders)
-					retryHeaders["Authorization"] = "Bearer " + newToken
-					return c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, retryHeaders, rqBody, rsBody)
-				}
-			}
-			return err
-		}
-	}
-	return c.doWithClientContextAndHeaders(ctx, c.roomVoiceHTTPClient(false), endpoint, baseHeaders, rqBody, rsBody)
 }
 
 func (c *clientImpl) doWithContext(ctx context.Context, endpoint *rest.CompiledEndpoint, rqBody any, rsBody any, tries int) error {

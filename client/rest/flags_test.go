@@ -5,7 +5,6 @@ import (
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -87,7 +86,6 @@ func TestClientImpl_GetFlags_ETagAndAuthRetry(t *testing.T) {
 }
 
 func TestClientImpl_RoomVoiceMapsFeatureFlagAndCapacityErrors(t *testing.T) {
-	roomKey := strings.Repeat("a", 64)
 	var status atomic.Int32
 	var code atomic.Value
 	code.Store("")
@@ -102,15 +100,16 @@ func TestClientImpl_RoomVoiceMapsFeatureFlagAndCapacityErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(srv.URL + "/api/v2")
+	c := newTestRoomsV3Client(t, srv.URL+"/api/v3")
+	en := true
 
 	status.Store(http.StatusForbidden)
 	code.Store(commonrest.ErrorCodeFeatureNotEnabled)
-	_, err := c.SetRoomVoiceState("tok-1", commonrest.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err := c.UpdateRoomVoice(context.Background(), "r-1", commonrest.RoomVoiceUpdateRequest{Enabled: &en})
 	assert.ErrorIs(t, err, ErrRoomVoiceFeatureNotEnabled)
 
 	status.Store(http.StatusServiceUnavailable)
 	code.Store(commonrest.ErrorCodeVCCapacityReached)
-	_, err = c.SetRoomVoiceState("tok-1", commonrest.SetRoomVoiceStateRequest{RoomKey: roomKey, Enabled: true})
+	_, err = c.UpdateRoomVoice(context.Background(), "r-1", commonrest.RoomVoiceUpdateRequest{Enabled: &en})
 	assert.ErrorIs(t, err, ErrRoomVoiceVCCapacityReached)
 }

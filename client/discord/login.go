@@ -90,9 +90,6 @@ func (s *DiscordService) Connect() {
 			}
 			s.signInMu.Unlock()
 			if arg0 == discord.ClientStatusDisconnected {
-				s.lobbyMu.Lock()
-				clear(s.pendingCleanupLobbies)
-				s.lobbyMu.Unlock()
 				slog.Info("Discord client disconnected")
 				s.markReady()
 			}
@@ -604,14 +601,8 @@ func (s *DiscordService) Logout() {
 		s.voice.EndAllCalls()
 	}
 	s.lobbyMu.Lock()
-	s.lobbyGen++
-	clear(s.pendingCleanupLobbies)
-	clear(s.joiningSecrets)
-	activeLobbyID := s.activeLobbyID
+	s.activeLobbyID = 0
 	s.lobbyMu.Unlock()
-	if activeLobbyID != 0 {
-		s.LeaveProximityLobby(activeLobbyID, nil)
-	}
 
 	s.activitySendMu.Lock()
 	s.activityMu.Lock()

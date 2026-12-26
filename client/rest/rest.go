@@ -19,6 +19,8 @@ var (
 	ErrRoomVoiceRateLimited       = errors.New("room voice rate limited")
 	ErrRoomVoiceFeatureNotEnabled = errors.New("feature not enabled")
 	ErrRoomVoiceVCCapacityReached = errors.New("active vc room capacity reached")
+	ErrRoomNotFound               = errors.New("room not found")
+	ErrRoomClosed                 = errors.New("room closed")
 	ErrDiscordNotConfigured       = errors.New("discord integration not configured")
 	ErrDiscordUserNonProvisional  = errors.New("discord user is already merged into a non-provisional account")
 	ErrDiscordAlreadyLinked       = errors.New("discord account already linked to another account")
@@ -43,13 +45,17 @@ type Client interface {
 	GetLatestModVersion(modID string) (*modmgr.ModVersion, error)
 	GetModThumbnail(modID string) ([]byte, error)
 	CheckForUpdates(installedVersions map[string]string) (map[string]*modmgr.ModVersion, error)
-	ShareGame(aupack []byte, room rest.RoomInfo) (*rest.ShareGameResponse, error)
-	UpdateSharedGameExpiration(sessionID, hostKey string) (*rest.ShareGameResponse, error)
-	DeleteSharedGame(sessionID, hostKey string) error
-	GetJoinGameDownload(sessionID string) (*rest.JoinGameDownloadResponse, error)
-	JoinRoomVoiceSession(req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error)
-	UpdateRoomVoiceSession(token string, req rest.RoomVoiceSessionRequest) (*rest.RoomVoiceSessionResponse, error)
-	LeaveRoomVoiceSession(roomKey, token string) error
-	SetRoomVoiceState(token string, req rest.SetRoomVoiceStateRequest) (*rest.RoomVoiceSessionResponse, error)
-	SubscribeRoomVoiceEvents(ctx context.Context, roomKey, token string, onEvent func(rest.RoomVoiceEvent)) error
+	CreateOrJoinRoom(ctx context.Context, req rest.RoomCreateRequest) (*rest.RoomSnapshotResponse, error)
+	GetRoom(ctx context.Context, roomID string) (*rest.RoomSnapshotResponse, error)
+	CloseRoom(ctx context.Context, roomID string) error
+	JoinRoom(ctx context.Context, roomID string, req rest.RoomJoinRequest) (*rest.RoomSnapshotResponse, error)
+	HeartbeatRoom(ctx context.Context, roomID string, req rest.RoomHeartbeatRequest) (*rest.RoomSnapshotResponse, error)
+	LeaveRoom(ctx context.Context, roomID string) error
+	TransferRoomHost(ctx context.Context, roomID string, targetAccountID string) (*rest.RoomSnapshotResponse, error)
+	KickRoomMember(ctx context.Context, roomID string, targetAccountID string) (*rest.RoomSnapshotResponse, error)
+	UpdateRoomVoice(ctx context.Context, roomID string, req rest.RoomVoiceUpdateRequest) (*rest.RoomSnapshotResponse, error)
+	PutRoomShare(ctx context.Context, roomID string, aupack []byte, visibility string, room *rest.RoomInfo) (*rest.RoomShareResponse, error)
+	DeleteRoomShare(ctx context.Context, roomID string) error
+	GetRoomJoinDownload(ctx context.Context, roomID string) (*rest.RoomJoinDownloadResponse, error)
+	SubscribeRoomEvents(ctx context.Context, roomID string, onSnapshot func(rest.RoomSnapshotResponse), onEvent func(rest.RoomEvent)) error
 }

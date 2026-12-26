@@ -3,6 +3,7 @@
 package launcher
 
 import (
+	"context"
 	"errors"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -25,6 +26,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
+	commonrest "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 func (l *Launcher) setupRoomLinkUI() {
@@ -64,7 +66,7 @@ func (l *Launcher) setupRoomLinkUI() {
 			return
 		}
 		ds := l.state.Core.DiscordService
-		if ds != nil && ds.IsLoggedIn() {
+		if ds != nil && ds.IsSessionActive() {
 			l.state.Core.Proximity.SetHostRoomVoiceEnabled(true)
 			return
 		}
@@ -238,7 +240,7 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
 		l.syncRoomLinkActionButtons(false)
 		l.updateRoomLinkTrayVisibility()
-		hadShare := l.state.Core.GetSharedRoom().SessionID != "" || l.state.Core.GetSharedRoom().URL != ""
+		hadShare := l.state.Core.GetSharedRoom().RoomID != "" || l.state.Core.GetSharedRoom().URL != ""
 		l.state.Core.InvalidateCachedRoomShareAsync()
 		if hadShare {
 			l.state.Core.RefreshRichPresence()
@@ -256,7 +258,7 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 			l.syncRoomLinkActionButtons(false)
 			l.updateRoomLinkTrayVisibility()
 			l.state.Core.InvalidateCachedRoomShareAsync()
-			if cache.SessionID != "" || cache.URL != "" {
+			if cache.RoomID != "" || cache.URL != "" {
 				l.state.Core.RefreshRichPresence()
 			}
 			l.shareCurrentRoom(false)
@@ -265,7 +267,7 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No room shared now"))
 		l.syncRoomLinkActionButtons(false)
 		l.updateRoomLinkTrayVisibility()
-		if cache.SessionID != "" || cache.URL != "" {
+		if cache.RoomID != "" || cache.URL != "" {
 			l.state.Core.InvalidateCachedRoomShareAsync()
 			l.state.Core.RefreshRichPresence()
 		}
@@ -295,15 +297,17 @@ func (l *Launcher) copyRoomLinkToClipboard() {
 
 func (l *Launcher) unpublishCurrentRoom() {
 	cache := l.state.Core.GetSharedRoom()
-	if cache.SessionID == "" || cache.HostKey == "" {
+	if cache.RoomID == "" {
 		return
 	}
 	l.state.Core.SetSharedRoom(core.SharedRoomLink{})
 	l.state.Core.RefreshRichPresence()
 	l.notifyRoomShareStateChanged()
 
-	if err := l.state.Rest.DeleteSharedGame(cache.SessionID, cache.HostKey); err != nil {
-		slog.Warn("Failed to unpublish room link", "error", err, "session_id", cache.SessionID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := l.state.Rest.DeleteRoomShare(ctx, cache.RoomID); err != nil {
+		slog.Warn("Failed to unpublish room link", "error", err, "room_id", cache.RoomID)
 	}
 
 	fyne.Do(func() {
@@ -366,7 +370,39 @@ func (l *Launcher) shareCurrentRoom(copyToClipboard bool) {
 		l.state.ShowErrorDialog(err)
 		return
 	}
-	rs, err := l.state.Rest.ShareGame(aupack, room)
+	visibility := commonrest.RoomVisibilityInviteOnly
+	if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
+		visibility = commonrest.RoomVisibilityPublic
+	}
+	voiceRoomKey := proximity.ComputeRoomVoiceKey(room.MatchMakerIp, int(room.MatchMakerPort), room.ServerIP, int(room.ServerPort), room.LobbyCode)
+	var roomID string
+	var clientID, hostClientID int
+	if l.state.Core.Proximity != nil {
+		var ok bool
+		roomID, clientID, hostClientID, ok = l.state.Core.Proximity.CurrentRoomIDForKey(voiceRoomKey)
+		if !ok {
+			roomID = ""
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if roomID == "" {
+		snap, createErr := l.state.Rest.CreateOrJoinRoom(ctx, commonrest.RoomCreateRequest{
+			RoomKey:      voiceRoomKey,
+			ClientID:     clientID,
+			HostClientID: hostClientID,
+			Visibility:   visibility,
+			Room:         room,
+		})
+		if createErr != nil {
+			l.state.ShowErrorDialog(createErr)
+			return
+		}
+		roomID = snap.Room.RoomID
+	}
+
+	rs, err := l.state.Rest.PutRoomShare(ctx, roomID, aupack, visibility, &room)
 	if err != nil {
 		l.state.ShowErrorDialog(err)
 		return
@@ -375,11 +411,11 @@ func (l *Launcher) shareCurrentRoom(copyToClipboard bool) {
 		rs.URL = strings.TrimRight(base, "/") + rs.URL
 	}
 	l.state.Core.SetSharedRoom(core.SharedRoomLink{
-		RoomKey:   roomKey,
-		URL:       rs.URL,
-		SessionID: rs.SessionID,
-		HostKey:   rs.HostKey,
-		ExpiresAt: rs.ExpiresAt,
+		RoomKey:         roomKey,
+		RoomID:          roomID,
+		URL:             rs.URL,
+		ExpiresAt:       rs.ExpiresAt,
+		LastHeartbeatAt: time.Now(),
 	})
 	l.state.Core.RefreshRichPresence()
 	l.notifyRoomShareStateChanged()
