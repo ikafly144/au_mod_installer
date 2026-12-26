@@ -174,7 +174,7 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 }
 
 func (l *Launcher) init() {
-	l.state.Core.BindDiscordActivityHandlers(l.HandleJoinLink, core.InviteEventHandlers{
+	inviteHandlers := core.InviteEventHandlers{
 		OnInviteReceived: func(senderName string) {
 			notify.Notify(
 				lang.LocalizeKey("notification.invite.title", "Game Invite Received"),
@@ -193,7 +193,9 @@ func (l *Launcher) init() {
 				lang.LocalizeKey("notification.join_request_auto_accepted.message", "Automatically accepted {{.Name}}'s join request.", map[string]any{"Name": senderName}),
 			)
 		},
-	})
+	}
+	l.state.Core.BindDiscordActivityHandlers(l.HandleJoinLink, inviteHandlers)
+	l.state.Core.BindNativeFriendsHandlers(l.HandleJoinLink, inviteHandlers)
 
 	l.state.SetOnSharedURIReceived(func(uri string) {
 		fyne.Do(func() {

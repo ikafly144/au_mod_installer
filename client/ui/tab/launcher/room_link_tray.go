@@ -596,3 +596,99 @@ func (l *Launcher) SendJoinRequestToFriend(userID uint64, displayName string, on
 		})
 	})
 }
+
+// CanSendNativeInvite reports whether the user can currently send Mod of Us room invites.
+func (l *Launcher) CanSendNativeInvite() bool {
+	if l.state == nil || l.state.Core == nil || l.state.Core.Friends == nil {
+		return false
+	}
+	return l.state.Core.HasActiveJoinableShare() && strings.TrimSpace(l.state.Core.GetSharedRoom().RoomID) != ""
+}
+
+// GetMyRoomID returns the active shared room ID when the user is hosting a joinable share.
+func (l *Launcher) GetMyRoomID() string {
+	if l.state == nil || l.state.Core == nil || !l.state.Core.HasActiveJoinableShare() {
+		return ""
+	}
+	return strings.TrimSpace(l.state.Core.GetSharedRoom().RoomID)
+}
+
+// RejectPendingJoinRequest dismisses a pending join request and notifies the sender when native.
+func (l *Launcher) RejectPendingJoinRequest(inviteID string) {
+	if l.state == nil || l.state.Core == nil || l.state.Core.Invites == nil {
+		return
+	}
+	l.state.Core.Invites.RejectJoinRequest(inviteID, func(err error) {
+		if err != nil {
+			slog.Warn("Failed to reject join request", "error", err, "inviteID", inviteID)
+		}
+	})
+}
+
+// SendNativeRoomInvite sends a Mod of Us room invite to the given account ID.
+func (l *Launcher) SendNativeRoomInvite(accountID, displayName string, onDone func(error)) {
+	roomID := l.GetMyRoomID()
+	if l.state == nil || l.state.Core == nil || l.state.Core.Friends == nil || roomID == "" {
+		l.state.ShowInfoDialog(
+			lang.LocalizeKey("launcher.discord_friends.invite_unavailable_title", "Invite Unavailable"),
+			lang.LocalizeKey("launcher.discord_friends.invite_unavailable_message", "Invites are available only while sharing a room."),
+		)
+		if onDone != nil {
+			onDone(errors.New("invite unavailable"))
+		}
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		err := l.state.Core.Friends.SendRoomInvite(ctx, roomID, accountID)
+		fyne.Do(func() {
+			if err != nil {
+				l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.invite_failed", "Failed to send invite.")))
+			} else {
+				notify.Notify(
+					lang.LocalizeKey("launcher.discord_friends.invite_sent_title", "Invite Sent"),
+					lang.LocalizeKey("launcher.discord_friends.invite_sent_message", "Sent room invite to {{.Name}}.", map[string]any{"Name": displayName}),
+				)
+			}
+			if onDone != nil {
+				onDone(err)
+			}
+		})
+	}()
+}
+
+// SendNativeJoinRequest requests to join a Mod of Us room, launching immediately if auto-approved.
+func (l *Launcher) SendNativeJoinRequest(roomID, displayName string, onDone func(error)) {
+	if l.state == nil || l.state.Core == nil || l.state.Core.Friends == nil || strings.TrimSpace(roomID) == "" {
+		if onDone != nil {
+			onDone(errors.New("room unavailable"))
+		}
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := l.state.Core.Friends.SendRoomJoinRequest(ctx, roomID)
+		if err == nil && res != nil && res.Status == "approved" && res.JoinURL != "" {
+			l.HandleJoinLink(res.JoinURL)
+			if onDone != nil {
+				fyne.Do(func() { onDone(nil) })
+			}
+			return
+		}
+		fyne.Do(func() {
+			if err != nil {
+				l.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.join_request_failed_title", "Failed to Send Join Request")))
+			} else {
+				notify.Notify(
+					lang.LocalizeKey("launcher.discord_friends.join_request_sent_title", "Join Request Sent"),
+					lang.LocalizeKey("launcher.discord_friends.join_request_sent_message", "Sent join request to {{.Name}}.", map[string]any{"Name": displayName}),
+				)
+			}
+			if onDone != nil {
+				onDone(err)
+			}
+		})
+	}()
+}

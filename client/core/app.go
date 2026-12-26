@@ -588,7 +588,6 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 	a.initFlagsState()
 	a.Updater = updater.New(restClient, a.Preferences(), version, a.IsAnyProfileBusy)
 	a.Epic = epic.New(a.EpicApi, a.EpicSessionManager)
-	a.Invites = invites.NewManager(discordInviteTransport{ds: activityService}, invites.DefaultTTL, nil)
 	var discordBlockProvider proximity.BlockListProvider
 	if activityService != nil {
 		discordBlockProvider = activityService
@@ -597,6 +596,7 @@ func New(version string, restClient rest.Client, activityService *discord.Discor
 	if restClient != nil {
 		a.Friends = friends.NewService(restClient, friends.WithBlocksUpdatedCallback(a.BlockList.SetNativeBlocks))
 	}
+	a.Invites = invites.NewManager(compositeInviteTransport{ds: activityService, friends: a.Friends}, invites.DefaultTTL, nil)
 
 	if activityService != nil {
 		a.Proximity = proximity.NewController(discordLobbyBackend{DiscordService: activityService, blockList: a.BlockList}, activityService.Voice())

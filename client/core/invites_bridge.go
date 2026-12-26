@@ -1,15 +1,19 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	sdk "github.com/ikafly144/discord_social_sdk"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/core/friends"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/invites"
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
+	commonrest "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 type sdkInvitePayload struct {
@@ -33,30 +37,150 @@ func (p *sdkInvitePayload) Drop() {
 	})
 }
 
-type discordInviteTransport struct {
-	ds *discord.DiscordService
+type nativeInvitePayload struct {
+	joinURL string
 }
 
-func (t discordInviteTransport) AcceptInvite(payload invites.Payload, cb func(secret string, err error)) {
-	sdkPayload, ok := payload.(*sdkInvitePayload)
-	if !ok || sdkPayload == nil || sdkPayload.invite == nil || t.ds == nil {
+func (p *nativeInvitePayload) Drop() {}
+
+type nativeJoinRequestPayload struct {
+	roomID             string
+	requesterAccountID string
+}
+
+func (p *nativeJoinRequestPayload) Drop() {}
+
+type compositeInviteTransport struct {
+	ds      *discord.DiscordService
+	friends *friends.Service
+}
+
+var (
+	_ invites.Transport           = compositeInviteTransport{}
+	_ invites.JoinRequestRejector = compositeInviteTransport{}
+)
+
+func (t compositeInviteTransport) AcceptInvite(payload invites.Payload, cb func(secret string, err error)) {
+	switch p := payload.(type) {
+	case *nativeInvitePayload:
+		if p == nil || p.joinURL == "" {
+			if cb != nil {
+				cb("", fmt.Errorf("missing invite join url"))
+			}
+			return
+		}
+		if cb != nil {
+			cb(p.joinURL, nil)
+		}
+	case *sdkInvitePayload:
+		if p == nil || p.invite == nil || t.ds == nil {
+			if cb != nil {
+				cb("", discord.ErrNotLoggedIn)
+			}
+			return
+		}
+		t.ds.AcceptActivityInvite(p.invite, cb)
+	default:
 		if cb != nil {
 			cb("", discord.ErrNotLoggedIn)
 		}
-		return
 	}
-	t.ds.AcceptActivityInvite(sdkPayload.invite, cb)
 }
 
-func (t discordInviteTransport) AcceptJoinRequest(payload invites.Payload, cb func(err error)) {
-	sdkPayload, ok := payload.(*sdkInvitePayload)
-	if !ok || sdkPayload == nil || sdkPayload.invite == nil || t.ds == nil {
+func (t compositeInviteTransport) AcceptJoinRequest(payload invites.Payload, cb func(err error)) {
+	t.replyJoinRequest(payload, true, cb)
+}
+
+func (t compositeInviteTransport) RejectJoinRequest(payload invites.Payload, cb func(err error)) {
+	switch p := payload.(type) {
+	case *nativeJoinRequestPayload:
+		t.replyJoinRequest(p, false, cb)
+	default:
+		if cb != nil {
+			cb(nil)
+		}
+	}
+}
+
+func (t compositeInviteTransport) replyJoinRequest(payload invites.Payload, approve bool, cb func(err error)) {
+	switch p := payload.(type) {
+	case *nativeJoinRequestPayload:
+		if p == nil || t.friends == nil {
+			if cb != nil {
+				cb(fmt.Errorf("native friends service unavailable"))
+			}
+			return
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err := t.friends.ReplyRoomJoinRequest(ctx, p.roomID, p.requesterAccountID, approve)
+			if cb != nil {
+				cb(err)
+			}
+		}()
+	case *sdkInvitePayload:
+		if p == nil || p.invite == nil || t.ds == nil {
+			if cb != nil {
+				cb(discord.ErrNotLoggedIn)
+			}
+			return
+		}
+		if approve {
+			t.ds.SendActivityJoinRequestReply(p.invite, cb)
+		} else if cb != nil {
+			cb(nil)
+		}
+	default:
 		if cb != nil {
 			cb(discord.ErrNotLoggedIn)
 		}
+	}
+}
+
+// BindNativeFriendsHandlers wires SSE room invite / join-request events from App.Friends
+// into App.Invites and the launcher's join-link handler.
+func (a *App) BindNativeFriendsHandlers(onJoinLink func(secret string), handlers InviteEventHandlers) {
+	if a == nil || a.Friends == nil {
 		return
 	}
-	t.ds.SendActivityJoinRequestReply(sdkPayload.invite, cb)
+	a.Friends.SetCallbacks(friends.EventCallbacks{
+		OnRoomInviteReceived: func(p commonrest.RoomInvitePayload) {
+			senderName := strings.TrimSpace(p.FromDisplayName)
+			if a.Invites.Enqueue(invites.IncomingInvite{
+				ID:              "native-inv-" + p.InviteID,
+				Kind:            invites.KindInvite,
+				Source:          "native",
+				SenderAccountID: p.FromAccountID,
+				SenderName:      senderName,
+				RoomID:          p.RoomID,
+				Payload:         &nativeInvitePayload{joinURL: p.JoinURL},
+			}) && handlers.OnInviteReceived != nil {
+				handlers.OnInviteReceived(senderName)
+			}
+		},
+		OnRoomJoinRequestReceived: func(p commonrest.RoomJoinRequestPayload) {
+			senderName := strings.TrimSpace(p.RequesterDisplayName)
+			if a.Invites.Enqueue(invites.IncomingInvite{
+				Kind:            invites.KindJoinRequest,
+				Source:          "native",
+				SenderAccountID: p.RequesterAccountID,
+				SenderName:      senderName,
+				RoomID:          p.RoomID,
+				Payload: &nativeJoinRequestPayload{
+					roomID:             p.RoomID,
+					requesterAccountID: p.RequesterAccountID,
+				},
+			}) && handlers.OnJoinRequestReceived != nil {
+				handlers.OnJoinRequestReceived(senderName)
+			}
+		},
+		OnRoomJoinApproved: func(p commonrest.RoomJoinRequestPayload) {
+			if p.JoinURL != "" && onJoinLink != nil {
+				onJoinLink(p.JoinURL)
+			}
+		},
+	})
 }
 
 // InviteEventHandlers receives UI-facing notifications when Discord delivers invites or join requests.

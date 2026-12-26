@@ -3,9 +3,9 @@
 package sidebar
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,10 +18,12 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/core/friends"
 	"github.com/ikafly144/au_mod_installer/v2/client/core/invites"
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
+	commonrest "github.com/ikafly144/au_mod_installer/v2/common/rest"
 )
 
 const (
@@ -32,14 +34,19 @@ const (
 
 // Callbacks connects the friends sidebar to launcher actions and room state.
 type Callbacks struct {
-	CanSendInvite       func() bool
-	IsFriendInSameRoom  func(userID uint64) bool
-	InSameRoomUserIDs   func() map[uint64]bool
-	GetMyLobbyContext   func() (lobbyHash string, shareURL string)
-	OnAcceptInvite      func(inviteID string)
-	OnAcceptJoinRequest func(inviteID string)
-	OnSendInvite        func(userID uint64, displayName string, onDone func(error))
-	OnSendJoinRequest   func(userID uint64, displayName string, onDone func(error))
+	CanSendInvite           func() bool
+	CanSendNativeInvite     func() bool
+	IsFriendInSameRoom      func(userID uint64) bool
+	InSameRoomUserIDs       func() map[uint64]bool
+	GetMyLobbyContext       func() (lobbyHash string, shareURL string)
+	GetMyRoomID             func() string
+	OnAcceptInvite          func(inviteID string)
+	OnAcceptJoinRequest     func(inviteID string)
+	OnRejectJoinRequest     func(inviteID string)
+	OnSendInvite            func(userID uint64, displayName string, onDone func(error))
+	OnSendJoinRequest       func(userID uint64, displayName string, onDone func(error))
+	OnSendNativeInvite      func(accountID string, displayName string, onDone func(error))
+	OnSendNativeJoinRequest func(roomID string, displayName string, onDone func(error))
 }
 
 // FriendsSidebar is a permanently expanded right-hand friends panel (fixed 280px width).
@@ -49,11 +56,13 @@ type FriendsSidebar struct {
 	cb      Callbacks
 
 	pendingSubID int
+	friendsSubID int
 
 	root             fyne.CanvasObject
 	connectingView   fyne.CanvasObject
 	loggedOutView    fyne.CanvasObject
 	loggedInView     fyne.CanvasObject
+	discordBanner    fyne.CanvasObject
 	contentStack     *fyne.Container
 	pendingContainer *fyne.Container
 	pendingListBox   *fyne.Container
@@ -64,16 +73,17 @@ type FriendsSidebar struct {
 
 	activePopup *widget.PopUp
 
-	mu             sync.Mutex
-	closed         bool
-	waitingReady   bool
-	refreshSeq     uint64
-	lastBlocked    []discord.RelationshipEntry
-	relCbID        int
-	readyCbID      int
-	logoutCbID     int
-	stopTickerOnce sync.Once
-	stopTickerCh   chan struct{}
+	mu                 sync.Mutex
+	closed             bool
+	waitingReady       bool
+	refreshSeq         uint64
+	lastNativeBlocks   []commonrest.BlockedUserView
+	lastDiscordBlocked []discord.RelationshipEntry
+	relCbID            int
+	readyCbID          int
+	logoutCbID         int
+	stopTickerOnce     sync.Once
+	stopTickerCh       chan struct{}
 }
 
 // NewFriendsSidebar constructs the fixed-width right friends sidebar.
@@ -87,6 +97,7 @@ func NewFriendsSidebar(state *uicommon.State, avatars *uicommon.DiscordAvatarCac
 
 	s.buildUI()
 	s.registerDiscordCallbacks()
+	s.registerFriendsCallbacks()
 	s.registerInviteCallbacks()
 	s.startExpiryTicker()
 	s.Refresh()
@@ -99,7 +110,7 @@ func (s *FriendsSidebar) Object() fyne.CanvasObject {
 }
 
 func (s *FriendsSidebar) buildUI() {
-	// Connecting / sign-in in progress view (no login button)
+	// Connecting / sign-in in progress view (used only if native friends service is absent)
 	connectingTitle := widget.NewLabelWithStyle(
 		lang.LocalizeKey("sidebar.title", "Friends"),
 		fyne.TextAlignCenter,
@@ -122,7 +133,7 @@ func (s *FriendsSidebar) buildUI() {
 		),
 	)
 
-	// Logged-out view
+	// Logged-out fallback view (used only if native friends service is absent)
 	loggedOutTitle := widget.NewLabelWithStyle(
 		lang.LocalizeKey("sidebar.title", "Friends"),
 		fyne.TextAlignCenter,
@@ -151,7 +162,20 @@ func (s *FriendsSidebar) buildUI() {
 		),
 	)
 
-	// Logged-in view
+	// Compact bottom prompt when Discord is not connected in unified mode
+	bannerBtn := uicommon.NewDiscordBlurpleButton(
+		lang.LocalizeKey("sidebar.connect_discord", "Connect Discord Friends"),
+		func() {
+			uicommon.StartDiscordAccountLinking(s.state, s.Refresh)
+		},
+	)
+	s.discordBanner = container.NewVBox(
+		widget.NewSeparator(),
+		container.NewPadded(bannerBtn),
+	)
+	s.discordBanner.Hide()
+
+	// Unified friends view
 	title := widget.NewLabelWithStyle(
 		lang.LocalizeKey("sidebar.title", "Friends"),
 		fyne.TextAlignLeading,
@@ -192,13 +216,12 @@ func (s *FriendsSidebar) buildUI() {
 	)
 	s.loggedInView = container.NewBorder(
 		topArea,
-		nil, nil, nil,
+		s.discordBanner, nil, nil,
 		container.NewStack(s.friendsScroll, container.NewCenter(s.friendsEmpty)),
 	)
 
 	s.contentStack = container.NewStack(s.connectingView, s.loggedOutView, s.loggedInView)
 
-	// Enforce fixed width of FriendsSidebarWidth (280px).
 	inner := uicommon.NewFixedWidthContainer(uicommon.FriendsSidebarWidth, s.contentStack)
 	s.root = container.NewBorder(nil, nil, widget.NewSeparator(), nil, inner)
 }
@@ -220,6 +243,17 @@ func (s *FriendsSidebar) registerDiscordCallbacks() {
 			s.renderPending()
 			s.Refresh()
 		})
+	})
+}
+
+func (s *FriendsSidebar) registerFriendsCallbacks() {
+	if s.state == nil || s.state.Core == nil || s.state.Core.Friends == nil {
+		return
+	}
+	s.friendsSubID = s.state.Core.Friends.AddStateChangedListener(func() {
+		if !s.isClosed() {
+			fyne.Do(s.Refresh)
+		}
 	})
 }
 
@@ -257,7 +291,7 @@ func (s *FriendsSidebar) DismissPopups() {
 	s.dismissActivePopup()
 }
 
-// Close unregisters Discord/invite callbacks and stops the expiry ticker.
+// Close unregisters Discord/friends/invite callbacks and stops the expiry ticker.
 func (s *FriendsSidebar) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -268,10 +302,12 @@ func (s *FriendsSidebar) Close() {
 	relCbID := s.relCbID
 	readyCbID := s.readyCbID
 	logoutCbID := s.logoutCbID
+	friendsSubID := s.friendsSubID
 	pendingSubID := s.pendingSubID
 	s.relCbID = 0
 	s.readyCbID = 0
 	s.logoutCbID = 0
+	s.friendsSubID = 0
 	s.pendingSubID = 0
 	s.mu.Unlock()
 
@@ -284,6 +320,9 @@ func (s *FriendsSidebar) Close() {
 		ds.RemoveRelationshipsUpdatedCallback(relCbID)
 		ds.RemoveClientReadyCallback(readyCbID)
 		ds.RemoveLogoutCallback(logoutCbID)
+	}
+	if s.state != nil && s.state.Core != nil && s.state.Core.Friends != nil {
+		s.state.Core.Friends.RemoveStateChangedListener(friendsSubID)
 	}
 	if s.state != nil && s.state.Core != nil && s.state.Core.Invites != nil {
 		s.state.Core.Invites.Unsubscribe(pendingSubID)
@@ -328,7 +367,44 @@ func (s *FriendsSidebar) watchDiscordReady(ds *discord.DiscordService) {
 	}()
 }
 
-// Refresh reloads the sidebar state and Discord relationship snapshot.
+func discordEntriesToInputs(entries []discord.RelationshipEntry) []friends.DiscordFriendInput {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]friends.DiscordFriendInput, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, friends.DiscordFriendInput{
+			UserID:          e.UserID,
+			DisplayName:     e.DisplayName,
+			Username:        e.Username,
+			AvatarURL:       e.AvatarURL,
+			Status:          discordStatusString(e.Status),
+			PlayingModOfUs:  e.PlayingModOfUs,
+			ActivityDetails: e.ActivityDetails,
+			PartyID:         e.PartyID,
+			CanJoin:         e.CanJoin,
+			InSameSession:   e.InSameSession,
+			IsDiscordFriend: e.IsDiscordFriend,
+			IsSpam:          e.IsSpam,
+		})
+	}
+	return out
+}
+
+func discordStatusString(status discord.PresenceStatus) string {
+	switch status {
+	case discord.PresenceOnline:
+		return commonrest.PresenceStatusOnline
+	case discord.PresenceIdle, discord.PresenceStreaming:
+		return "idle"
+	case discord.PresenceDnd:
+		return "dnd"
+	default:
+		return commonrest.PresenceStatusOffline
+	}
+}
+
+// Refresh reloads native Mod of Us friends and Discord relationships, merging them into the sidebar.
 func (s *FriendsSidebar) Refresh() {
 	if s.isClosed() {
 		return
@@ -336,25 +412,39 @@ func (s *FriendsSidebar) Refresh() {
 	s.renderPending()
 
 	ds := s.discordService()
-	if ds != nil && ds.IsConnecting() {
-		s.loggedInView.Hide()
-		s.loggedOutView.Hide()
-		s.connectingView.Show()
-		s.contentStack.Refresh()
-		s.watchDiscordReady(ds)
-		return
-	}
-	if ds == nil || !ds.IsLoggedIn() {
-		s.connectingView.Hide()
-		s.loggedInView.Hide()
-		s.loggedOutView.Show()
-		s.contentStack.Refresh()
-		return
+	fs := s.friendsService()
+	discConnecting := ds != nil && ds.IsConnecting()
+	discLoggedIn := ds != nil && ds.IsLoggedIn()
+
+	if fs == nil {
+		if discConnecting {
+			s.loggedInView.Hide()
+			s.loggedOutView.Hide()
+			s.connectingView.Show()
+			s.contentStack.Refresh()
+			s.watchDiscordReady(ds)
+			return
+		}
+		if !discLoggedIn {
+			s.connectingView.Hide()
+			s.loggedInView.Hide()
+			s.loggedOutView.Show()
+			s.contentStack.Refresh()
+			return
+		}
 	}
 
 	s.connectingView.Hide()
 	s.loggedOutView.Hide()
 	s.loggedInView.Show()
+	if !discLoggedIn && !discConnecting {
+		s.discordBanner.Show()
+	} else {
+		s.discordBanner.Hide()
+	}
+	if discConnecting {
+		s.watchDiscordReady(ds)
+	}
 	s.contentStack.Refresh()
 
 	s.mu.Lock()
@@ -368,81 +458,96 @@ func (s *FriendsSidebar) Refresh() {
 	}
 
 	go func() {
-		var myLobbyHash, myShareURL string
-		if s.cb.GetMyLobbyContext != nil {
-			myLobbyHash, myShareURL = s.cb.GetMyLobbyContext()
+		var nativeSnap friends.UnifiedSnapshot
+		if fs != nil {
+			nativeSnap = fs.Snapshot()
 		}
+
+		var discSnap discord.RelationshipsSnapshot
+		var discBlockedIDs []uint64
+		if discLoggedIn && ds != nil {
+			var myLobbyHash, myShareURL string
+			if s.cb.GetMyLobbyContext != nil {
+				myLobbyHash, myShareURL = s.cb.GetMyLobbyContext()
+			}
+			if snap, err := ds.GetRelationshipsSnapshot(myLobbyHash, myShareURL); err == nil {
+				discSnap = snap
+				discBlockedIDs = ds.BlockedUserIDs()
+			}
+		}
+
 		var proxUsers map[uint64]bool
 		if s.cb.InSameRoomUserIDs != nil {
 			proxUsers = s.cb.InSameRoomUserIDs()
 		}
-		snap, err := ds.GetRelationshipsSnapshot(myLobbyHash, myShareURL)
+		var myRoomID string
+		if s.cb.GetMyRoomID != nil {
+			myRoomID = strings.TrimSpace(s.cb.GetMyRoomID())
+		}
+
+		mergedFriends := friends.MergeFriends(
+			nativeSnap.Friends,
+			discordEntriesToInputs(discSnap.Friends),
+			nativeSnap.Blocks,
+			discBlockedIDs,
+		)
+		for i := range mergedFriends {
+			uf := &mergedFriends[i]
+			if (uf.DiscordUserID != 0 && proxUsers[uf.DiscordUserID]) || (myRoomID != "" && uf.RoomID == myRoomID) {
+				uf.InSameSession = true
+				uf.CanJoin = false
+			}
+		}
+		mergedIn, mergedOut := friends.MergeRequests(
+			nativeSnap.Incoming,
+			nativeSnap.Outgoing,
+			discordEntriesToInputs(discSnap.Incoming),
+			discordEntriesToInputs(discSnap.Outgoing),
+			nativeSnap.Blocks,
+			discBlockedIDs,
+		)
+
 		fyne.Do(func() {
 			s.mu.Lock()
 			stale := s.closed || mySeq != s.refreshSeq
-			if !stale && err == nil {
-				s.lastBlocked = snap.Blocked
+			if !stale {
+				s.lastNativeBlocks = nativeSnap.Blocks
+				s.lastDiscordBlocked = discSnap.Blocked
 			}
 			s.mu.Unlock()
 			if stale {
 				return
 			}
-			if err != nil {
-				if errors.Is(err, discord.ErrNotLoggedIn) {
-					s.loggedInView.Hide()
-					s.loggedOutView.Show()
-					s.contentStack.Refresh()
-				}
-				return
-			}
-			s.renderSnapshot(snap, proxUsers, query)
+			s.renderMerged(mergedFriends, mergedIn, mergedOut, query)
 		})
 	}()
 }
 
-func (s *FriendsSidebar) renderSnapshot(snap discord.RelationshipsSnapshot, proxUsers map[uint64]bool, query string) {
-	var playing, onlineElsewhere, offline []discord.RelationshipEntry
-	for _, f := range snap.Friends {
-		if proxUsers[f.UserID] {
-			f.InSameSession = true
-			f.CanJoin = false
-		}
+func (s *FriendsSidebar) renderMerged(allFriends []friends.UnifiedFriend, allIncoming, allOutgoing []friends.UnifiedRequest, query string) {
+	var playing, onlineElsewhere, offline []friends.UnifiedFriend
+	for _, f := range allFriends {
 		if query != "" && !strings.Contains(strings.ToLower(f.DisplayName), query) && !strings.Contains(strings.ToLower(f.Username), query) {
 			continue
 		}
 		switch {
 		case f.PlayingModOfUs:
 			playing = append(playing, f)
-		case f.Status.IsOnline():
+		case isOnlinePresence(f.PresenceStatus):
 			onlineElsewhere = append(onlineElsewhere, f)
 		default:
 			offline = append(offline, f)
 		}
 	}
 
-	sortEntries := func(entries []discord.RelationshipEntry) {
-		sort.Slice(entries, func(i, j int) bool {
-			pI := uicommon.DiscordStatusPriority(entries[i].Status, entries[i].PlayingModOfUs, entries[i].CanJoin, entries[i].InSameSession)
-			pJ := uicommon.DiscordStatusPriority(entries[j].Status, entries[j].PlayingModOfUs, entries[j].CanJoin, entries[j].InSameSession)
-			if pI != pJ {
-				return pI < pJ
-			}
-			return strings.ToLower(entries[i].DisplayName) < strings.ToLower(entries[j].DisplayName)
-		})
-	}
-	sortEntries(playing)
-	sortEntries(onlineElsewhere)
-	sortEntries(offline)
-
-	var incoming []discord.RelationshipEntry
-	for _, req := range snap.Incoming {
+	var incoming []friends.UnifiedRequest
+	for _, req := range allIncoming {
 		if query != "" && !strings.Contains(strings.ToLower(req.DisplayName), query) && !strings.Contains(strings.ToLower(req.Username), query) {
 			continue
 		}
 		incoming = append(incoming, req)
 	}
-	var outgoing []discord.RelationshipEntry
-	for _, req := range snap.Outgoing {
+	var outgoing []friends.UnifiedRequest
+	for _, req := range allOutgoing {
 		if query != "" && !strings.Contains(strings.ToLower(req.DisplayName), query) && !strings.Contains(strings.ToLower(req.Username), query) {
 			continue
 		}
@@ -453,7 +558,7 @@ func (s *FriendsSidebar) renderSnapshot(snap discord.RelationshipsSnapshot, prox
 	if len(playing) > 0 {
 		s.friendsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_playing", "Online — Mod of Us"), len(playing)))
 		for _, e := range playing {
-			s.friendsBox.Add(s.buildFriendRow(e, false))
+			s.friendsBox.Add(s.buildFriendRow(e))
 		}
 	}
 	if len(incoming) > 0 {
@@ -465,13 +570,13 @@ func (s *FriendsSidebar) renderSnapshot(snap discord.RelationshipsSnapshot, prox
 	if len(onlineElsewhere) > 0 {
 		s.friendsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_elsewhere", "Online — Elsewhere"), len(onlineElsewhere)))
 		for _, e := range onlineElsewhere {
-			s.friendsBox.Add(s.buildFriendRow(e, e.IsDiscordFriend))
+			s.friendsBox.Add(s.buildFriendRow(e))
 		}
 	}
 	if len(offline) > 0 {
 		s.friendsBox.Add(buildSectionHeader(lang.LocalizeKey("launcher.discord_friends.section_offline", "Offline"), len(offline)))
 		for _, e := range offline {
-			s.friendsBox.Add(s.buildFriendRow(e, false))
+			s.friendsBox.Add(s.buildFriendRow(e))
 		}
 	}
 	if len(outgoing) > 0 {
@@ -488,6 +593,21 @@ func (s *FriendsSidebar) renderSnapshot(snap discord.RelationshipsSnapshot, prox
 	}
 	s.friendsBox.Refresh()
 	s.friendsScroll.Refresh()
+}
+
+func isOnlinePresence(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case commonrest.PresenceStatusOnline,
+		commonrest.PresenceStatusInMenu,
+		commonrest.PresenceStatusInLobby,
+		commonrest.PresenceStatusInGame,
+		"idle",
+		"streaming",
+		"dnd":
+		return true
+	default:
+		return false
+	}
 }
 
 func buildSectionHeader(title string, count int) fyne.CanvasObject {
@@ -508,19 +628,26 @@ func wrapFriendCard(content fyne.CanvasObject) fyne.CanvasObject {
 	return container.NewStack(bg, container.NewPadded(content))
 }
 
-func (s *FriendsSidebar) buildFriendRow(entry discord.RelationshipEntry, showDiscordBadge bool) fyne.CanvasObject {
-	avatar := uicommon.NewDiscordAvatarWidget(s.avatars, entry.UserID, entry.AvatarURL, entry.Status, sidebarAvatarSize, sidebarStatusDotSize)
+func (s *FriendsSidebar) buildFriendRow(entry friends.UnifiedFriend) fyne.CanvasObject {
+	avatar := uicommon.NewUnifiedAvatarWidget(
+		s.avatars,
+		entry.DiscordUserID,
+		entry.AvatarURL,
+		entry.AvatarPreset,
+		entry.PresenceStatus,
+		sidebarAvatarSize,
+		sidebarStatusDotSize,
+	)
 
 	name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	name.Wrapping = fyne.TextWrapOff
 	name.Truncation = fyne.TextTruncateEllipsis
 	var nameRow fyne.CanvasObject = name
-	if showDiscordBadge {
+	if entry.Source == friends.SourceDiscord {
 		nameRow = container.NewBorder(nil, nil, nil, uicommon.NewDiscordBadgeIcon(14), name)
 	}
 
-	subtitleText := statusSubtitleForEntry(entry)
-	subtitle := uitheme.NewSecondaryLabel(subtitleText)
+	subtitle := uitheme.NewSecondaryLabel(statusSubtitleForUnifiedFriend(entry))
 	subtitle.Wrapping = fyne.TextWrapOff
 	subtitle.Truncation = fyne.TextTruncateEllipsis
 
@@ -541,29 +668,36 @@ func (s *FriendsSidebar) buildFriendRow(entry discord.RelationshipEntry, showDis
 		rowContent,
 		func() {
 			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(tappable)
-			s.showFriendPopup(entry, friendRowKindFriend, pos)
+			s.showFriendPopup(entry, pos)
 		},
 		func(ev *fyne.PointEvent) {
-			s.showFriendContextMenu(entry, friendRowKindFriend, ev.AbsolutePosition)
+			s.showFriendContextMenu(entry, ev.AbsolutePosition)
 		},
 	)
 	return wrapFriendCard(tappable)
 }
 
-func (s *FriendsSidebar) buildIncomingRequestRow(entry discord.RelationshipEntry) fyne.CanvasObject {
-	avatar := uicommon.NewDiscordAvatarWidget(s.avatars, entry.UserID, entry.AvatarURL, entry.Status, sidebarAvatarSize, sidebarStatusDotSize)
+func (s *FriendsSidebar) buildIncomingRequestRow(entry friends.UnifiedRequest) fyne.CanvasObject {
+	avatar := uicommon.NewUnifiedAvatarWidget(
+		s.avatars,
+		entry.DiscordUserID,
+		entry.AvatarURL,
+		entry.AvatarPreset,
+		commonrest.PresenceStatusOffline,
+		sidebarAvatarSize,
+		sidebarStatusDotSize,
+	)
 
 	name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	name.Wrapping = fyne.TextWrapOff
 	name.Truncation = fyne.TextTruncateEllipsis
 
-	uid := entry.UserID
 	acceptBtn := widget.NewButtonWithIcon("", theme.ConfirmIcon(), func() {
-		s.acceptFriendRequest(uid)
+		s.acceptFriendRequest(entry)
 	})
 	acceptBtn.Importance = widget.HighImportance
 	rejectBtn := widget.NewButtonWithIcon("", theme.CancelIcon(), func() {
-		s.rejectFriendRequest(uid)
+		s.rejectFriendRequest(entry)
 	})
 	rejectBtn.Importance = widget.LowImportance
 
@@ -573,17 +707,25 @@ func (s *FriendsSidebar) buildIncomingRequestRow(entry discord.RelationshipEntry
 		rowContent,
 		func() {
 			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(tappable)
-			s.showFriendPopup(entry, friendRowKindIncoming, pos)
+			s.showRequestPopup(entry, pos)
 		},
 		func(ev *fyne.PointEvent) {
-			s.showFriendContextMenu(entry, friendRowKindIncoming, ev.AbsolutePosition)
+			s.showRequestContextMenu(entry, ev.AbsolutePosition)
 		},
 	)
 	return wrapFriendCard(tappable)
 }
 
-func (s *FriendsSidebar) buildOutgoingRequestRow(entry discord.RelationshipEntry) fyne.CanvasObject {
-	avatar := uicommon.NewDiscordAvatarWidget(s.avatars, entry.UserID, entry.AvatarURL, entry.Status, sidebarAvatarSize, sidebarStatusDotSize)
+func (s *FriendsSidebar) buildOutgoingRequestRow(entry friends.UnifiedRequest) fyne.CanvasObject {
+	avatar := uicommon.NewUnifiedAvatarWidget(
+		s.avatars,
+		entry.DiscordUserID,
+		entry.AvatarURL,
+		entry.AvatarPreset,
+		commonrest.PresenceStatusOffline,
+		sidebarAvatarSize,
+		sidebarStatusDotSize,
+	)
 
 	name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	name.Wrapping = fyne.TextWrapOff
@@ -595,78 +737,85 @@ func (s *FriendsSidebar) buildOutgoingRequestRow(entry discord.RelationshipEntry
 		rowContent,
 		func() {
 			pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(tappable)
-			s.showFriendPopup(entry, friendRowKindOutgoing, pos)
+			s.showRequestPopup(entry, pos)
 		},
 		func(ev *fyne.PointEvent) {
-			s.showFriendContextMenu(entry, friendRowKindOutgoing, ev.AbsolutePosition)
+			s.showRequestContextMenu(entry, ev.AbsolutePosition)
 		},
 	)
 	return wrapFriendCard(tappable)
 }
 
-type friendRowKind int
-
-const (
-	friendRowKindFriend friendRowKind = iota
-	friendRowKindIncoming
-	friendRowKindOutgoing
-)
-
-func (s *FriendsSidebar) showFriendContextMenu(entry discord.RelationshipEntry, kind friendRowKind, pos fyne.Position) {
+func (s *FriendsSidebar) showFriendContextMenu(entry friends.UnifiedFriend, pos fyne.Position) {
 	if s.state == nil || s.state.Window == nil {
 		return
 	}
 	var items []*fyne.MenuItem
-	switch kind {
-	case friendRowKindFriend:
-		if entry.CanJoin && !entry.InSameSession {
-			joinItem := fyne.NewMenuItem(lang.LocalizeKey("sidebar.action.request_join", "Request to Join"), func() {
-				s.triggerJoinRequest(entry)
-			})
+	if entry.CanJoin && !entry.InSameSession {
+		joinLabel := lang.LocalizeKey("sidebar.action.request_join", "Request to Join")
+		joinItem := fyne.NewMenuItem(joinLabel, func() {
+			s.triggerJoinRequest(entry)
+		})
+		if entry.ActionRoute == friends.RouteDiscord {
 			joinItem.Icon = uicommon.DiscordClydeBlurpleResource()
-			items = append(items, joinItem)
+		} else {
+			joinItem.Icon = theme.LoginIcon()
 		}
-		if !entry.InSameSession {
-			inviteItem := fyne.NewMenuItem(lang.LocalizeKey("sidebar.action.invite_discord", "Invite on Discord"), func() {
-				s.triggerSendInvite(entry)
-			})
-			inviteItem.Icon = uicommon.DiscordClydeBlurpleResource()
-			inviteItem.Disabled = !s.canSendInvite()
-			items = append(items, inviteItem)
+		items = append(items, joinItem)
+	}
+	if !entry.InSameSession {
+		inviteLabel := lang.LocalizeKey("sidebar.action.invite_modofus", "Invite to Room")
+		inviteIcon := theme.MailSendIcon()
+		if entry.ActionRoute == friends.RouteDiscord {
+			inviteLabel = lang.LocalizeKey("sidebar.action.invite_discord", "Invite on Discord")
+			inviteIcon = uicommon.DiscordClydeBlurpleResource()
 		}
-		if len(items) > 0 {
-			items = append(items, fyne.NewMenuItemSeparator())
-		}
-		items = append(items,
-			fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.remove", "Remove Friend"), func() {
-				s.confirmRemoveFriend(entry)
-			}),
-			fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.block", "Block"), func() {
-				s.confirmBlockUser(entry)
-			}),
-		)
-	case friendRowKindIncoming:
+		inviteItem := fyne.NewMenuItem(inviteLabel, func() {
+			s.triggerSendInvite(entry)
+		})
+		inviteItem.Icon = inviteIcon
+		inviteItem.Disabled = !s.canSendInviteFor(entry)
+		items = append(items, inviteItem)
+	}
+	if len(items) > 0 {
+		items = append(items, fyne.NewMenuItemSeparator())
+	}
+	items = append(items,
+		fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.remove", "Remove Friend"), func() {
+			s.confirmRemoveFriend(entry)
+		}),
+		fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.block", "Block"), func() {
+			s.confirmBlockFriend(entry)
+		}),
+	)
+	menu := fyne.NewMenu("", items...)
+	widget.ShowPopUpMenuAtPosition(menu, s.state.Window.Canvas(), pos)
+}
+
+func (s *FriendsSidebar) showRequestContextMenu(entry friends.UnifiedRequest, pos fyne.Position) {
+	if s.state == nil || s.state.Window == nil {
+		return
+	}
+	var items []*fyne.MenuItem
+	if entry.Direction == "incoming" {
 		items = append(items,
 			fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.accept", "Accept"), func() {
-				s.acceptFriendRequest(entry.UserID)
+				s.acceptFriendRequest(entry)
 			}),
 			fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.reject", "Reject"), func() {
-				s.rejectFriendRequest(entry.UserID)
+				s.rejectFriendRequest(entry)
 			}),
 			fyne.NewMenuItemSeparator(),
 			fyne.NewMenuItem(lang.LocalizeKey("launcher.discord_friends.action.block", "Block"), func() {
-				s.confirmBlockUser(entry)
+				s.confirmBlockRequest(entry)
 			}),
 		)
-	case friendRowKindOutgoing:
+	} else {
 		items = append(items,
 			fyne.NewMenuItem(lang.LocalizeKey("sidebar.action.cancel_request", "Cancel Request"), func() {
-				s.cancelFriendRequest(entry.UserID)
+				s.cancelFriendRequest(entry)
 			}),
 		)
-	}
-	if len(items) == 0 {
-		return
 	}
 	menu := fyne.NewMenu("", items...)
 	widget.ShowPopUpMenuAtPosition(menu, s.state.Window.Canvas(), pos)
@@ -679,43 +828,85 @@ func (s *FriendsSidebar) canSendInvite() bool {
 	return s.cb.CanSendInvite()
 }
 
-func (s *FriendsSidebar) isInSameRoom(userID uint64) bool {
-	if s.cb.IsFriendInSameRoom == nil {
+func (s *FriendsSidebar) canSendNativeInvite() bool {
+	if s.cb.CanSendNativeInvite == nil {
 		return false
 	}
-	return s.cb.IsFriendInSameRoom(userID)
+	return s.cb.CanSendNativeInvite()
 }
 
-func (s *FriendsSidebar) triggerJoinRequest(entry discord.RelationshipEntry) {
-	if s.cb.OnSendJoinRequest == nil {
+func (s *FriendsSidebar) canSendInviteFor(entry friends.UnifiedFriend) bool {
+	if entry.ActionRoute == friends.RouteNative && entry.AccountID != "" {
+		return s.canSendNativeInvite()
+	}
+	return s.canSendInvite()
+}
+
+func (s *FriendsSidebar) triggerJoinRequest(entry friends.UnifiedFriend) {
+	if entry.ActionRoute == friends.RouteNative && entry.RoomID != "" && s.cb.OnSendNativeJoinRequest != nil {
+		s.cb.OnSendNativeJoinRequest(entry.RoomID, entry.DisplayName, func(err error) {
+			if err != nil {
+				fyne.Do(s.Refresh)
+			}
+		})
 		return
 	}
-	s.cb.OnSendJoinRequest(entry.UserID, entry.DisplayName, func(err error) {
-		if err != nil {
-			fyne.Do(s.Refresh)
+	if entry.DiscordUserID != 0 && s.cb.OnSendJoinRequest != nil {
+		s.cb.OnSendJoinRequest(entry.DiscordUserID, entry.DisplayName, func(err error) {
+			if err != nil {
+				fyne.Do(s.Refresh)
+			}
+		})
+	}
+}
+
+func (s *FriendsSidebar) triggerSendInvite(entry friends.UnifiedFriend) {
+	if entry.ActionRoute == friends.RouteNative && entry.AccountID != "" && s.cb.OnSendNativeInvite != nil {
+		if !s.canSendNativeInvite() || entry.InSameSession {
+			s.Refresh()
+			return
 		}
-	})
-}
-
-func (s *FriendsSidebar) triggerSendInvite(entry discord.RelationshipEntry) {
-	if s.cb.OnSendInvite == nil {
+		s.cb.OnSendNativeInvite(entry.AccountID, entry.DisplayName, func(_ error) {
+			fyne.Do(s.Refresh)
+		})
 		return
 	}
-	if !s.canSendInvite() || s.isInSameRoom(entry.UserID) {
-		s.Refresh()
-		return
+	if entry.DiscordUserID != 0 && s.cb.OnSendInvite != nil {
+		if !s.canSendInvite() || entry.InSameSession {
+			s.Refresh()
+			return
+		}
+		s.cb.OnSendInvite(entry.DiscordUserID, entry.DisplayName, func(_ error) {
+			fyne.Do(s.Refresh)
+		})
 	}
-	s.cb.OnSendInvite(entry.UserID, entry.DisplayName, func(_ error) {
-		fyne.Do(s.Refresh)
-	})
 }
 
-func (s *FriendsSidebar) acceptFriendRequest(userID uint64) {
+func (s *FriendsSidebar) acceptFriendRequest(entry friends.UnifiedRequest) {
+	if entry.Source == friends.SourceModOfUs && entry.RequestID != "" {
+		fs := s.friendsService()
+		if fs == nil {
+			return
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, err := fs.AcceptFriendRequest(ctx, entry.RequestID)
+			fyne.Do(func() {
+				if err != nil {
+					s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
+					return
+				}
+				s.Refresh()
+			})
+		}()
+		return
+	}
 	ds := s.discordService()
-	if ds == nil {
+	if ds == nil || entry.DiscordUserID == 0 {
 		return
 	}
-	ds.AcceptFriendRequest(userID, func(err error) {
+	ds.AcceptFriendRequest(entry.DiscordUserID, func(err error) {
 		fyne.Do(func() {
 			if err != nil {
 				s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
@@ -726,12 +917,31 @@ func (s *FriendsSidebar) acceptFriendRequest(userID uint64) {
 	})
 }
 
-func (s *FriendsSidebar) rejectFriendRequest(userID uint64) {
-	ds := s.discordService()
-	if ds == nil {
+func (s *FriendsSidebar) rejectFriendRequest(entry friends.UnifiedRequest) {
+	if entry.Source == friends.SourceModOfUs && entry.RequestID != "" {
+		fs := s.friendsService()
+		if fs == nil {
+			return
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err := fs.DeclineFriendRequest(ctx, entry.RequestID)
+			fyne.Do(func() {
+				if err != nil {
+					s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
+					return
+				}
+				s.Refresh()
+			})
+		}()
 		return
 	}
-	ds.RejectFriendRequest(userID, func(err error) {
+	ds := s.discordService()
+	if ds == nil || entry.DiscordUserID == 0 {
+		return
+	}
+	ds.RejectFriendRequest(entry.DiscordUserID, func(err error) {
 		fyne.Do(func() {
 			if err != nil {
 				s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
@@ -742,12 +952,31 @@ func (s *FriendsSidebar) rejectFriendRequest(userID uint64) {
 	})
 }
 
-func (s *FriendsSidebar) cancelFriendRequest(userID uint64) {
-	ds := s.discordService()
-	if ds == nil {
+func (s *FriendsSidebar) cancelFriendRequest(entry friends.UnifiedRequest) {
+	if entry.Source == friends.SourceModOfUs && entry.RequestID != "" {
+		fs := s.friendsService()
+		if fs == nil {
+			return
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err := fs.CancelFriendRequest(ctx, entry.RequestID)
+			fyne.Do(func() {
+				if err != nil {
+					s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
+					return
+				}
+				s.Refresh()
+			})
+		}()
 		return
 	}
-	ds.CancelFriendRequest(userID, func(err error) {
+	ds := s.discordService()
+	if ds == nil || entry.DiscordUserID == 0 {
+		return
+	}
+	ds.CancelFriendRequest(entry.DiscordUserID, func(err error) {
 		fyne.Do(func() {
 			if err != nil {
 				s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.request_action_failed", "Failed to update friend request.")))
@@ -758,9 +987,8 @@ func (s *FriendsSidebar) cancelFriendRequest(userID uint64) {
 	})
 }
 
-func (s *FriendsSidebar) confirmRemoveFriend(entry discord.RelationshipEntry) {
-	ds := s.discordService()
-	if ds == nil || s.state.Window == nil {
+func (s *FriendsSidebar) confirmRemoveFriend(entry friends.UnifiedFriend) {
+	if s.state.Window == nil {
 		return
 	}
 	dialog.ShowConfirm(
@@ -770,7 +998,30 @@ func (s *FriendsSidebar) confirmRemoveFriend(entry discord.RelationshipEntry) {
 			if !confirm {
 				return
 			}
-			ds.RemoveFriend(entry.UserID, func(err error) {
+			if entry.AccountID != "" {
+				fs := s.friendsService()
+				if fs == nil {
+					return
+				}
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					err := fs.RemoveFriend(ctx, entry.AccountID)
+					fyne.Do(func() {
+						if err != nil {
+							s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.remove_failed", "Failed to remove friend.")))
+							return
+						}
+						s.Refresh()
+					})
+				}()
+				return
+			}
+			ds := s.discordService()
+			if ds == nil || entry.DiscordUserID == 0 {
+				return
+			}
+			ds.RemoveFriend(entry.DiscordUserID, func(err error) {
 				fyne.Do(func() {
 					if err != nil {
 						s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.remove_failed", "Failed to remove friend.")))
@@ -784,19 +1035,49 @@ func (s *FriendsSidebar) confirmRemoveFriend(entry discord.RelationshipEntry) {
 	)
 }
 
-func (s *FriendsSidebar) confirmBlockUser(entry discord.RelationshipEntry) {
-	ds := s.discordService()
-	if ds == nil || s.state.Window == nil {
+func (s *FriendsSidebar) confirmBlockFriend(entry friends.UnifiedFriend) {
+	s.confirmBlockIdentity(entry.DisplayName, entry.AccountID, entry.DiscordUserID)
+}
+
+func (s *FriendsSidebar) confirmBlockRequest(entry friends.UnifiedRequest) {
+	s.confirmBlockIdentity(entry.DisplayName, entry.AccountID, entry.DiscordUserID)
+}
+
+func (s *FriendsSidebar) confirmBlockIdentity(displayName, accountID string, discordUserID uint64) {
+	if s.state.Window == nil {
 		return
 	}
 	dialog.ShowConfirm(
 		lang.LocalizeKey("launcher.discord_friends.block_confirm_title", "Block User"),
-		lang.LocalizeKey("launcher.discord_friends.block_confirm_message", "Block {{.Name}}? This removes any friendship and mutes each other in voice chat.", map[string]any{"Name": entry.DisplayName}),
+		lang.LocalizeKey("launcher.discord_friends.block_confirm_message", "Block {{.Name}}? This removes any friendship and mutes each other in voice chat.", map[string]any{"Name": displayName}),
 		func(confirm bool) {
 			if !confirm {
 				return
 			}
-			ds.BlockUser(entry.UserID, func(err error) {
+			if accountID != "" {
+				fs := s.friendsService()
+				if fs == nil {
+					return
+				}
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					err := fs.AddBlock(ctx, accountID)
+					fyne.Do(func() {
+						if err != nil {
+							s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.block_failed", "Failed to block user.")))
+							return
+						}
+						s.Refresh()
+					})
+				}()
+				return
+			}
+			ds := s.discordService()
+			if ds == nil || discordUserID == 0 {
+				return
+			}
+			ds.BlockUser(discordUserID, func(err error) {
 				fyne.Do(func() {
 					if err != nil {
 						s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.block_failed", "Failed to block user.")))
@@ -810,115 +1091,95 @@ func (s *FriendsSidebar) confirmBlockUser(entry discord.RelationshipEntry) {
 	)
 }
 
-func (s *FriendsSidebar) showAddFriendDialog() {
-	ds := s.discordService()
-	if ds == nil || !ds.IsLoggedIn() || s.state.Window == nil {
-		return
-	}
-	usernameEntry := widget.NewEntry()
-	usernameEntry.SetPlaceHolder(lang.LocalizeKey("launcher.discord_friends.add_placeholder", "Enter Discord username..."))
-
-	d := dialog.NewCustomConfirm(
-		lang.LocalizeKey("sidebar.action.add_friend_title", "Add Friend"),
-		lang.LocalizeKey("launcher.discord_friends.action.add", "Send Request"),
-		lang.LocalizeKey("common.cancel", "Cancel"),
-		container.NewVBox(usernameEntry),
-		func(send bool) {
-			if !send {
-				return
-			}
-			username := strings.TrimSpace(usernameEntry.Text)
-			if username == "" {
-				return
-			}
-			ds.SendFriendRequest(username, func(code int32, err error) {
-				fyne.Do(func() {
-					if err != nil {
-						var msg string
-						switch code {
-						case 80004:
-							msg = lang.LocalizeKey("launcher.discord_friends.error.user_not_found", "No Discord user found with that username.")
-						case 80003:
-							msg = lang.LocalizeKey("launcher.discord_friends.error.self_request", "You cannot send a friend request to yourself.")
-						case 80007:
-							msg = lang.LocalizeKey("launcher.discord_friends.error.already_friends", "You are already friends with this user.")
-						case 30002:
-							msg = lang.LocalizeKey("launcher.discord_friends.error.limit_reached", "Maximum number of friends reached.")
-						case 80002:
-							msg = lang.LocalizeKey("launcher.discord_friends.error.cannot_add", "Cannot send a friend request to this account.")
-						default:
-							msg = lang.LocalizeKey("launcher.discord_friends.error.request_failed", "Failed to send friend request.")
-						}
-						s.state.ShowErrorDialog(errors.New(msg))
-						return
-					}
-					s.state.ShowInfoDialog(
-						lang.LocalizeKey("launcher.discord_friends.request_sent_title", "Friend Request Sent"),
-						lang.LocalizeKey("launcher.discord_friends.request_sent_message", "Sent a friend request to {{.Name}}.", map[string]any{"Name": username}),
-					)
-					s.Refresh()
-				})
-			})
-		},
-		s.state.Window,
-	)
-	d.Resize(fyne.NewSize(360, 160))
-	d.Show()
-}
-
 func (s *FriendsSidebar) showBlockedUsersDialog() {
-	ds := s.discordService()
-	if ds == nil || !ds.IsLoggedIn() || s.state.Window == nil {
+	if s.state.Window == nil {
 		return
 	}
 	s.mu.Lock()
-	blocked := append([]discord.RelationshipEntry(nil), s.lastBlocked...)
+	nativeBlocks := append([]commonrest.BlockedUserView(nil), s.lastNativeBlocks...)
+	discordBlocks := append([]discord.RelationshipEntry(nil), s.lastDiscordBlocked...)
 	s.mu.Unlock()
 
+	seenDiscord := make(map[uint64]bool, len(nativeBlocks))
 	listBox := container.NewVBox()
 	var d *uicommon.ClosableDialog
-	rebuild := func(items []discord.RelationshipEntry) {
-		listBox.Objects = nil
-		if len(items) == 0 {
-			empty := uitheme.NewSecondaryLabel(lang.LocalizeKey("launcher.discord_friends.blocked_empty", "No blocked users."))
-			empty.Alignment = fyne.TextAlignCenter
-			listBox.Add(container.NewPadded(empty))
-		} else {
-			for _, e := range items {
-				entry := e
-				avatar := uicommon.NewDiscordAvatarWidget(s.avatars, entry.UserID, entry.AvatarURL, entry.Status, sidebarAvatarSize, sidebarStatusDotSize)
-				name := widget.NewLabelWithStyle(entry.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-				name.Truncation = fyne.TextTruncateEllipsis
-				unblockBtn := widget.NewButton(lang.LocalizeKey("launcher.discord_friends.action.unblock", "Unblock"), func() {
-					dialog.ShowConfirm(
-						lang.LocalizeKey("launcher.discord_friends.unblock_confirm_title", "Unblock User"),
-						lang.LocalizeKey("launcher.discord_friends.unblock_confirm_message", "Unblock {{.Name}}?", map[string]any{"Name": entry.DisplayName}),
-						func(confirm bool) {
-							if !confirm {
+
+	addRow := func(displayName, accountID string, discordUserID uint64, avatarURL, avatarPreset string) {
+		avatar := uicommon.NewUnifiedAvatarWidget(s.avatars, discordUserID, avatarURL, avatarPreset, commonrest.PresenceStatusOffline, sidebarAvatarSize, sidebarStatusDotSize)
+		name := widget.NewLabelWithStyle(displayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		name.Truncation = fyne.TextTruncateEllipsis
+		unblockBtn := widget.NewButton(lang.LocalizeKey("launcher.discord_friends.action.unblock", "Unblock"), func() {
+			dialog.ShowConfirm(
+				lang.LocalizeKey("launcher.discord_friends.unblock_confirm_title", "Unblock User"),
+				lang.LocalizeKey("launcher.discord_friends.unblock_confirm_message", "Unblock {{.Name}}?", map[string]any{"Name": displayName}),
+				func(confirm bool) {
+					if !confirm {
+						return
+					}
+					if accountID != "" {
+						fs := s.friendsService()
+						if fs == nil {
+							return
+						}
+						go func() {
+							ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+							defer cancel()
+							err := fs.RemoveBlock(ctx, accountID)
+							fyne.Do(func() {
+								if err != nil {
+									s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.unblock_failed", "Failed to unblock user.")))
+									return
+								}
+								if d != nil {
+									d.Hide()
+								}
+								s.Refresh()
+							})
+						}()
+						return
+					}
+					ds := s.discordService()
+					if ds == nil || discordUserID == 0 {
+						return
+					}
+					ds.UnblockUser(discordUserID, func(err error) {
+						fyne.Do(func() {
+							if err != nil {
+								s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.unblock_failed", "Failed to unblock user.")))
 								return
 							}
-							ds.UnblockUser(entry.UserID, func(err error) {
-								fyne.Do(func() {
-									if err != nil {
-										s.state.ShowErrorDialog(errors.New(lang.LocalizeKey("launcher.discord_friends.unblock_failed", "Failed to unblock user.")))
-										return
-									}
-									if d != nil {
-										d.Hide()
-									}
-									s.Refresh()
-								})
-							})
-						},
-						s.state.Window,
-					)
-				})
-				listBox.Add(wrapFriendCard(container.NewBorder(nil, nil, avatar, unblockBtn, name)))
-			}
-		}
-		listBox.Refresh()
+							if d != nil {
+								d.Hide()
+							}
+							s.Refresh()
+						})
+					})
+				},
+				s.state.Window,
+			)
+		})
+		listBox.Add(wrapFriendCard(container.NewBorder(nil, nil, avatar, unblockBtn, name)))
 	}
-	rebuild(blocked)
+
+	for _, nb := range nativeBlocks {
+		did := friends.ParseDiscordUserID(nb.DiscordUserID)
+		if did != 0 {
+			seenDiscord[did] = true
+		}
+		addRow(nb.DisplayName, nb.AccountID, did, "", nb.AvatarPreset)
+	}
+	for _, db := range discordBlocks {
+		if seenDiscord[db.UserID] {
+			continue
+		}
+		addRow(db.DisplayName, "", db.UserID, db.AvatarURL, "")
+	}
+
+	if len(listBox.Objects) == 0 {
+		empty := uitheme.NewSecondaryLabel(lang.LocalizeKey("launcher.discord_friends.blocked_empty", "No blocked users."))
+		empty.Alignment = fyne.TextAlignCenter
+		listBox.Add(container.NewPadded(empty))
+	}
 
 	d = uicommon.NewClosableDialog(
 		lang.LocalizeKey("sidebar.action.blocked_title", "Blocked Users"),
@@ -936,9 +1197,28 @@ func (s *FriendsSidebar) discordService() *discord.DiscordService {
 	return s.state.Core.DiscordService
 }
 
-func statusSubtitleForEntry(entry discord.RelationshipEntry) string {
+func (s *FriendsSidebar) friendsService() *friends.Service {
+	if s.state == nil || s.state.Core == nil {
+		return nil
+	}
+	return s.state.Core.Friends
+}
+
+func statusSubtitleForUnifiedFriend(entry friends.UnifiedFriend) string {
 	if entry.InSameSession {
 		return lang.LocalizeKey("launcher.discord_friends.in_same_session", "In Same Room")
+	}
+	status := strings.ToLower(strings.TrimSpace(entry.PresenceStatus))
+	switch status {
+	case commonrest.PresenceStatusInGame:
+		return lang.LocalizeKey("discord.status.in_game", "In Game")
+	case commonrest.PresenceStatusInLobby:
+		if entry.MaxPlayers > 0 {
+			return fmt.Sprintf("%s (%d/%d)", lang.LocalizeKey("discord.status.in_lobby", "In Lobby"), entry.PlayerCount, entry.MaxPlayers)
+		}
+		return lang.LocalizeKey("discord.status.in_lobby", "In Lobby")
+	case commonrest.PresenceStatusInMenu:
+		return lang.LocalizeKey("discord.status.in_main_menu", "In Main Menu")
 	}
 	if entry.PlayingModOfUs {
 		if entry.ActivityDetails != "" {
@@ -946,12 +1226,12 @@ func statusSubtitleForEntry(entry discord.RelationshipEntry) string {
 		}
 		return lang.LocalizeKey("sidebar.status.playing_modofus", "Playing Mod of Us")
 	}
-	switch entry.Status {
-	case discord.PresenceOnline:
+	switch status {
+	case commonrest.PresenceStatusOnline:
 		return lang.LocalizeKey("sidebar.status.online", "Online")
-	case discord.PresenceIdle, discord.PresenceStreaming:
+	case "idle", "streaming":
 		return lang.LocalizeKey("sidebar.status.idle", "Idle")
-	case discord.PresenceDnd:
+	case "dnd":
 		return lang.LocalizeKey("sidebar.status.dnd", "Do Not Disturb")
 	default:
 		return lang.LocalizeKey("sidebar.status.offline", "Offline")

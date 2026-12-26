@@ -60,6 +60,8 @@ type Service struct {
 	connected       bool
 	callbacks       EventCallbacks
 	onBlocksUpdated func([]commonrest.BlockedUserView)
+	stateListeners  map[int]func()
+	nextListenerID  int
 
 	backoffInitial time.Duration
 	backoffMax     time.Duration
@@ -92,6 +94,56 @@ func (s *Service) SetOnBlocksUpdated(cb func([]commonrest.BlockedUserView)) {
 	s.mu.Lock()
 	s.onBlocksUpdated = cb
 	s.mu.Unlock()
+}
+
+// AddStateChangedListener registers a listener invoked on cached state changes
+// (without replacing EventCallbacks).
+func (s *Service) AddStateChangedListener(cb func()) int {
+	if s == nil || cb == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stateListeners == nil {
+		s.stateListeners = make(map[int]func())
+	}
+	s.nextListenerID++
+	id := s.nextListenerID
+	s.stateListeners[id] = cb
+	return id
+}
+
+// RemoveStateChangedListener removes a previously registered state listener.
+func (s *Service) RemoveStateChangedListener(id int) {
+	if s == nil || id == 0 {
+		return
+	}
+	s.mu.Lock()
+	delete(s.stateListeners, id)
+	s.mu.Unlock()
+}
+
+func (s *Service) snapshotStateListenersLocked() (func(), []func()) {
+	cb := s.callbacks.OnStateChanged
+	if len(s.stateListeners) == 0 {
+		return cb, nil
+	}
+	listeners := make([]func(), 0, len(s.stateListeners))
+	for _, fn := range s.stateListeners {
+		if fn != nil {
+			listeners = append(listeners, fn)
+		}
+	}
+	return cb, listeners
+}
+
+func fireStateListeners(cb func(), listeners []func()) {
+	if cb != nil {
+		cb()
+	}
+	for _, fn := range listeners {
+		fn()
+	}
 }
 
 // Start runs an initial RefreshAll and then maintains an auto-reconnecting SSE subscription
@@ -151,22 +203,26 @@ func (s *Service) setConnected(connected bool) {
 	s.mu.Lock()
 	changed := s.connected != connected
 	s.connected = connected
-	cb := s.callbacks.OnStateChanged
+	var cb func()
+	var listeners []func()
+	if changed {
+		cb, listeners = s.snapshotStateListenersLocked()
+	}
 	s.mu.Unlock()
-	if changed && cb != nil {
-		cb()
+	if changed {
+		fireStateListeners(cb, listeners)
 	}
 }
 
 func (s *Service) handleUserEvent(ev commonrest.UserEvent) {
 	var stateChanged bool
 	var onState func()
+	var stateListeners []func()
 	var onInvite func(commonrest.RoomInvitePayload)
 	var onJoinReq func(commonrest.RoomJoinRequestPayload)
 	var onJoinApproved func(commonrest.RoomJoinRequestPayload)
 
 	s.mu.Lock()
-	onState = s.callbacks.OnStateChanged
 	onInvite = s.callbacks.OnRoomInviteReceived
 	onJoinReq = s.callbacks.OnRoomJoinRequestReceived
 	onJoinApproved = s.callbacks.OnRoomJoinApproved
@@ -219,10 +275,13 @@ func (s *Service) handleUserEvent(ev commonrest.UserEvent) {
 			}
 		}
 	}
+	if stateChanged {
+		onState, stateListeners = s.snapshotStateListenersLocked()
+	}
 	s.mu.Unlock()
 
-	if stateChanged && onState != nil {
-		onState()
+	if stateChanged {
+		fireStateListeners(onState, stateListeners)
 	}
 	switch ev.Type {
 	case commonrest.UserEventRoomInviteReceived:
@@ -285,11 +344,9 @@ func (s *Service) notifyBlocks(blocks []commonrest.BlockedUserView) {
 
 func (s *Service) notifyState() {
 	s.mu.RLock()
-	cb := s.callbacks.OnStateChanged
+	cb, listeners := s.snapshotStateListenersLocked()
 	s.mu.RUnlock()
-	if cb != nil {
-		cb()
-	}
+	fireStateListeners(cb, listeners)
 }
 
 // Snapshot returns a defensive copy of all cached state.

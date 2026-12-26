@@ -126,14 +126,19 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		avatarCache := uicommon.NewDiscordAvatarCache()
 
 		friendsSidebar = sidebar.NewFriendsSidebar(state, avatarCache, sidebar.Callbacks{
-			CanSendInvite:       l.CanSendDiscordInvite,
-			IsFriendInSameRoom:  l.IsFriendInSameSession,
-			InSameRoomUserIDs:   l.InSameRoomProximityUserIDs,
-			GetMyLobbyContext:   l.GetMyLobbyContext,
-			OnAcceptInvite:      l.AcceptPendingActivityInvite,
-			OnAcceptJoinRequest: l.AcceptPendingJoinRequest,
-			OnSendInvite:        l.SendRoomInviteToFriend,
-			OnSendJoinRequest:   l.SendJoinRequestToFriend,
+			CanSendInvite:           l.CanSendDiscordInvite,
+			CanSendNativeInvite:     l.CanSendNativeInvite,
+			IsFriendInSameRoom:      l.IsFriendInSameSession,
+			InSameRoomUserIDs:       l.InSameRoomProximityUserIDs,
+			GetMyLobbyContext:       l.GetMyLobbyContext,
+			GetMyRoomID:             l.GetMyRoomID,
+			OnAcceptInvite:          l.AcceptPendingActivityInvite,
+			OnAcceptJoinRequest:     l.AcceptPendingJoinRequest,
+			OnRejectJoinRequest:     l.RejectPendingJoinRequest,
+			OnSendInvite:            l.SendRoomInviteToFriend,
+			OnSendJoinRequest:       l.SendJoinRequestToFriend,
+			OnSendNativeInvite:      l.SendNativeRoomInvite,
+			OnSendNativeJoinRequest: l.SendNativeJoinRequest,
 		})
 
 		l.SetOnRoomShareStateChanged(func(hasActiveShare bool) {

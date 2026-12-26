@@ -82,6 +82,10 @@ func (s *FriendsSidebar) buildPendingCard(snap invites.PendingInvite) fyne.Canva
 	acceptBtn.Importance = widget.HighImportance
 
 	rejectBtn := widget.NewButtonWithIcon("", theme.CancelIcon(), func() {
+		if kind == invites.KindJoinRequest && s.cb.OnRejectJoinRequest != nil {
+			s.cb.OnRejectJoinRequest(id)
+			return
+		}
 		if s.state != nil && s.state.Core != nil && s.state.Core.Invites != nil {
 			s.state.Core.Invites.Dismiss(id)
 		}
@@ -93,10 +97,17 @@ func (s *FriendsSidebar) buildPendingCard(snap invites.PendingInvite) fyne.Canva
 	bg.StrokeColor = theme.Color(theme.ColorNamePrimary)
 	bg.StrokeWidth = 1
 
+	var icon fyne.CanvasObject
+	if snap.Source == "native" {
+		icon = widget.NewIcon(theme.MailSendIcon())
+	} else {
+		icon = uicommon.NewDiscordBadgeIcon(16)
+	}
+
 	row := container.NewBorder(
 		nil,
 		nil,
-		uicommon.NewDiscordBadgeIcon(16),
+		icon,
 		container.NewHBox(acceptBtn, rejectBtn),
 		container.NewVBox(nameLabel, kindLabel),
 	)
