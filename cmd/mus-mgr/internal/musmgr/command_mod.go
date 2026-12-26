@@ -12,6 +12,8 @@ func (f *commandFactory) newModCommand() *cli.Command {
 			f.newModListCommand(),
 			f.newModInfoCommand(),
 			f.newModEditCommand(),
+			f.newModApproveCommand(),
+			f.newModSuspendCommand(),
 			f.newModDeleteCommand(),
 		},
 	}

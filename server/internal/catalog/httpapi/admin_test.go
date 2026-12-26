@@ -265,3 +265,141 @@ func TestCatalogAdminRoutes_AuditFailureRollsBack(t *testing.T) {
 	_, err = svc.GetModDetails("rollback-mod")
 	assert.Error(t, err)
 }
+
+func TestCatalogAdminRoutes_ApproveAndSuspendAndPublicFilter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	auditStore := audit.NewMemoryStore()
+	repo := catalog.NewMemoryRepositoryWithAudit(auditStore)
+	svc := catalog.NewService(repo)
+
+	authStore := auth.NewMemoryStore()
+	tokens, err := auth.NewTokenManager(make([]byte, 32), 20*time.Minute)
+	require.NoError(t, err)
+	authSvc, err := auth.NewService(auth.ServiceOptions{Store: authStore, Tokens: tokens})
+	require.NoError(t, err)
+
+	adminTok, err := authSvc.CreateAnonymous(context.Background(), "cli", "127.0.0.1")
+	require.NoError(t, err)
+	adminPAT, prefix, hash, err := auth.GeneratePAT()
+	require.NoError(t, err)
+	authStore.AddAPIKey(auth.APIKey{
+		ID:        "key-admin",
+		AccountID: adminTok.AccountID,
+		Name:      "admin",
+		KeyPrefix: prefix,
+		KeyHash:   hash,
+		Scopes:    []string{"admin:*"},
+	})
+	scopedPAT, sPrefix, sHash, err := auth.GeneratePAT()
+	require.NoError(t, err)
+	scopedMod := "other-mod"
+	authStore.AddAPIKey(auth.APIKey{
+		ID:         "key-scoped",
+		AccountID:  adminTok.AccountID,
+		Name:       "scoped",
+		KeyPrefix:  sPrefix,
+		KeyHash:    sHash,
+		Scopes:     []string{"mods:write"},
+		ModIDScope: &scopedMod,
+	})
+
+	_, err = repo.CreateMod(&model.ModDetails{
+		ID:     "pending-mod",
+		Name:   "Pending Mod",
+		Author: "Dev",
+		Status: model.StatusPendingReview,
+	})
+	require.NoError(t, err)
+
+	// Pending mod is excluded from public GetModIds, visible in admin ListMods.
+	pubIDs, _, err := svc.GetModIds("", 20)
+	require.NoError(t, err)
+	assert.Empty(t, pubIDs)
+	adminMods, _, err := svc.ListMods("", 20)
+	require.NoError(t, err)
+	assert.Len(t, adminMods, 1)
+
+	r := gin.New()
+	admin := r.Group("/admin", authhttp.RequireAuth(authSvc))
+	RegisterAdminRoutes(admin, svc, nil, auditStore, "salt")
+
+	doJSON := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			require.NoError(t, json.MarshalWrite(&buf, body))
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Scoped key cannot approve/suspend another mod.
+	assert.Equal(t, http.StatusForbidden, doJSON(http.MethodPost, "/admin/mods/pending-mod/approve", scopedPAT, nil).Code)
+	assert.Equal(t, http.StatusForbidden, doJSON(http.MethodPost, "/admin/mods/pending-mod/suspend", scopedPAT, nil).Code)
+
+	// Invalid source_repo rejected.
+	badRepo := "not-a-repo"
+	assert.Equal(t, http.StatusBadRequest, doJSON(http.MethodPost, "/admin/mods/pending-mod/approve", adminPAT, rest.AdminApproveModRequest{
+		SourceRepo: &badRepo,
+	}).Code)
+
+	// Approve pending-mod with normalized source_repo and ref pattern.
+	srcRepo := "https://github.com/Owner/Repo.git"
+	refPat := "refs/tags/v*"
+	rec := doJSON(http.MethodPost, "/admin/mods/pending-mod/approve", adminPAT, rest.AdminApproveModRequest{
+		SourceRepo:            &srcRepo,
+		AllowedOIDCRefPattern: &refPat,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var approved rest.AdminMod
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &approved))
+	assert.Equal(t, model.StatusPublished, approved.Status)
+	require.NotNil(t, approved.SourceRepo)
+	assert.Equal(t, "owner/repo", *approved.SourceRepo)
+	require.NotNil(t, approved.AllowedOIDCRefPattern)
+	assert.Equal(t, "refs/tags/v*", *approved.AllowedOIDCRefPattern)
+	require.NotNil(t, approved.ApprovedAt)
+	require.NotNil(t, approved.ApprovedByAccountID)
+	assert.Equal(t, adminTok.AccountID, *approved.ApprovedByAccountID)
+
+	// Approved mod now appears in public GetModIds.
+	pubIDs, _, err = svc.GetModIds("", 20)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"pending-mod"}, pubIDs)
+
+	// Suspend mod with reason.
+	rec = doJSON(http.MethodPost, "/admin/mods/pending-mod/suspend", adminPAT, rest.AdminSuspendModRequest{
+		Reason: "security incident",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var suspended rest.AdminMod
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &suspended))
+	assert.Equal(t, model.StatusSuspended, suspended.Status)
+	require.NotNil(t, suspended.SuspendedAt)
+	require.NotNil(t, suspended.SuspendedReason)
+	assert.Equal(t, "security incident", *suspended.SuspendedReason)
+
+	// Suspended mod is excluded from public GetModIds again.
+	pubIDs, _, err = svc.GetModIds("", 20)
+	require.NoError(t, err)
+	assert.Empty(t, pubIDs)
+
+	// Re-approve clears suspended fields.
+	rec = doJSON(http.MethodPost, "/admin/mods/pending-mod/approve", adminPAT, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var reapproved rest.AdminMod
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &reapproved))
+	assert.Equal(t, model.StatusPublished, reapproved.Status)
+	assert.Nil(t, reapproved.SuspendedAt)
+	assert.Nil(t, reapproved.SuspendedReason)
+
+	// Verify audit logs recorded.
+	logs, err := auditStore.List(context.Background(), audit.ListFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Len(t, logs, 3)
+}

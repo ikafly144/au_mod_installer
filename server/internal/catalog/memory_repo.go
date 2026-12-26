@@ -167,13 +167,41 @@ func (m *MemoryRepository) sortedModsLocked() []model.ModDetails {
 }
 
 func (m *MemoryRepository) GetModIds(after string, limit int) ([]string, string, error) {
-	mods, next, err := m.ListMods(after, limit)
-	if err != nil {
-		return nil, "", err
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	all := m.sortedModsLocked()
+	published := make([]model.ModDetails, 0, len(all))
+	for _, mod := range all {
+		if mod.Status == "" || mod.Status == model.StatusPublished {
+			published = append(published, mod)
+		}
 	}
-	ids := make([]string, len(mods))
-	for i, mod := range mods {
+	start := 0
+	if after != "" {
+		found := false
+		for i, mod := range published {
+			if mod.ID == after {
+				start = i + 1
+				found = true
+				break
+			}
+		}
+		if !found {
+			return []string{}, "", nil
+		}
+	}
+	if start >= len(published) {
+		return []string{}, "", nil
+	}
+	end := min(start+limit, len(published))
+	page := published[start:end]
+	ids := make([]string, len(page))
+	for i, mod := range page {
 		ids[i] = mod.ID
+	}
+	next := ""
+	if len(ids) > 0 {
+		next = ids[len(ids)-1]
 	}
 	return ids, next, nil
 }
