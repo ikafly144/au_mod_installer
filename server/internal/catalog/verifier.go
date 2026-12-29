@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -314,12 +315,76 @@ func normalizeExpectedSHA256(raw string) (string, error) {
 	return trimmed, nil
 }
 
-func filenameFromURL(u *url.URL) string {
-	base := path.Base(u.Path)
-	if base == "" || base == "/" || base == "." {
-		return "downloaded_file"
+func sanitizeFilenameCandidate(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || len(trimmed) > 255 || trimmed == "." || trimmed == ".." {
+		return ""
 	}
-	return base
+	if strings.ContainsAny(trimmed, `/\`) {
+		return ""
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+func isUUIDString(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func filenameFromContentDisposition(header string) string {
+	if header == "" {
+		return ""
+	}
+	_, params, err := mime.ParseMediaType(header)
+	if err != nil {
+		return ""
+	}
+	return sanitizeFilenameCandidate(params["filename"])
+}
+
+func filenameFromURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	base := path.Base(u.Path)
+	if base == "" || base == "/" || base == "." || base == ".." {
+		return ""
+	}
+	return sanitizeFilenameCandidate(base)
+}
+
+func resolveVerifiedFilename(contentDisposition string, originalURL, finalURL *url.URL) string {
+	if name := filenameFromContentDisposition(contentDisposition); name != "" {
+		return name
+	}
+	finalName := filenameFromURL(finalURL)
+	if finalName != "" && !isUUIDString(finalName) {
+		return finalName
+	}
+	if origName := filenameFromURL(originalURL); origName != "" && !isUUIDString(origName) {
+		return origName
+	}
+	return "downloaded_file"
 }
 
 // VerifyExternalFile downloads rawURL with SSRF safeguards, enforces maxBytes,
@@ -382,7 +447,7 @@ func (v *ExternalFileVerifier) VerifyExternalFile(ctx context.Context, rawURL, e
 
 	return &VerifiedFile{
 		URL:      targetURL,
-		Filename: filenameFromURL(resp.Request.URL),
+		Filename: resolveVerifiedFilename(resp.Header.Get("Content-Disposition"), u, resp.Request.URL),
 		Size:     n,
 		SHA256:   actualSHA256,
 	}, nil
