@@ -143,8 +143,18 @@ func (s *Service) reapRoom(ctx context.Context, roomID string, now time.Time) {
 		evType = rest.RoomEventMemberLeft
 		targetID = removed[0].AccountID
 		if !hostStillHere {
+			s.revokeDiscordTokenLocked(ctx, room)
 			targetID = promoteOldestMember(room)
 			evType = rest.RoomEventHostChanged
+		}
+	}
+
+	// Prune expired manual temporary join link without extending its fixed TTL.
+	if room.Share != nil && room.Share.ActiveLink != nil && !now.Before(room.Share.ActiveLink.ExpiresAt) {
+		_ = s.store.deleteJoinToken(ctx, room.Share.ActiveLink.Token)
+		room.Share.ActiveLink = nil
+		if evType == "" {
+			evType = rest.RoomEventUpdated
 		}
 	}
 

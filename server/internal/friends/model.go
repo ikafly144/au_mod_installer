@@ -110,7 +110,9 @@ type DiscordIdentityLookup interface {
 	GetCredentialSubject(ctx context.Context, accountID, provider string) (string, bool, error)
 }
 
-// RoomLookup resolves minimal v3 room metadata needed for invites and join requests.
+// RoomLookup resolves minimal v3 room metadata needed for invites and join requests,
+// and mints short-lived temporary join tokens when invites or join requests are approved.
 type RoomLookup interface {
 	GetRoomInviteInfo(ctx context.Context, roomID string) (*RoomInviteInfo, error)
+	IssueInviteJoinToken(ctx context.Context, roomID, issuedBy, targetAccountID string, ttl time.Duration) (string, error)
 }

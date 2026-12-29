@@ -150,14 +150,69 @@ func (a *App) localizeKey(key, fallback string, data ...any) string {
 	return a.Localizer().LocalizeKey(key, fallback, data...)
 }
 
+const (
+	RoomShareModePublic       = "public"
+	RoomShareModeInviteOnly   = "invite_only"
+	RoomShareModePrivate      = "private"
+	PrefDefaultRoomVisibility = "default_room_visibility"
+)
+
+// NormalizeRoomShareMode normalizes a room share mode string, defaulting to public.
+func NormalizeRoomShareMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case RoomShareModePublic:
+		return RoomShareModePublic
+	case RoomShareModeInviteOnly:
+		return RoomShareModeInviteOnly
+	case RoomShareModePrivate:
+		return RoomShareModePrivate
+	default:
+		return RoomShareModePublic
+	}
+}
+
+// DefaultRoomShareMode returns the user's configured default visibility for newly hosted rooms,
+// migrating cleanly from legacy auto_sharing / public_party preferences when unset.
+func (a *App) DefaultRoomShareMode() string {
+	prefs := a.Preferences()
+	if raw := strings.TrimSpace(prefs.StringWithFallback(PrefDefaultRoomVisibility, "")); raw != "" {
+		return NormalizeRoomShareMode(raw)
+	}
+	if !prefs.BoolWithFallback("auto_sharing", true) {
+		return RoomShareModePrivate
+	}
+	if !prefs.BoolWithFallback("public_party", true) {
+		return RoomShareModeInviteOnly
+	}
+	return RoomShareModePublic
+}
+
+// SetDefaultRoomShareMode persists the user's default visibility for newly hosted rooms.
+func (a *App) SetDefaultRoomShareMode(mode string) {
+	norm := NormalizeRoomShareMode(mode)
+	prefs := a.Preferences()
+	prefs.SetString(PrefDefaultRoomVisibility, norm)
+	prefs.SetBool("auto_sharing", norm != RoomShareModePrivate)
+	prefs.SetBool("public_party", norm == RoomShareModePublic)
+}
+
 type SharedRoomLink struct {
 	RoomKey               string
 	RoomID                string
-	URL                   string
-	ExpiresAt             time.Time
+	ShareMode             string
+	FriendsOpen           bool
+	ShareExpiresAt        time.Time
+	DiscordJoinURL        string
+	ShareLinkURL          string
+	ShareLinkExpiresAt    time.Time
 	LastHeartbeatAt       time.Time
 	InFlight              bool
 	PendingForceHeartbeat bool
+}
+
+// HasActiveTempJoinLink reports whether an external temporary join link is active and unexpired.
+func (s SharedRoomLink) HasActiveTempJoinLink(now time.Time) bool {
+	return strings.TrimSpace(s.ShareLinkURL) != "" && s.ShareLinkExpiresAt.After(now)
 }
 
 const (
@@ -193,18 +248,21 @@ func (a *App) activeJoinableShareForLobby(profileID uuid.UUID, lobby *IPCLobbyIn
 		return SharedRoomLink{}, false
 	}
 	share := a.GetSharedRoom()
-	urlStr := strings.TrimSpace(share.URL)
-	if urlStr == "" || !share.ExpiresAt.After(now) {
+	if !share.FriendsOpen {
+		return SharedRoomLink{}, false
+	}
+	urlStr := strings.TrimSpace(share.DiscordJoinURL)
+	if urlStr == "" || !share.ShareExpiresAt.After(now) {
 		return SharedRoomLink{}, false
 	}
 	if !share.MatchesLobby(lobby, profileID) {
 		return SharedRoomLink{}, false
 	}
 	if len(urlStr) < discordMinJoinSecretLen || len(urlStr) > discordMaxJoinSecretLen {
-		slog.Warn("Shared room URL length outside Discord join secret bounds", "length", len(urlStr))
+		slog.Warn("Shared room Discord join URL length outside Discord join secret bounds", "length", len(urlStr))
 		return SharedRoomLink{}, false
 	}
-	share.URL = urlStr
+	share.DiscordJoinURL = urlStr
 	return share, true
 }
 
@@ -222,6 +280,15 @@ func (a *App) HasActiveJoinableShare() bool {
 	return ok
 }
 
+// IsCurrentRoomPublic reports whether the currently hosted room is set to public visibility.
+func (a *App) IsCurrentRoomPublic() bool {
+	share := a.GetSharedRoom()
+	if share.ShareMode != "" {
+		return share.ShareMode == RoomShareModePublic
+	}
+	return a.DefaultRoomShareMode() == RoomShareModePublic
+}
+
 func (a *App) GetSharedRoom() SharedRoomLink {
 	a.roomShareMu.Lock()
 	defer a.roomShareMu.Unlock()
@@ -232,6 +299,58 @@ func (a *App) SetSharedRoom(link SharedRoomLink) {
 	a.roomShareMu.Lock()
 	a.roomShareCache = link
 	a.roomShareMu.Unlock()
+}
+
+func (a *App) SetTempJoinLink(roomID, linkURL string, expiresAt time.Time) {
+	a.roomShareMu.Lock()
+	if a.roomShareCache.RoomID == roomID {
+		a.roomShareCache.ShareLinkURL = linkURL
+		a.roomShareCache.ShareLinkExpiresAt = expiresAt
+	}
+	a.roomShareMu.Unlock()
+}
+
+func (a *App) ClearTempJoinLink(roomID string) (shouldDeleteShare bool) {
+	a.roomShareMu.Lock()
+	if a.roomShareCache.RoomID == roomID {
+		a.roomShareCache.ShareLinkURL = ""
+		a.roomShareCache.ShareLinkExpiresAt = time.Time{}
+		shouldDeleteShare = !a.roomShareCache.FriendsOpen
+	}
+	a.roomShareMu.Unlock()
+	return shouldDeleteShare
+}
+
+// ClearExpiredTempJoinLink clears the cached external temporary join link if it has expired.
+func (a *App) ClearExpiredTempJoinLink(now time.Time) (expired bool, shouldDeleteShare bool) {
+	a.roomShareMu.Lock()
+	if a.roomShareCache.ShareLinkURL != "" && !a.roomShareCache.ShareLinkExpiresAt.After(now) {
+		a.roomShareCache.ShareLinkURL = ""
+		a.roomShareCache.ShareLinkExpiresAt = time.Time{}
+		expired = true
+		shouldDeleteShare = !a.roomShareCache.FriendsOpen && a.roomShareCache.RoomID != ""
+	}
+	a.roomShareMu.Unlock()
+	return expired, shouldDeleteShare
+}
+
+func (a *App) UpdateSharedRoomMode(roomKey, mode string) (hasRoom bool, shouldDeleteShare bool) {
+	norm := NormalizeRoomShareMode(mode)
+	friendsOpen := norm != RoomShareModePrivate
+	a.roomShareMu.Lock()
+	if a.roomShareCache.RoomID != "" && a.roomShareCache.RoomKey == roomKey {
+		hasRoom = true
+		a.roomShareCache.ShareMode = norm
+		a.roomShareCache.FriendsOpen = friendsOpen
+		if !friendsOpen {
+			a.roomShareCache.DiscordJoinURL = ""
+			if !a.roomShareCache.HasActiveTempJoinLink(time.Now()) {
+				shouldDeleteShare = true
+			}
+		}
+	}
+	a.roomShareMu.Unlock()
+	return hasRoom, shouldDeleteShare
 }
 
 func (a *App) SetRoomShareGenerating(generating bool) {
@@ -263,11 +382,31 @@ func (a *App) InvalidateCachedRoomShareAsync() {
 	}()
 }
 
-func (a *App) currentRoomVisibility() string {
-	if a.Preferences().BoolWithFallback("public_party", true) {
+func visibilityForShareMode(mode string) string {
+	if mode == RoomShareModePublic {
 		return commonrest.RoomVisibilityPublic
 	}
 	return commonrest.RoomVisibilityInviteOnly
+}
+
+func (a *App) currentRoomVisibility() string {
+	share := a.GetSharedRoom()
+	if share.ShareMode != "" {
+		return visibilityForShareMode(share.ShareMode)
+	}
+	return visibilityForShareMode(a.DefaultRoomShareMode())
+}
+
+func (a *App) resolveServerRelativeURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/") || a.Rest == nil {
+		return raw
+	}
+	base := strings.TrimRight(strings.TrimSpace(a.Rest.ServerBaseURL()), "/")
+	if base == "" {
+		return raw
+	}
+	return base + raw
 }
 
 func (a *App) HeartbeatRoomShareAsync() {
@@ -311,7 +450,7 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 
 	// Heartbeat periodically (every 30s) or when approaching expiration (< 5 min).
 	now := time.Now()
-	if !force && !cache.LastHeartbeatAt.IsZero() && now.Sub(cache.LastHeartbeatAt) < 30*time.Second && cache.ExpiresAt.After(now.Add(5*time.Minute)) {
+	if !force && !cache.LastHeartbeatAt.IsZero() && now.Sub(cache.LastHeartbeatAt) < 30*time.Second && cache.ShareExpiresAt.After(now.Add(5*time.Minute)) {
 		return
 	}
 
@@ -329,6 +468,8 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 	}
 	a.roomShareCache.InFlight = true
 	a.roomShareCache.PendingForceHeartbeat = false
+	friendsOpen := a.roomShareCache.FriendsOpen
+	visibility := visibilityForShareMode(a.roomShareCache.ShareMode)
 	a.roomShareMu.Unlock()
 
 	var clientID, hostClientID int
@@ -340,7 +481,6 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 	if lobby != nil && strings.EqualFold(lobby.GameState, "Started") {
 		gameState = commonrest.RoomStateInMatch
 	}
-	visibility := a.currentRoomVisibility()
 
 	go func() {
 		defer func() {
@@ -366,20 +506,39 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 			HostClientID: hostClientID,
 			State:        gameState,
 			Visibility:   visibility,
+			FriendsOpen:  &friendsOpen,
 			Room:         &room,
 		})
 		if err != nil {
 			slog.Warn("Failed to heartbeat shared room link", "error", err, "room_id", cache.RoomID)
 			return
 		}
+		var refreshPresence bool
 		a.roomShareMu.Lock()
 		if a.roomShareCache.RoomID == cache.RoomID {
 			a.roomShareCache.LastHeartbeatAt = time.Now()
-			if rs != nil && rs.Room.Share != nil && !rs.Room.Share.ExpiresAt.IsZero() {
-				a.roomShareCache.ExpiresAt = rs.Room.Share.ExpiresAt
+			if rs != nil && rs.Room.Share != nil {
+				if !rs.Room.Share.ExpiresAt.IsZero() {
+					a.roomShareCache.ShareExpiresAt = rs.Room.Share.ExpiresAt
+				}
+				newDiscordURL := a.resolveServerRelativeURL(rs.Room.Share.DiscordJoinURL)
+				if a.roomShareCache.DiscordJoinURL != newDiscordURL {
+					a.roomShareCache.DiscordJoinURL = newDiscordURL
+					refreshPresence = true
+				}
+				if rs.Room.Share.JoinLink != nil && rs.Room.Share.JoinLink.URL != "" {
+					a.roomShareCache.ShareLinkURL = a.resolveServerRelativeURL(rs.Room.Share.JoinLink.URL)
+					a.roomShareCache.ShareLinkExpiresAt = rs.Room.Share.JoinLink.ExpiresAt
+				} else {
+					a.roomShareCache.ShareLinkURL = ""
+					a.roomShareCache.ShareLinkExpiresAt = time.Time{}
+				}
 			}
 		}
 		a.roomShareMu.Unlock()
+		if refreshPresence {
+			a.RefreshRichPresence()
+		}
 	}()
 }
 
@@ -443,10 +602,10 @@ func (a *App) buildNativePresenceRequest(profileID uuid.UUID, lobby *IPCLobbyInf
 		if canAcceptJoin {
 			req.RoomID = share.RoomID
 			req.Joinable = true
-		} else if cached := a.GetSharedRoom(); cached.RoomID != "" && cached.MatchesLobby(lobby, profileID) {
-			req.RoomID = cached.RoomID
+			req.RoomPrivacy = visibilityForShareMode(share.ShareMode)
+		} else {
+			req.RoomPrivacy = a.currentRoomVisibility()
 		}
-		req.RoomPrivacy = a.currentRoomVisibility()
 	}
 	return req
 }
@@ -556,7 +715,7 @@ func (a *App) updateRichPresence() {
 				p.SetId(partyID)
 				p.SetMaxSize(int32(lobby.MaxPlayers))
 				p.SetCurrentSize(int32(lobby.JoinedPlayers))
-				if a.Preferences().BoolWithFallback("public_party", true) {
+				if share.ShareMode == RoomShareModePublic || (share.ShareMode == "" && a.DefaultRoomShareMode() == RoomShareModePublic) {
 					p.SetPrivacy(sdk.ActivityPartyPrivacyPublic)
 				} else {
 					p.SetPrivacy(sdk.ActivityPartyPrivacyPrivate)
@@ -566,7 +725,7 @@ func (a *App) updateRichPresence() {
 		}
 		if canAcceptJoin {
 			secrets := sdk.NewActivitySecrets()
-			secrets.SetJoin(share.URL)
+			secrets.SetJoin(share.DiscordJoinURL)
 			act.SetSecrets(secrets)
 		}
 		// Heartbeat sharing if active
@@ -1094,11 +1253,11 @@ func (a *App) DownloadArchiveURLToTempFile(archiveURL string, progressListener p
 	return tempPath, nil
 }
 
-func (a *App) HandleJoinGameDownload(roomID string, serverBase string) (*profile.SharedProfile, []byte, *LaunchJoinInfo, error) {
+func (a *App) HandleJoinGameDownload(joinToken string, serverBase string) (*profile.SharedProfile, []byte, *LaunchJoinInfo, error) {
 	client := rest.NewClient(serverBase)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	rs, err := client.GetRoomJoinDownload(ctx, roomID)
+	rs, err := client.GetRoomJoinDownload(ctx, joinToken)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1210,7 +1369,7 @@ const (
 
 type JoinGameLink struct {
 	Version    string
-	SessionID  string
+	JoinToken  string
 	ServerBase string
 	ErrorType  string
 }
@@ -1225,8 +1384,8 @@ func (a *App) ParseJoinGameURI(uri string) (*JoinGameLink, error) {
 		return nil, fmt.Errorf("invalid join game URI")
 	}
 	path := strings.TrimPrefix(parsed.Path, "/")
-	version, sessionID, ok := strings.Cut(path, "/")
-	if !ok || sessionID == "" || version != JoinGameVersionV3 {
+	version, joinToken, ok := strings.Cut(path, "/")
+	if !ok || joinToken == "" || version != JoinGameVersionV3 {
 		return nil, fmt.Errorf("unsupported join game URI version")
 	}
 	values := parsed.Query()
@@ -1239,7 +1398,7 @@ func (a *App) ParseJoinGameURI(uri string) (*JoinGameLink, error) {
 	}
 	return &JoinGameLink{
 		Version:    version,
-		SessionID:  sessionID,
+		JoinToken:  joinToken,
 		ServerBase: serverBase,
 		ErrorType:  strings.TrimSpace(values.Get("error_type")),
 	}, nil

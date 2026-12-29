@@ -21,6 +21,8 @@ var (
 	ErrRoomVoiceVCCapacityReached = errors.New("active vc room capacity reached")
 	ErrRoomNotFound               = errors.New("room not found")
 	ErrRoomClosed                 = errors.New("room closed")
+	ErrJoinLinkNotFound           = errors.New("join link not found")
+	ErrJoinLinkExpired            = errors.New("join link expired")
 	ErrDiscordNotConfigured       = errors.New("discord integration not configured")
 	ErrDiscordUserNonProvisional  = errors.New("discord user is already merged into a non-provisional account")
 	ErrDiscordAlreadyLinked       = errors.New("discord account already linked to another account")
@@ -57,9 +59,11 @@ type Client interface {
 	TransferRoomHost(ctx context.Context, roomID string, targetAccountID string) (*rest.RoomSnapshotResponse, error)
 	KickRoomMember(ctx context.Context, roomID string, targetAccountID string) (*rest.RoomSnapshotResponse, error)
 	UpdateRoomVoice(ctx context.Context, roomID string, req rest.RoomVoiceUpdateRequest) (*rest.RoomSnapshotResponse, error)
-	PutRoomShare(ctx context.Context, roomID string, aupack []byte, visibility string, room *rest.RoomInfo) (*rest.RoomShareResponse, error)
+	PutRoomShare(ctx context.Context, roomID string, aupack []byte, visibility string, friendsOpen bool, room *rest.RoomInfo) (*rest.RoomShareResponse, error)
 	DeleteRoomShare(ctx context.Context, roomID string) error
-	GetRoomJoinDownload(ctx context.Context, roomID string) (*rest.RoomJoinDownloadResponse, error)
+	CreateRoomJoinLink(ctx context.Context, roomID string) (*rest.RoomJoinLinkResponse, error)
+	RevokeRoomJoinLink(ctx context.Context, roomID string) error
+	GetRoomJoinDownload(ctx context.Context, joinToken string) (*rest.RoomJoinDownloadResponse, error)
 	SubscribeRoomEvents(ctx context.Context, roomID string, onSnapshot func(rest.RoomSnapshotResponse), onEvent func(rest.RoomEvent)) error
 	GetMyProfile(ctx context.Context) (*rest.UserProfileView, error)
 	UpdateMyProfile(ctx context.Context, req rest.UpdateProfileRequest) (*rest.UserProfileView, error)

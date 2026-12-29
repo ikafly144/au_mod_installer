@@ -126,14 +126,27 @@ func TestClientImpl_RoomsV3_AllEndpointsAndRefresh(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []byte("pack-bytes"), got)
 			assert.Equal(t, restcommon.RoomVisibilityPublic, r.FormValue("visibility"))
+			assert.Equal(t, "true", r.FormValue("friends_open"))
 			assert.Equal(t, "ABCD", r.FormValue("lobby_code"))
 			assert.Equal(t, "22023", r.FormValue("server_port"))
 			require.NoError(t, json.MarshalWrite(w, restcommon.RoomShareResponse{
-				RoomID:    "r-1",
-				URL:       "/rooms/r-1/join",
-				ExpiresAt: time.Now().Add(30 * time.Minute),
+				RoomID:         "r-1",
+				FriendsOpen:    true,
+				DiscordJoinURL: "/join/disc-tok-1",
+				ExpiresAt:      time.Now().Add(30 * time.Minute),
 			}))
-		case http.MethodGet + " /rooms/r-1/join":
+		case http.MethodPost + " /rooms/r-1/join-link":
+			assert.Equal(t, "Bearer jwt-2", r.Header.Get("Authorization"))
+			require.NoError(t, json.MarshalWrite(w, restcommon.RoomJoinLinkResponse{
+				RoomID:    "r-1",
+				URL:       "/join/share-tok-1",
+				CreatedAt: time.Now(),
+				ExpiresAt: time.Now().Add(15 * time.Minute),
+			}))
+		case http.MethodDelete + " /rooms/r-1/join-link":
+			assert.Equal(t, "Bearer jwt-2", r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusNoContent)
+		case http.MethodGet + " /join/share-tok-1":
 			assert.Equal(t, "1", r.URL.Query().Get("download"))
 			assert.Empty(t, r.Header.Get("Authorization"))
 			require.NoError(t, json.MarshalWrite(w, restcommon.RoomJoinDownloadResponse{
@@ -141,6 +154,10 @@ func TestClientImpl_RoomsV3_AllEndpointsAndRefresh(t *testing.T) {
 				Aupack:       []byte("pack-bytes"),
 				VoiceEnabled: true,
 			}))
+		case http.MethodGet + " /join/missing-tok":
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodGet + " /join/expired-tok":
+			w.WriteHeader(http.StatusGone)
 		case http.MethodDelete + " /rooms/r-1/share", http.MethodPost + " /rooms/r-1/leave", http.MethodDelete + " /rooms/r-1":
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -181,19 +198,30 @@ func TestClientImpl_RoomsV3_AllEndpointsAndRefresh(t *testing.T) {
 	require.NotNil(t, vc.Room.Voice.Lobby)
 	assert.Equal(t, "123456", vc.Room.Voice.Lobby.ID)
 
-	sh, err := c.PutRoomShare(ctx, "r-1", []byte("pack-bytes"), restcommon.RoomVisibilityPublic, &restcommon.RoomInfo{
+	sh, err := c.PutRoomShare(ctx, "r-1", []byte("pack-bytes"), restcommon.RoomVisibilityPublic, true, &restcommon.RoomInfo{
 		LobbyCode:  "ABCD",
 		ServerIP:   "10.0.0.1",
 		ServerPort: 22023,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "/rooms/r-1/join", sh.URL)
+	assert.True(t, sh.FriendsOpen)
+	assert.Equal(t, "/join/disc-tok-1", sh.DiscordJoinURL)
 
-	dl, err := c.GetRoomJoinDownload(ctx, "r-1")
+	jl, err := c.CreateRoomJoinLink(ctx, "r-1")
+	require.NoError(t, err)
+	assert.Equal(t, "/join/share-tok-1", jl.URL)
+
+	dl, err := c.GetRoomJoinDownload(ctx, "share-tok-1")
 	require.NoError(t, err)
 	assert.Equal(t, []byte("pack-bytes"), dl.Aupack)
 	assert.True(t, dl.VoiceEnabled)
 
+	_, err = c.GetRoomJoinDownload(ctx, "missing-tok")
+	assert.ErrorIs(t, err, ErrJoinLinkNotFound)
+	_, err = c.GetRoomJoinDownload(ctx, "expired-tok")
+	assert.ErrorIs(t, err, ErrJoinLinkExpired)
+
+	require.NoError(t, c.RevokeRoomJoinLink(ctx, "r-1"))
 	require.NoError(t, c.DeleteRoomShare(ctx, "r-1"))
 	require.NoError(t, c.LeaveRoom(ctx, "r-1"))
 	require.NoError(t, c.CloseRoom(ctx, "r-1"))

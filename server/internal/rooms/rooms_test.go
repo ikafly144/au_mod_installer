@@ -301,15 +301,21 @@ func TestService_RoomLifecycleVoiceAndSecretIsolation(t *testing.T) {
 	assert.False(t, guestSnap.IsAuthorizedHost)
 	assert.Contains(t, dc.addedMembers, "777000111:100000000000000002")
 
-	// Upload share .aupack and verify download + public read hides lobby info.
-	share, err := svc.PutShare(ctx, "host-1", "198.51.100.1", roomID, []byte("pack-bytes"), rest.RoomVisibilityPublic, nil)
+	// Upload share .aupack and verify download via Discord/temp token + public read hides lobby info.
+	share, err := svc.PutShare(ctx, "host-1", "198.51.100.1", roomID, []byte("pack-bytes"), rest.RoomVisibilityPublic, true, nil)
 	require.NoError(t, err)
 	assert.True(t, share.ExpiresAt.After(now))
+	assert.NotEmpty(t, share.DiscordToken)
+	assert.Nil(t, share.ActiveLink)
 	pubSnap, err := svc.GetRoom(ctx, "stranger", roomID)
 	require.NoError(t, err)
 	assert.Empty(t, pubSnap.Room.Members)
 	assert.Nil(t, pubSnap.Room.Voice.Lobby)
-	dl, err := svc.GetJoinDownload(ctx, roomID)
+	assert.Empty(t, pubSnap.Room.Room.LobbyCode)
+	require.NotNil(t, pubSnap.Room.Share)
+	assert.Empty(t, pubSnap.Room.Share.DiscordJoinURL)
+	assert.Nil(t, pubSnap.Room.Share.JoinLink)
+	dl, err := svc.GetJoinDownloadByToken(ctx, "198.51.100.9", share.DiscordToken)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("pack-bytes"), dl.Aupack)
 	assert.True(t, dl.VoiceEnabled)
@@ -461,10 +467,12 @@ func TestService_GuestCreatedRoomHostHandoverHeartbeatAndShareTTL(t *testing.T) 
 	}
 	assert.Equal(t, 1, hostClientID)
 
-	// Host uploads share; heartbeat refreshes Share.ExpiresAt and Valkey TTL.
-	share, err := svc.PutShare(ctx, "real-host", "198.51.100.2", roomID, []byte("pack-v3"), rest.RoomVisibilityPublic, nil)
+	// Host uploads share; heartbeat refreshes Share.ExpiresAt and DiscordToken TTL.
+	share, err := svc.PutShare(ctx, "real-host", "198.51.100.2", roomID, []byte("pack-v3"), rest.RoomVisibilityPublic, true, nil)
 	require.NoError(t, err)
 	origExp := share.ExpiresAt
+	discordTok := share.DiscordToken
+	require.NotEmpty(t, discordTok)
 
 	now = now.Add(20 * time.Minute)
 	hbShareSnap, err := svc.Heartbeat(ctx, "real-host", "v2.1.0", "198.51.100.2", roomID, rest.RoomHeartbeatRequest{
@@ -475,6 +483,7 @@ func TestService_GuestCreatedRoomHostHandoverHeartbeatAndShareTTL(t *testing.T) 
 	require.NotNil(t, hbShareSnap.Room.Share)
 	assert.True(t, hbShareSnap.Room.Share.ExpiresAt.After(origExp))
 	assert.Equal(t, now.Add(30*time.Minute), hbShareSnap.Room.Share.ExpiresAt)
+	assert.Equal(t, "/join/"+discordTok, hbShareSnap.Room.Share.DiscordJoinURL)
 
 	// Host updates room visibility via heartbeat (public -> invite_only); invalid visibility rejected.
 	assert.Equal(t, rest.RoomVisibilityPublic, hbShareSnap.Room.Visibility)
@@ -492,9 +501,9 @@ func TestService_GuestCreatedRoomHostHandoverHeartbeatAndShareTTL(t *testing.T) 
 	})
 	assert.ErrorIs(t, err, ErrInvalidInput)
 
-	// Past original expiry (now + 15m = 35m after upload), share aupack is still present in Valkey.
+	// Past original expiry (now + 15m = 35m after upload), share aupack and discord token are still valid.
 	now = now.Add(15 * time.Minute)
-	dl, err := svc.GetJoinDownload(ctx, roomID)
+	dl, err := svc.GetJoinDownloadByToken(ctx, "198.51.100.9", discordTok)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("pack-v3"), dl.Aupack)
 
@@ -976,4 +985,114 @@ func TestService_ReviewRegressions(t *testing.T) {
 		}
 		svcPol.Close()
 	}
+}
+
+func TestService_TemporaryJoinLinksLifecycle(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 5, 0, 0, 0, time.UTC)
+	vk := valkey.NewMemoryStore()
+	vk.SetClock(func() time.Time { return now })
+	defer vk.Close()
+
+	svc, err := NewService(ServiceOptions{
+		Valkey: vk,
+		Now:    func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer svc.Close()
+
+	snap, err := svc.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{
+		ClientID:     1,
+		HostClientID: 1,
+		Visibility:   rest.RoomVisibilityInviteOnly,
+		Room:         rest.RoomInfo{LobbyCode: "ABCDEF", ServerIP: "1.2.3.4", ServerPort: 22023},
+	})
+	require.NoError(t, err)
+	roomID := snap.Room.RoomID
+
+	// PutShare with friendsOpen=true issues DiscordToken, does NOT auto-create ActiveLink,
+	// and invite_only rooms remain forbidden to non-members on GetRoom.
+	share, err := svc.PutShare(ctx, "h1", "198.51.100.1", roomID, []byte("pack-1"), rest.RoomVisibilityInviteOnly, true, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, share.DiscordToken)
+	assert.Nil(t, share.ActiveLink)
+	_, err = svc.GetRoom(ctx, "stranger", roomID)
+	assert.ErrorIs(t, err, ErrForbidden)
+
+	// Manual temporary link (15m fixed TTL), rotation revokes old token immediately, Discord token unaffected.
+	link1, err := svc.CreateJoinLink(ctx, "h1", "198.51.100.1", roomID)
+	require.NoError(t, err)
+	assert.Equal(t, now.Add(DefaultShareLinkTTL), link1.ExpiresAt)
+	dl, err := svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link1.Token)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("pack-1"), dl.Aupack)
+
+	link2, err := svc.CreateJoinLink(ctx, "h1", "198.51.100.1", roomID)
+	require.NoError(t, err)
+	assert.NotEqual(t, link1.Token, link2.Token)
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link1.Token)
+	assert.ErrorIs(t, err, ErrJoinTokenNotFound)
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link2.Token)
+	require.NoError(t, err)
+
+	// Invite token issued for friend works independently of share link revoke.
+	invTok, err := svc.IssueInviteJoinToken(ctx, roomID, "h1", "friend-1", 5*time.Minute)
+	require.NoError(t, err)
+	require.NoError(t, svc.RevokeJoinLink(ctx, "h1", roomID))
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link2.Token)
+	assert.ErrorIs(t, err, ErrJoinTokenNotFound)
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", share.DiscordToken)
+	require.NoError(t, err)
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", invTok)
+	require.NoError(t, err)
+
+	// Heartbeat does NOT extend manual temporary join link TTL (15m fixed).
+	link3, err := svc.CreateJoinLink(ctx, "h1", "198.51.100.1", roomID)
+	require.NoError(t, err)
+	link3Exp := link3.ExpiresAt
+	now = now.Add(8 * time.Minute)
+	hbSnap, err := svc.Heartbeat(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomHeartbeatRequest{ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	require.NotNil(t, hbSnap.Room.Share)
+	require.NotNil(t, hbSnap.Room.Share.JoinLink)
+	assert.Equal(t, link3Exp, hbSnap.Room.Share.JoinLink.ExpiresAt)
+
+	// Flipping FriendsOpen=false via heartbeat revokes DiscordToken while keeping link3 alive.
+	friendsOff := false
+	hbOff, err := svc.Heartbeat(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomHeartbeatRequest{
+		ClientID:     1,
+		HostClientID: 1,
+		FriendsOpen:  &friendsOff,
+	})
+	require.NoError(t, err)
+	assert.False(t, hbOff.Room.Share.FriendsOpen)
+	assert.Empty(t, hbOff.Room.Share.DiscordJoinURL)
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", share.DiscordToken)
+	assert.ErrorIs(t, err, ErrJoinTokenNotFound)
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link3.Token)
+	require.NoError(t, err)
+	_, err = svc.IssueInviteJoinToken(ctx, roomID, "h1", "friend-2", 5*time.Minute)
+	assert.ErrorIs(t, err, ErrShareNotFound)
+
+	// Past 15 minutes (8m + 8m = 16m), link3 expires even though room & share are alive (room TTL renewed at +8m).
+	now = now.Add(8 * time.Minute)
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link3.Token)
+	assert.True(t, errors.Is(err, ErrJoinTokenNotFound) || errors.Is(err, ErrJoinTokenExpired))
+
+	// Re-enabling FriendsOpen=true mints a fresh DiscordToken; DeleteShare invalidates everything via ShareGeneration.
+	friendsOn := true
+	hbOn, err := svc.Heartbeat(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomHeartbeatRequest{
+		ClientID:     1,
+		HostClientID: 1,
+		FriendsOpen:  &friendsOn,
+	})
+	require.NoError(t, err)
+	assert.True(t, hbOn.Room.Share.FriendsOpen)
+	assert.NotEmpty(t, hbOn.Room.Share.DiscordJoinURL)
+	invTok2, err := svc.IssueInviteJoinToken(ctx, roomID, "h1", "friend-2", 5*time.Minute)
+	require.NoError(t, err)
+
+	require.NoError(t, svc.DeleteShare(ctx, "h1", roomID))
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", invTok2)
+	assert.ErrorIs(t, err, ErrJoinTokenExpired)
 }

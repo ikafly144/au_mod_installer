@@ -1527,25 +1527,67 @@ func TestRouter_RoomsV3RoutesAndSSE(t *testing.T) {
 	var shareOut restcommon.RoomShareResponse
 	require.NoError(t, json.UnmarshalRead(shareResp.Body, &shareOut))
 	shareResp.Body.Close()
-	assert.Contains(t, shareOut.URL, "/api/v3/rooms/"+roomID+"/join")
+	assert.True(t, shareOut.FriendsOpen)
+	assert.Contains(t, shareOut.DiscordJoinURL, "/api/v3/join/")
+	assert.Nil(t, shareOut.JoinLink)
 
-	// Public HTML join link emits mod-of-us://join_game/v3/<roomID>.
-	htmlResp, err := ts.Client().Get(ts.URL + "/api/v3/rooms/" + roomID + "/join")
+	// Old room-ID-based GET /api/v3/rooms/:id/join is removed (404).
+	oldJoinResp, err := ts.Client().Get(ts.URL + "/api/v3/rooms/" + roomID + "/join")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, oldJoinResp.StatusCode)
+	oldJoinResp.Body.Close()
+
+	// Create manual temporary join link via POST /api/v3/rooms/:id/join-link.
+	linkReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v3/rooms/"+roomID+"/join-link", nil)
+	require.NoError(t, err)
+	linkReq.Header.Set("Authorization", "Bearer "+hostAcc.AccessToken)
+	linkResp, err := ts.Client().Do(linkReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, linkResp.StatusCode)
+	var linkOut restcommon.RoomJoinLinkResponse
+	require.NoError(t, json.UnmarshalRead(linkResp.Body, &linkOut))
+	linkResp.Body.Close()
+	require.Contains(t, linkOut.URL, "/api/v3/join/")
+	_, joinToken, ok := strings.Cut(linkOut.URL, "/api/v3/join/")
+	require.True(t, ok)
+	require.NotEmpty(t, joinToken)
+
+	// Public HTML join link emits mod-of-us://join_game/v3/<token>.
+	htmlResp, err := ts.Client().Get(linkOut.URL)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, htmlResp.StatusCode)
 	var htmlBuf bytes.Buffer
 	_, _ = htmlBuf.ReadFrom(htmlResp.Body)
 	htmlResp.Body.Close()
-	assert.Contains(t, htmlBuf.String(), "mod-of-us://join_game/v3/"+roomID)
+	assert.Contains(t, htmlBuf.String(), "mod-of-us://join_game/v3/"+joinToken)
 
 	// Public download returns .aupack.
-	dlResp, err := ts.Client().Get(ts.URL + "/api/v3/rooms/" + roomID + "/join?download=1")
+	dlResp, err := ts.Client().Get(linkOut.URL + "?download=1")
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, dlResp.StatusCode)
 	var dlOut restcommon.RoomJoinDownloadResponse
 	require.NoError(t, json.UnmarshalRead(dlResp.Body, &dlOut))
 	dlResp.Body.Close()
 	assert.Equal(t, []byte("v3-pack"), dlOut.Aupack)
+
+	// Revoke temporary link: external link returns 404 while DiscordJoinURL still downloads.
+	delLinkReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/v3/rooms/"+roomID+"/join-link", nil)
+	require.NoError(t, err)
+	delLinkReq.Header.Set("Authorization", "Bearer "+hostAcc.AccessToken)
+	delLinkResp, err := ts.Client().Do(delLinkReq)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, delLinkResp.StatusCode)
+	delLinkResp.Body.Close()
+
+	revokedResp, err := ts.Client().Get(linkOut.URL + "?download=1")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, revokedResp.StatusCode)
+	revokedResp.Body.Close()
+
+	discordDlResp, err := ts.Client().Get(shareOut.DiscordJoinURL + "?download=1")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, discordDlResp.StatusCode)
+	discordDlResp.Body.Close()
 
 	// Subscribe to SSE and verify snapshot + room.closed event terminates stream cleanly.
 	sseCtx, sseCancel := context.WithCancel(context.Background())

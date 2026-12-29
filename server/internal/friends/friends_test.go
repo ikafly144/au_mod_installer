@@ -33,6 +33,17 @@ func (f fakeRoomLookup) GetRoomInviteInfo(_ context.Context, roomID string) (*Ro
 	return info, nil
 }
 
+func (f fakeRoomLookup) IssueInviteJoinToken(_ context.Context, roomID, _, targetAccountID string, _ time.Duration) (string, error) {
+	info, ok := f[roomID]
+	if !ok {
+		return "", ErrRoomNotFound
+	}
+	if !info.ShareAvailable {
+		return "", ErrRoomNotJoinable
+	}
+	return "tok-" + roomID + "-" + targetAccountID[:8], nil
+}
+
 func TestFriendCode_GenerateNormalizeFormat(t *testing.T) {
 	code, err := GenerateFriendCode()
 	require.NoError(t, err)
@@ -183,14 +194,19 @@ func TestService_ProfilesFriendsRequestsBlocksAndPresence(t *testing.T) {
 		VoiceEnabled:   true,
 		MemberIDs:      map[string]bool{alice: true},
 	}
-	require.NoError(t, svc.SendRoomInvite(ctx, alice, "room-pub", bob, "https://example.com/api/v3/rooms/room-pub/join", "127.0.0.1"))
+	buildJoinURL := func(token string) string {
+		return "https://example.com/api/v3/join/" + token
+	}
+	require.NoError(t, svc.SendRoomInvite(ctx, alice, "room-pub", bob, buildJoinURL, "127.0.0.1"))
 	invEv := <-bobEvents
 	assert.Equal(t, rest.UserEventRoomInviteReceived, invEv.Type)
 	assert.Equal(t, "room-pub", invEv.RoomInvite.RoomID)
+	assert.Contains(t, invEv.RoomInvite.JoinURL, "/api/v3/join/tok-room-pub-")
 
-	jrPub, err := svc.SendRoomJoinRequest(ctx, bob, "room-pub", "https://example.com/api/v3/rooms/room-pub/join", "127.0.0.1")
+	jrPub, err := svc.SendRoomJoinRequest(ctx, bob, "room-pub", buildJoinURL, "127.0.0.1")
 	require.NoError(t, err)
 	assert.Equal(t, "approved", jrPub.Status)
+	assert.Contains(t, jrPub.JoinURL, "/api/v3/join/tok-room-pub-")
 	approvedEv := <-bobEvents
 	assert.Equal(t, rest.UserEventRoomJoinApproved, approvedEv.Type)
 
@@ -202,17 +218,18 @@ func TestService_ProfilesFriendsRequestsBlocksAndPresence(t *testing.T) {
 		VoiceEnabled:   true,
 		MemberIDs:      map[string]bool{alice: true},
 	}
-	jrPriv, err := svc.SendRoomJoinRequest(ctx, bob, "room-priv", "https://example.com/api/v3/rooms/room-priv/join", "127.0.0.1")
+	jrPriv, err := svc.SendRoomJoinRequest(ctx, bob, "room-priv", buildJoinURL, "127.0.0.1")
 	require.NoError(t, err)
 	assert.Equal(t, "pending", jrPriv.Status)
 	jrEv := <-aliceEvents
 	assert.Equal(t, rest.UserEventRoomJoinRequestReceived, jrEv.Type)
 	assert.Equal(t, bob, jrEv.RoomJoinReq.RequesterAccountID)
 
-	require.NoError(t, svc.ReplyRoomJoinRequest(ctx, alice, "room-priv", bob, true, "https://example.com/api/v3/rooms/room-priv/join"))
+	require.NoError(t, svc.ReplyRoomJoinRequest(ctx, alice, "room-priv", bob, true, buildJoinURL))
 	jrApprovedEv := <-bobEvents
 	assert.Equal(t, rest.UserEventRoomJoinApproved, jrApprovedEv.Type)
 	assert.Equal(t, "room-priv", jrApprovedEv.RoomInvite.RoomID)
+	assert.Contains(t, jrApprovedEv.RoomInvite.JoinURL, "/api/v3/join/tok-room-priv-")
 
 	// Recent players recorded and filtered by block list.
 	_, _ = svc.GetMyProfile(ctx, carol)
@@ -229,7 +246,7 @@ func TestService_ProfilesFriendsRequestsBlocksAndPresence(t *testing.T) {
 
 	_, err = svc.SendFriendRequest(ctx, bob, "127.0.0.1", rest.CreateFriendRequest{AccountID: alice})
 	assert.ErrorIs(t, err, ErrBlocked)
-	err = svc.SendRoomInvite(ctx, alice, "room-pub", bob, "https://example.com/api/v3/rooms/room-pub/join", "127.0.0.1")
+	err = svc.SendRoomInvite(ctx, alice, "room-pub", bob, buildJoinURL, "127.0.0.1")
 	assert.ErrorIs(t, err, ErrBlocked)
 
 	recentAfterBlock, err := svc.ListRecentPlayers(ctx, alice)

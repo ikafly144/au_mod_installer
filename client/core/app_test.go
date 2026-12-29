@@ -25,26 +25,26 @@ func TestApp_ParseJoinGameURI(t *testing.T) {
 	app := &App{}
 
 	t.Run("valid v3 join game URI without error_type", func(t *testing.T) {
-		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-room-123?server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
+		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-token-123?server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
 		require.NoError(t, err)
 		assert.Equal(t, JoinGameVersionV3, link.Version)
-		assert.Equal(t, "test-room-123", link.SessionID)
+		assert.Equal(t, "test-token-123", link.JoinToken)
 		assert.Equal(t, "http://localhost:8080/api/v3", link.ServerBase)
 		assert.Empty(t, link.ErrorType)
 	})
 
 	t.Run("valid v3 join game URI with error_type", func(t *testing.T) {
-		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-room-123?error_type=invalid_session&server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
+		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-token-123?error_type=invalid_session&server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
 		require.NoError(t, err)
-		assert.Equal(t, "test-room-123", link.SessionID)
+		assert.Equal(t, "test-token-123", link.JoinToken)
 		assert.Equal(t, "http://localhost:8080/api/v3", link.ServerBase)
 		assert.Equal(t, "invalid_session", link.ErrorType)
 	})
 
 	t.Run("ignores legacy or arbitrary error query parameter", func(t *testing.T) {
-		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-room-123?error=arbitrary_text&server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
+		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-token-123?error=arbitrary_text&server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
 		require.NoError(t, err)
-		assert.Equal(t, "test-room-123", link.SessionID)
+		assert.Equal(t, "test-token-123", link.JoinToken)
 		assert.Equal(t, "http://localhost:8080/api/v3", link.ServerBase)
 		assert.Empty(t, link.ErrorType)
 	})
@@ -228,19 +228,35 @@ func TestApp_ActiveJoinableShareForLobby(t *testing.T) {
 		LauncherVersion: "v2.0.0",
 	}, profileID)
 	validShare := SharedRoomLink{
-		RoomKey:   roomKey,
-		RoomID:    "room-123",
-		URL:       "https://example.com/api/v3/rooms/room-123/join",
-		ExpiresAt: now.Add(time.Hour),
+		RoomKey:        roomKey,
+		RoomID:         "room-123",
+		ShareMode:      RoomShareModePublic,
+		FriendsOpen:    true,
+		DiscordJoinURL: "https://example.com/api/v3/join/AbCdEfGhIjKlMnOpQrStUvWx",
+		ShareExpiresAt: now.Add(time.Hour),
 	}
 
 	app := &App{}
 	app.SetSharedRoom(validShare)
 	got, ok := app.activeJoinableShareForLobby(profileID, baseLobby, now)
 	assert.True(t, ok)
-	assert.Equal(t, validShare.URL, got.URL)
+	assert.Equal(t, validShare.DiscordJoinURL, got.DiscordJoinURL)
 
-	// Guest cannot advertise joinable share.
+	// Private room (FriendsOpen=false) is not joinable via Discord/friends even with an external temp link.
+	privateShare := validShare
+	privateShare.ShareMode = RoomShareModePrivate
+	privateShare.FriendsOpen = false
+	privateShare.ShareLinkURL = "https://example.com/api/v3/join/TempLink1234567890123456"
+	privateShare.ShareLinkExpiresAt = now.Add(15 * time.Minute)
+	app.SetSharedRoom(privateShare)
+	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
+	assert.False(t, ok)
+	expiredTemp, shouldDelete := app.ClearExpiredTempJoinLink(now.Add(16 * time.Minute))
+	assert.True(t, expiredTemp)
+	assert.True(t, shouldDelete)
+
+	// Restore validShare and check guest / started / empty / stale / expired / length guards.
+	app.SetSharedRoom(validShare)
 	guestLobby := *baseLobby
 	guestLobby.IsHost = &isHostFalse
 	_, ok = app.activeJoinableShareForLobby(profileID, &guestLobby, now)
@@ -268,19 +284,19 @@ func TestApp_ActiveJoinableShareForLobby(t *testing.T) {
 
 	// Expired, empty, or overly long URL (>128 bytes) is rejected.
 	expired := validShare
-	expired.ExpiresAt = now.Add(-time.Second)
+	expired.ShareExpiresAt = now.Add(-time.Second)
 	app.SetSharedRoom(expired)
 	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
 	assert.False(t, ok)
 
 	emptyURL := validShare
-	emptyURL.URL = ""
+	emptyURL.DiscordJoinURL = ""
 	app.SetSharedRoom(emptyURL)
 	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
 	assert.False(t, ok)
 
 	tooLong := validShare
-	tooLong.URL = "https://example.com/" + strings.Repeat("a", 120)
+	tooLong.DiscordJoinURL = "https://example.com/" + strings.Repeat("a", 120)
 	app.SetSharedRoom(tooLong)
 	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
 	assert.False(t, ok)

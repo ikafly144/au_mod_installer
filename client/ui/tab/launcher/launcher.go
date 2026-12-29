@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -34,25 +33,35 @@ import (
 )
 
 type Launcher struct {
-	state                   *uicommon.State
-	launchButton            *widget.Button
-	shareRoomButton         *widget.Button
-	copyRoomLinkButton      *widget.Button
-	roomVisibilitySelector  *widget.Select
-	unpublishRoomButton     *widget.Button
-	roomLinkEntry           *widget.Label
-	roomLinkContainer       *fyne.Container
-	roomLinkCompactBar      *fyne.Container
-	roomLinkTray            *fyne.Container
-	roomLinkTrayToggle      *widget.Button
-	roomVoiceToggleCheck    *widget.Check
-	updatingRoomVoiceToggle bool
-	hostHasRoomLinkInfo     bool
-	hostInRoomForVC         bool
-	roomLinkTrayExpanded    bool
-	voicePanel              *voicePanel
-	createProfileButton     *widget.Button
-	importProfileButton     *widget.Button
+	state                    *uicommon.State
+	launchButton             *widget.Button
+	shareRoomButton          *widget.Button
+	copyRoomLinkButton       *widget.Button
+	regenerateRoomLinkButton *widget.Button
+	revokeRoomLinkButton     *widget.Button
+	roomLinkStatusLabel      *widget.Label
+	roomVisibilitySelector   *widget.Select
+	roomLinkEntry            *widget.Label
+	roomLinkContainer        *fyne.Container
+	roomLinkHeaderBar        *fyne.Container
+	roomLinkActionBar        *fyne.Container
+	roomLinkTray             *fyne.Container
+	roomLinkTrayToggle       *widget.Button
+	roomVoiceToggleCheck     *widget.Check
+	updatingRoomVoiceToggle  bool
+	updatingRoomVisibility   bool
+	hostHasRoomLinkInfo      bool
+	hostInRoomForVC          bool
+	roomLinkTrayExpanded     bool
+	roomLinkExpiredNotice    bool
+	currentLobbyRoomKey      string
+	currentRoomShareMode     string
+	roomShareOpMu            sync.Mutex
+	tempLinkTickerMu         sync.Mutex
+	tempLinkTickerStop       chan struct{}
+	voicePanel               *voicePanel
+	createProfileButton      *widget.Button
+	importProfileButton      *widget.Button
 
 	profileList       *widget.List
 	profileGrid       *fyne.Container
@@ -117,22 +126,35 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 	sortMode := profiles.NormalizeSortMode(fyne.CurrentApp().Preferences().StringWithFallback(prefLauncherSortMode, profiles.SortModeName))
 	sortDescending := fyne.CurrentApp().Preferences().BoolWithFallback(prefLauncherSortDescending, profiles.DefaultSortDescending(sortMode))
 	publicVisibilityLabel := lang.LocalizeKey("launcher.party.visibility.public", "Anyone")
-	privateVisibilityLabel := lang.LocalizeKey("launcher.party.visibility.private", "Invite Only")
+	inviteOnlyVisibilityLabel := lang.LocalizeKey("launcher.party.visibility.invite_only", "Invite Only")
+	closedVisibilityLabel := lang.LocalizeKey("launcher.party.visibility.closed", "Private")
+	defaultShareMode := core.RoomShareModePublic
+	if s != nil && s.Core != nil {
+		defaultShareMode = s.Core.DefaultRoomShareMode()
+	}
 	l = Launcher{
-		state:               s,
-		launchButton:        widget.NewButtonWithIcon(lang.LocalizeKey("launcher.launch", "Launch"), theme.MediaPlayIcon(), l.runLaunch),
-		shareRoomButton:     widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.create", "Create Join Link"), theme.MailForwardIcon(), func() { l.shareCurrentRoom(true) }),
-		copyRoomLinkButton:  widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.copy", "Copy Link"), theme.ContentCopyIcon(), l.copyRoomLinkToClipboard),
-		unpublishRoomButton: widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.unpublish", "Stop Sharing"), theme.MediaStopIcon(), l.unpublishCurrentRoom),
-		roomVisibilitySelector: widget.NewSelect([]string{publicVisibilityLabel, privateVisibilityLabel}, func(s string) {
-			public := s == publicVisibilityLabel
-			fyne.CurrentApp().Preferences().SetBool("public_party", public)
-			if l.roomLinkTray != nil && l.state != nil && l.state.Core != nil {
-				l.state.Core.SyncRoomShareVisibilityAsync()
-				l.state.Core.RefreshRichPresence()
+		state:                    s,
+		launchButton:             widget.NewButtonWithIcon(lang.LocalizeKey("launcher.launch", "Launch"), theme.MediaPlayIcon(), l.runLaunch),
+		shareRoomButton:          widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.create", "Create Join Link"), theme.MailForwardIcon(), func() { l.createOrRegenerateTempJoinLink(false) }),
+		copyRoomLinkButton:       widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.copy", "Copy Link"), theme.ContentCopyIcon(), l.copyRoomLinkToClipboard),
+		regenerateRoomLinkButton: widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.regenerate", "Regenerate"), theme.ViewRefreshIcon(), func() { l.createOrRegenerateTempJoinLink(true) }),
+		revokeRoomLinkButton:     widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.revoke", "Revoke"), theme.CancelIcon(), l.revokeCurrentTempJoinLink),
+		roomLinkStatusLabel:      widget.NewLabel(""),
+		roomVisibilitySelector: widget.NewSelect([]string{publicVisibilityLabel, inviteOnlyVisibilityLabel, closedVisibilityLabel}, func(selected string) {
+			if l.updatingRoomVisibility {
+				return
 			}
+			mode := core.RoomShareModePublic
+			switch selected {
+			case inviteOnlyVisibilityLabel:
+				mode = core.RoomShareModeInviteOnly
+			case closedVisibilityLabel:
+				mode = core.RoomShareModePrivate
+			}
+			l.onRoomVisibilitySelected(mode)
 		}),
 		roomLinkEntry:          widget.NewLabel(""),
+		currentRoomShareMode:   defaultShareMode,
 		createProfileButton:    widget.NewButtonWithIcon(lang.LocalizeKey("profile.create", "Create Profile"), theme.ContentAddIcon(), l.createProfile),
 		importProfileButton:    widget.NewButtonWithIcon(lang.LocalizeKey("profile.import", "Import"), theme.ContentPasteIcon(), l.showImportDialog),
 		sortMode:               sortMode,
@@ -148,19 +170,15 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 	l.createProfileButton.Importance = widget.HighImportance
 	l.shareRoomButton.Importance = widget.MediumImportance
 	l.shareRoomButton.Disable()
-	l.copyRoomLinkButton.Importance = widget.LowImportance
+	l.copyRoomLinkButton.Importance = widget.MediumImportance
 	l.copyRoomLinkButton.Disable()
-	l.unpublishRoomButton.Importance = widget.LowImportance
-	l.unpublishRoomButton.Disable()
+	l.regenerateRoomLinkButton.Importance = widget.LowImportance
+	l.regenerateRoomLinkButton.Disable()
+	l.revokeRoomLinkButton.Importance = widget.LowImportance
+	l.revokeRoomLinkButton.Disable()
 	l.roomLinkEntry.Selectable = true
 	l.roomLinkEntry.Wrapping = fyne.TextWrapOff
-	l.roomVisibilitySelector.SetSelectedIndex(func() int {
-		if fyne.CurrentApp().Preferences().BoolWithFallback("public_party", true) {
-			return 0
-		} else {
-			return 1
-		}
-	}())
+	l.setRoomVisibilitySelectorMode(defaultShareMode)
 
 	l.init()
 	if s != nil && s.Core != nil {
@@ -244,6 +262,7 @@ func (l *Launcher) init() {
 		})
 	}
 	l.state.OnGameExited = func(profileID uuid.UUID) {
+		l.stopTempLinkCountdown()
 		l.state.Core.InvalidateCachedRoomShareAsync()
 		l.notifyRoomShareStateChanged()
 		fyne.Do(func() {
@@ -264,15 +283,6 @@ func (l *Launcher) init() {
 		})
 	}
 	l.setupRoomLinkUI()
-	bind := binding.NewString()
-	bind.AddListener(binding.NewDataListener(func() {
-		l.copyRoomLinkButton.SetText(lang.LocalizeKey("launcher.join_link.copy", "Copy Link"))
-		if link, err := bind.Get(); err != nil || strings.TrimSpace(link) == "" {
-			l.copyRoomLinkButton.Disable()
-			return
-		}
-		l.copyRoomLinkButton.Enable()
-	}))
 	if l.canLaunchListener == nil {
 		l.canLaunchListener = binding.NewDataListener(l.checkLaunchState)
 		l.state.CanLaunch.AddListener(l.canLaunchListener)

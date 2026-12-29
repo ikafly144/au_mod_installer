@@ -23,7 +23,7 @@ const maxFriendsJSONBytes int64 = 16 * 1024
 
 // RouteOptions configures URL generation callbacks supplied by the host router.
 type RouteOptions struct {
-	BuildRoomJoinURL func(ctx *gin.Context, roomID string) string
+	BuildJoinTokenURL func(ctx *gin.Context, token string) string
 }
 
 func callerAccountID(ctx *gin.Context) (string, bool) {
@@ -104,11 +104,13 @@ func writeSSEPing(w io.Writer, rc *http.ResponseController, flusher http.Flusher
 func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *friends.Service, opts RouteOptions) {
 	requireJWT := authhttp.RequireJWTAuth(authSvc)
 
-	buildJoinURL := func(ctx *gin.Context, roomID string) string {
-		if opts.BuildRoomJoinURL == nil {
-			return ""
+	buildJoinURL := func(ctx *gin.Context) func(token string) string {
+		return func(token string) string {
+			if opts.BuildJoinTokenURL == nil || token == "" {
+				return ""
+			}
+			return opts.BuildJoinTokenURL(ctx, token)
 		}
-		return opts.BuildRoomJoinURL(ctx, roomID)
 	}
 
 	api.GET(rest.EndpointV3MeProfileGet.Route, requireJWT, func(ctx *gin.Context) {
@@ -377,7 +379,7 @@ func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *friends.
 		if !httputil.ReadJSONLimited(ctx, maxFriendsJSONBytes, &req) {
 			return
 		}
-		if err := svc.SendRoomInvite(ctx.Request.Context(), accountID, roomID, req.TargetAccountID, buildJoinURL(ctx, roomID), ctx.ClientIP()); err != nil {
+		if err := svc.SendRoomInvite(ctx.Request.Context(), accountID, roomID, req.TargetAccountID, buildJoinURL(ctx), ctx.ClientIP()); err != nil {
 			writeFriendsError(ctx, "send room invite", err)
 			return
 		}
@@ -390,7 +392,7 @@ func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *friends.
 			return
 		}
 		roomID := strings.TrimSpace(ctx.Param("room_id"))
-		res, err := svc.SendRoomJoinRequest(ctx.Request.Context(), accountID, roomID, buildJoinURL(ctx, roomID), ctx.ClientIP())
+		res, err := svc.SendRoomJoinRequest(ctx.Request.Context(), accountID, roomID, buildJoinURL(ctx), ctx.ClientIP())
 		if err != nil {
 			writeFriendsError(ctx, "send room join request", err)
 			return
@@ -409,7 +411,7 @@ func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *friends.
 		if !httputil.ReadJSONLimited(ctx, maxFriendsJSONBytes, &req) {
 			return
 		}
-		if err := svc.ReplyRoomJoinRequest(ctx.Request.Context(), accountID, roomID, requesterID, req.Approve, buildJoinURL(ctx, roomID)); err != nil {
+		if err := svc.ReplyRoomJoinRequest(ctx.Request.Context(), accountID, roomID, requesterID, req.Approve, buildJoinURL(ctx)); err != nil {
 			writeFriendsError(ctx, "reply room join request", err)
 			return
 		}

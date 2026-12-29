@@ -48,8 +48,8 @@ func setupFriendsHTTPTest(t *testing.T) (*gin.Engine, *auth.Service, *friends.Se
 	r := gin.New()
 	api := r.Group("/api/v3")
 	RegisterV3Routes(api, authSvc, friendsSvc, RouteOptions{
-		BuildRoomJoinURL: func(_ *gin.Context, roomID string) string {
-			return "https://example.com/api/v3/rooms/" + roomID + "/join"
+		BuildJoinTokenURL: func(_ *gin.Context, token string) string {
+			return "https://example.com/api/v3/join/" + token
 		},
 	})
 	return r, authSvc, friendsSvc, vk

@@ -33,6 +33,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"golang.org/x/sys/windows"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/core"
 	"github.com/ikafly144/au_mod_installer/v2/client/platform/autostart"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
@@ -40,19 +41,19 @@ import (
 )
 
 type Settings struct {
-	state                   *uicommon.State
-	BranchEntry             *widget.Entry
-	BranchHintLabel         *widget.Label
-	BranchStatusLabel       *widget.RichText
-	AutoSharingCheck        *widget.Check
-	TrayResidentCheck       *widget.Check
-	StartSilentCheck        *widget.Check
-	AutoStartCheck          *widget.Check
-	DisplayScaleSlider      *widget.Slider
-	DisplayScaleSelect      *widget.Select
-	ClearCacheButton        *widget.Button
-	DeleteAmongUsDataButton *widget.Button
-	CheckForUpdatesButton   *widget.Button
+	state                       *uicommon.State
+	BranchEntry                 *widget.Entry
+	BranchHintLabel             *widget.Label
+	BranchStatusLabel           *widget.RichText
+	DefaultRoomVisibilitySelect *widget.Select
+	TrayResidentCheck           *widget.Check
+	StartSilentCheck            *widget.Check
+	AutoStartCheck              *widget.Check
+	DisplayScaleSlider          *widget.Slider
+	DisplayScaleSelect          *widget.Select
+	ClearCacheButton            *widget.Button
+	DeleteAmongUsDataButton     *widget.Button
+	CheckForUpdatesButton       *widget.Button
 
 	epicAccountLabel *widget.Label
 	epicLoginButton  *widget.Button
@@ -155,10 +156,34 @@ func NewSettings(state *uicommon.State) *Settings {
 		branchStatusLabel.Hide()
 	}
 
-	autoSharingCheck := widget.NewCheck(lang.LocalizeKey("settings.auto_sharing_label", "Enable Room Auto Sharing"), func(checked bool) {
-		fyne.CurrentApp().Preferences().SetBool("auto_sharing", checked)
+	publicVisLabel := lang.LocalizeKey("launcher.party.visibility.public", "Anyone")
+	inviteOnlyVisLabel := lang.LocalizeKey("launcher.party.visibility.invite_only", "Invite Only")
+	closedVisLabel := lang.LocalizeKey("launcher.party.visibility.closed", "Private")
+	defaultRoomVisibilitySelect := widget.NewSelect([]string{publicVisLabel, inviteOnlyVisLabel, closedVisLabel}, func(selected string) {
+		if state == nil || state.Core == nil {
+			return
+		}
+		switch selected {
+		case publicVisLabel:
+			state.Core.SetDefaultRoomShareMode(core.RoomShareModePublic)
+		case inviteOnlyVisLabel:
+			state.Core.SetDefaultRoomShareMode(core.RoomShareModeInviteOnly)
+		case closedVisLabel:
+			state.Core.SetDefaultRoomShareMode(core.RoomShareModePrivate)
+		}
 	})
-	autoSharingCheck.Checked = fyne.CurrentApp().Preferences().BoolWithFallback("auto_sharing", true)
+	if state != nil && state.Core != nil {
+		switch state.Core.DefaultRoomShareMode() {
+		case core.RoomShareModeInviteOnly:
+			defaultRoomVisibilitySelect.SetSelectedIndex(1)
+		case core.RoomShareModePrivate:
+			defaultRoomVisibilitySelect.SetSelectedIndex(2)
+		default:
+			defaultRoomVisibilitySelect.SetSelectedIndex(0)
+		}
+	} else {
+		defaultRoomVisibilitySelect.SetSelectedIndex(0)
+	}
 
 	trayResidentCheck := widget.NewCheck(lang.LocalizeKey("settings.tray_resident_label", "Stay in System Tray"), func(checked bool) {
 		fyne.CurrentApp().Preferences().SetBool("tray_resident", checked)
@@ -203,21 +228,21 @@ func NewSettings(state *uicommon.State) *Settings {
 	displayScaleSlider.SetValue(float64(clampDisplayScale(currentScale)))
 
 	s := &Settings{
-		state:                 state,
-		BranchEntry:           branchEntry,
-		BranchHintLabel:       branchHintLabel,
-		BranchStatusLabel:     branchStatusLabel,
-		AutoSharingCheck:      autoSharingCheck,
-		TrayResidentCheck:     trayResidentCheck,
-		StartSilentCheck:      startSilentCheck,
-		AutoStartCheck:        autoStartCheck,
-		DisplayScaleSlider:    displayScaleSlider,
-		DisplayScaleSelect:    displayScaleSelect,
-		epicAccountLabel:      widget.NewLabel(""),
-		discordAccountLabel:   widget.NewLabel(""),
-		modOfUsAccountIDLabel: widget.NewLabel(""),
-		displayScaleValues:    displayScaleValues,
-		currentDisplayScale:   clampDisplayScale(currentScale),
+		state:                       state,
+		BranchEntry:                 branchEntry,
+		BranchHintLabel:             branchHintLabel,
+		BranchStatusLabel:           branchStatusLabel,
+		DefaultRoomVisibilitySelect: defaultRoomVisibilitySelect,
+		TrayResidentCheck:           trayResidentCheck,
+		StartSilentCheck:            startSilentCheck,
+		AutoStartCheck:              autoStartCheck,
+		DisplayScaleSlider:          displayScaleSlider,
+		DisplayScaleSelect:          displayScaleSelect,
+		epicAccountLabel:            widget.NewLabel(""),
+		discordAccountLabel:         widget.NewLabel(""),
+		modOfUsAccountIDLabel:       widget.NewLabel(""),
+		displayScaleValues:          displayScaleValues,
+		currentDisplayScale:         clampDisplayScale(currentScale),
 	}
 	s.epicAccountLabel.Wrapping = fyne.TextWrapWord
 	s.discordAccountLabel.Wrapping = fyne.TextWrapWord
@@ -480,11 +505,15 @@ func (s *Settings) Content() (fyne.CanvasObject, error) {
 			),
 		),
 		widget.NewCard(
-			lang.LocalizeKey("settings.auto_sharing", "Auto Sharing"),
+			lang.LocalizeKey("settings.room_visibility", "Default Room Visibility"),
 			"",
 			container.NewVBox(
-				newWrappedCheckFor(s.AutoSharingCheck, lang.LocalizeKey("settings.auto_sharing_label", "Enable Room Auto Sharing"), basicRefresh.Request),
-				newHintLabel(lang.LocalizeKey("settings.auto_sharing_hint", "Automatically generate and update join link when joining a room.")),
+				settingsEntryWithRefresh(
+					lang.LocalizeKey("settings.room_visibility_label", "Default Visibility"),
+					s.DefaultRoomVisibilitySelect,
+					basicRefresh.Request,
+				),
+				newHintLabel(lang.LocalizeKey("settings.room_visibility_hint", "Default friend and Discord visibility when hosting a room. External temporary join links are created manually from the launcher.")),
 			),
 		),
 		widget.NewCard(

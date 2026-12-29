@@ -189,7 +189,7 @@ func (c *clientImpl) UpdateRoomVoice(ctx context.Context, roomID string, req res
 	return &rs, nil
 }
 
-func (c *clientImpl) PutRoomShare(ctx context.Context, roomID string, aupack []byte, visibility string, room *rest.RoomInfo) (*rest.RoomShareResponse, error) {
+func (c *clientImpl) PutRoomShare(ctx context.Context, roomID string, aupack []byte, visibility string, friendsOpen bool, room *rest.RoomInfo) (*rest.RoomShareResponse, error) {
 	if c.auth == nil {
 		return nil, ErrRoomVoiceUnauthorized
 	}
@@ -207,6 +207,9 @@ func (c *clientImpl) PutRoomShare(ctx context.Context, roomID string, aupack []b
 		if err := writer.WriteField("visibility", visibility); err != nil {
 			return nil, err
 		}
+	}
+	if err := writer.WriteField("friends_open", fmt.Sprint(friendsOpen)); err != nil {
+		return nil, err
 	}
 	if room != nil {
 		fields := [][2]string{
@@ -256,13 +259,49 @@ func (c *clientImpl) DeleteRoomShare(ctx context.Context, roomID string) error {
 	return nil
 }
 
-func (c *clientImpl) GetRoomJoinDownload(ctx context.Context, roomID string) (*rest.RoomJoinDownloadResponse, error) {
+func (c *clientImpl) CreateRoomJoinLink(ctx context.Context, roomID string) (*rest.RoomJoinLinkResponse, error) {
+	if c.auth == nil {
+		return nil, ErrRoomVoiceUnauthorized
+	}
+	reqCtx, cancel := c.roomRequestContext(ctx)
+	defer cancel()
+	var rs rest.RoomJoinLinkResponse
+	if err := c.doAuthenticated(reqCtx, c.HTTPClient, rest.EndpointV3RoomJoinLinkCreate.Compile(nil, roomID), nil, nil, &rs); err != nil {
+		return nil, mapRoomError(err, false)
+	}
+	return &rs, nil
+}
+
+func (c *clientImpl) RevokeRoomJoinLink(ctx context.Context, roomID string) error {
+	if c.auth == nil {
+		return ErrRoomVoiceUnauthorized
+	}
+	reqCtx, cancel := c.roomRequestContext(ctx)
+	defer cancel()
+	if err := c.doAuthenticated(reqCtx, c.HTTPClient, rest.EndpointV3RoomJoinLinkDelete.Compile(nil, roomID), nil, nil, nil); err != nil {
+		return mapRoomError(err, false)
+	}
+	return nil
+}
+
+func (c *clientImpl) GetRoomJoinDownload(ctx context.Context, joinToken string) (*rest.RoomJoinDownloadResponse, error) {
 	reqCtx, cancel := c.roomRequestContext(ctx)
 	defer cancel()
 	values := make(url.Values)
 	values.Set("download", "1")
 	var rs rest.RoomJoinDownloadResponse
-	if err := c.doWithContext(reqCtx, rest.EndpointV3RoomJoinLink.Compile(values, roomID), nil, &rs, 1); err != nil {
+	if err := c.doWithContext(reqCtx, rest.EndpointV3JoinByToken.Compile(values, joinToken), nil, &rs, 1); err != nil {
+		var statusErr *HTTPStatusError
+		if errors.As(err, &statusErr) {
+			switch statusErr.StatusCode {
+			case http.StatusNotFound:
+				return nil, fmt.Errorf("%w: %w", ErrJoinLinkNotFound, err)
+			case http.StatusGone:
+				if statusErr.Code != rest.ErrorCodeAPIVersionDeprecated {
+					return nil, fmt.Errorf("%w: %w", ErrJoinLinkExpired, err)
+				}
+			}
+		}
 		return nil, mapRoomError(err, false)
 	}
 	return &rs, nil
