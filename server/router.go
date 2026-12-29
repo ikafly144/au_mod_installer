@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -39,11 +41,78 @@ type RouterDeps struct {
 	Flags       *flags.Service
 }
 
+func normalizePathPrefix(raw string) string {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	return "/" + trimmed
+}
+
+func parseTrustedProxyPrefixes(raw []string) []netip.Prefix {
+	if len(raw) == 0 {
+		return nil
+	}
+	prefixes := make([]netip.Prefix, 0, len(raw))
+	for _, entry := range raw {
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			prefixes = append(prefixes, p)
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			addr = addr.Unmap()
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return prefixes
+}
+
+func isTrustedRemoteAddr(remoteAddr string, trusted []netip.Prefix) bool {
+	if len(trusted) == 0 {
+		return false
+	}
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range trusted {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripUntrustedForwardedPrefix removes X-Forwarded-Prefix before Gin's
+// RedirectTrailingSlash runs so untrusted clients cannot inject a redirect prefix.
+func stripUntrustedForwardedPrefix(next http.Handler, trustedProxies []string) http.Handler {
+	trusted := parseTrustedProxyPrefixes(trustedProxies)
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("X-Forwarded-Prefix") != "" && !isTrustedRemoteAddr(req.RemoteAddr, trusted) {
+			r2 := req.Clone(req.Context())
+			r2.Header.Del("X-Forwarded-Prefix")
+			next.ServeHTTP(w, r2)
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
 func newRouter(deps RouterDeps, cfg RouterConfig) (http.Handler, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 
+	prefix := normalizePathPrefix(cfg.PathPrefix)
 	r := gin.Default()
 	var proxyList []string
 	if len(cfg.TrustedProxies) > 0 {
@@ -89,7 +158,15 @@ func newRouter(deps RouterDeps, cfg RouterConfig) (http.Handler, error) {
 	}
 	if len(deprecatedMounts) > 0 {
 		r.Use(func(ctx *gin.Context) {
-			trimmed := strings.TrimPrefix(ctx.Request.URL.Path, "/")
+			reqPath := ctx.Request.URL.Path
+			if prefix != "" {
+				if reqPath != prefix && !strings.HasPrefix(reqPath, prefix+"/") {
+					ctx.Next()
+					return
+				}
+				reqPath = strings.TrimPrefix(reqPath, prefix)
+			}
+			trimmed := strings.TrimPrefix(reqPath, "/")
 			seg, restPath, hasSlash := strings.Cut(trimmed, "/")
 			dep, ok := deprecatedMounts[seg]
 			if !ok {
@@ -124,8 +201,9 @@ func newRouter(deps RouterDeps, cfg RouterConfig) (http.Handler, error) {
 		})
 	}
 
+	base := r.Group(prefix)
 	// Version-independent instance health check under PATH_PREFIX (e.g. /api/health).
-	r.GET(rest.EndpointHealth.Route, func(ctx *gin.Context) {
+	base.GET(rest.EndpointHealth.Route, func(ctx *gin.Context) {
 		ctx.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
@@ -134,14 +212,10 @@ func newRouter(deps RouterDeps, cfg RouterConfig) (http.Handler, error) {
 		if m.Target == APISchemaTargetDeprecated {
 			continue
 		}
-		mountSchemaRoutes(r, deps, versionInfoHandler, cfg.PathPrefix, m, trustProxyHeaders)
+		mountSchemaRoutes(base, deps, versionInfoHandler, prefix, m, trustProxyHeaders)
 	}
 
-	prefix := strings.TrimRight(strings.TrimSpace(cfg.PathPrefix), "/")
-	if prefix != "" && prefix != "/" {
-		return http.StripPrefix(prefix, r.Handler()), nil
-	}
-	return r.Handler(), nil
+	return stripUntrustedForwardedPrefix(r.Handler(), proxyList), nil
 }
 
 func newInternalRouter(readyCheck func(ctx *gin.Context) error) http.Handler {
@@ -163,7 +237,7 @@ func newInternalRouter(readyCheck func(ctx *gin.Context) error) http.Handler {
 	return r.Handler()
 }
 
-func mountSchemaRoutes(r *gin.Engine, deps RouterDeps, versionInfoHandler gin.HandlerFunc, pathPrefix string, mount APISchemaMount, trustProxyHeaders bool) {
+func mountSchemaRoutes(r gin.IRouter, deps RouterDeps, versionInfoHandler gin.HandlerFunc, pathPrefix string, mount APISchemaMount, trustProxyHeaders bool) {
 	mountBasePath := "/" + mount.MountPath
 	resolvedVer := mount.ResolvedVersion()
 

@@ -215,3 +215,43 @@ func TestAdminRouter_IsolationRBACAndAudit(t *testing.T) {
 	require.NoError(t, json.Unmarshal(auditRec.Body.Bytes(), &auditResp))
 	assert.GreaterOrEqual(t, len(auditResp.Entries), 4)
 }
+
+func TestAdminRouter_PathPrefixTrailingSlashRedirect(t *testing.T) {
+	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte{0x12}, 32), 20*time.Minute)
+	require.NoError(t, err)
+	authSvc, err := auth.NewService(auth.ServiceOptions{
+		Store:  auth.NewMemoryStore(),
+		Tokens: tokens,
+	})
+	require.NoError(t, err)
+
+	handler := newAdminRouter(AdminRouterDeps{
+		Auth:    authSvc,
+		Catalog: catalog.NewService(catalog.NewMemoryRepository()),
+	}, AdminRouterConfig{PathPrefix: "/api"})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/admin/mods/", nil))
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/api/v2/admin/mods", rec.Header().Get("Location"))
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/health/", nil))
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/api/health", rec.Header().Get("Location"))
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/admin/mods", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api2/health", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v2/admin/mods/", nil)
+	req.Header.Set("X-Forwarded-Prefix", "/evil")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/api/v2/admin/mods", rec.Header().Get("Location"))
+}

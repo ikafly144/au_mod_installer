@@ -149,7 +149,11 @@ func main() {
 
 	if len(rule.Files) == 0 {
 		for _, asset := range release.Assets {
-			out.Files = append(out.Files, fmt.Sprintf("url=%s", asset.GetBrowserDownloadURL()))
+			entry := fmt.Sprintf("url=%s", asset.GetBrowserDownloadURL())
+			if name := asset.GetName(); name != "" && !strings.ContainsAny(name, ";/\\\r\n") {
+				entry += fmt.Sprintf(";filename=%s", name)
+			}
+			out.Files = append(out.Files, entry)
 		}
 	} else {
 		for _, fRule := range rule.Files {
@@ -164,14 +168,19 @@ func main() {
 					continue
 				}
 				matchedUrl := ""
+				matchedName := ""
 				for _, asset := range release.Assets {
 					if re.MatchString(asset.GetName()) {
 						matchedUrl = asset.GetBrowserDownloadURL()
+						matchedName = asset.GetName()
 						break
 					}
 				}
 				if matchedUrl != "" {
 					fileStr = fmt.Sprintf("url=%s", matchedUrl)
+					if matchedName != "" && !strings.ContainsAny(matchedName, ";/\\\r\n") {
+						fileStr += fmt.Sprintf(";filename=%s", matchedName)
+					}
 				} else {
 					fmt.Fprintf(os.Stderr, "No asset found matching regex '%s'\n", fRule.Artifact)
 					continue

@@ -1648,3 +1648,105 @@ func TestRouter_LatestAliasResolvesToV3(t *testing.T) {
 	handler.ServeHTTP(v2Rec, httptest.NewRequest(http.MethodPost, "/api/v2/auth/discord/provisional-token", nil))
 	assert.Equal(t, http.StatusNotFound, v2Rec.Code)
 }
+
+func TestRouter_PathPrefixTrailingSlashRedirectAndBoundary(t *testing.T) {
+	tokenMgr, err := auth.NewTokenManager(bytes.Repeat([]byte{0x51}, 32), 20*time.Minute)
+	require.NoError(t, err)
+	authSvc, err := auth.NewService(auth.ServiceOptions{
+		Store:      auth.NewMemoryStore(),
+		Tokens:     tokenMgr,
+		IPHashSalt: "test-salt",
+	})
+	require.NoError(t, err)
+	legacyRooms := roomlegacy.NewService()
+	defer legacyRooms.Close()
+
+	mounts, err := ParseAPISchemas("v1:deprecated,v2,v3")
+	require.NoError(t, err)
+
+	newHandler := func(pathPrefix string, trustedProxies []string) http.Handler {
+		t.Helper()
+		h, rErr := newRouter(RouterDeps{
+			Catalog:     catalog.NewService(catalog.NewMemoryRepository()),
+			Rooms:       legacyRooms,
+			VersionInfo: staticVersionInfoProvider{},
+			Auth:        authSvc,
+		}, RouterConfig{
+			PathPrefix:     pathPrefix,
+			Mounts:         mounts,
+			TrustedProxies: trustedProxies,
+		})
+		require.NoError(t, rErr)
+		return h
+	}
+
+	handler := newHandler("/api", nil)
+
+	// Trailing slash redirects must preserve PathPrefix and query string.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/mods/?limit=10", nil))
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/api/v2/mods?limit=10", rec.Header().Get("Location"))
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v2/auth/anonymous/", nil))
+	assert.Equal(t, http.StatusTemporaryRedirect, rec.Code)
+	assert.Equal(t, "/api/v2/auth/anonymous", rec.Header().Get("Location"))
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/health/", nil))
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/api/health", rec.Header().Get("Location"))
+
+	// Requests without or with partial PathPrefix must not match.
+	for _, p := range []string{"/health", "/api2/health", "/v1/health", "/api2/v1/health"} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, p)
+	}
+
+	// Deprecated mounts still honor PathPrefix boundaries.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	assert.Equal(t, http.StatusGone, rec.Code)
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/version_info", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Untrusted X-Forwarded-Prefix must be stripped when TRUSTED_PROXIES is empty.
+	req := httptest.NewRequest(http.MethodGet, "/api/v2/mods/", nil)
+	req.Header.Set("X-Forwarded-Prefix", "/evil")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/api/v2/mods", rec.Header().Get("Location"))
+
+	// With TRUSTED_PROXIES configured, only trusted remote IPs may supply X-Forwarded-Prefix.
+	trustedHandler := newHandler("/api", []string{"10.0.0.0/8"})
+
+	untrustedReq := httptest.NewRequest(http.MethodGet, "/api/v2/mods/", nil)
+	untrustedReq.RemoteAddr = "203.0.113.5:12345"
+	untrustedReq.Header.Set("X-Forwarded-Prefix", "/evil")
+	rec = httptest.NewRecorder()
+	trustedHandler.ServeHTTP(rec, untrustedReq)
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/api/v2/mods", rec.Header().Get("Location"))
+
+	trustedReq := httptest.NewRequest(http.MethodGet, "/api/v2/mods/", nil)
+	trustedReq.RemoteAddr = "10.1.2.3:12345"
+	trustedReq.Header.Set("X-Forwarded-Prefix", "/proxy")
+	rec = httptest.NewRecorder()
+	trustedHandler.ServeHTTP(rec, trustedReq)
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/proxy/api/v2/mods", rec.Header().Get("Location"))
+
+	// Empty and "/" PathPrefix still redirect cleanly without leading double slashes.
+	for _, pfx := range []string{"", "/"} {
+		rootHandler := newHandler(pfx, nil)
+		rec = httptest.NewRecorder()
+		rootHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/mods/", nil))
+		assert.Equal(t, http.StatusMovedPermanently, rec.Code, "prefix=%q", pfx)
+		assert.Equal(t, "/v2/mods", rec.Header().Get("Location"), "prefix=%q", pfx)
+	}
+}
