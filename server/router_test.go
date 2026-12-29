@@ -1749,4 +1749,40 @@ func TestRouter_PathPrefixTrailingSlashRedirectAndBoundary(t *testing.T) {
 		assert.Equal(t, http.StatusMovedPermanently, rec.Code, "prefix=%q", pfx)
 		assert.Equal(t, "/v2/mods", rec.Header().Get("Location"), "prefix=%q", pfx)
 	}
+
+	// IPv4-mapped IPv6 CIDR in TRUSTED_PROXIES matches normalized IPv4 client address.
+	mappedHandler := newHandler("/api", []string{"::ffff:10.0.0.0/104"})
+	mappedReq := httptest.NewRequest(http.MethodGet, "/api/v2/mods/", nil)
+	mappedReq.RemoteAddr = "10.1.2.3:12345"
+	mappedReq.Header.Set("X-Forwarded-Prefix", "/proxy")
+	rec = httptest.NewRecorder()
+	mappedHandler.ServeHTTP(rec, mappedReq)
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/proxy/api/v2/mods", rec.Header().Get("Location"))
+
+	// Non-canonical prefixes match Gin's normalized registration path and deprecated boundaries.
+	for _, pfx := range []string{"/api//x", "/api/./x"} {
+		normHandler := newHandler(pfx, nil)
+		rec = httptest.NewRecorder()
+		normHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/x/v1/health", nil))
+		assert.Equal(t, http.StatusGone, rec.Code, "prefix=%q", pfx)
+		rec = httptest.NewRecorder()
+		normHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/x/v2/mods/", nil))
+		assert.Equal(t, http.StatusMovedPermanently, rec.Code, "prefix=%q", pfx)
+		assert.Equal(t, "/api/x/v2/mods", rec.Header().Get("Location"), "prefix=%q", pfx)
+	}
+
+	// Gin route metacharacters are rejected in PATH_PREFIX.
+	for _, badPfx := range []string{"/api/:tenant", "/api/*rest"} {
+		_, rErr := newRouter(RouterDeps{
+			Catalog:     catalog.NewService(catalog.NewMemoryRepository()),
+			Rooms:       legacyRooms,
+			VersionInfo: staticVersionInfoProvider{},
+			Auth:        authSvc,
+		}, RouterConfig{
+			PathPrefix: badPfx,
+			Mounts:     mounts,
+		})
+		assert.Error(t, rErr, "prefix=%q", badPfx)
+	}
 }

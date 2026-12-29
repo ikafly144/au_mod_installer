@@ -139,17 +139,19 @@ func TestExternalFileVerifier_DownloadHashRedirectAndSize(t *testing.T) {
 			http.Redirect(w, r, "https://github.com/redirect-loop", http.StatusFound)
 		case "/redirect-ok":
 			http.Redirect(w, r, "https://objects.githubusercontent.com/mod.zip", http.StatusFound)
-		case "/releases/download/v1.0.0/ExtremeRoles.dll":
+		case "/releases/download/v1.0.0/asset-from-url.bin":
 			http.Redirect(w, r, "https://release-assets.githubusercontent.com/0aa4affd-b611-4db9-8341-52eb92931368?sp=r", http.StatusFound)
 		case "/releases/download/v1.0.0/NoHeader.dll":
 			http.Redirect(w, r, "https://release-assets.githubusercontent.com/11111111-2222-3333-4444-555555555555", http.StatusFound)
 		case "/releases/download/v1.0.0/UnsafeHeader.dll":
 			http.Redirect(w, r, "https://release-assets.githubusercontent.com/22222222-3333-4444-5555-666666666666", http.StatusFound)
+		case "/releases/download/v1.0.0/33333333-4444-5555-6666-777777777777":
+			http.Redirect(w, r, "https://release-assets.githubusercontent.com/44444444-5555-6666-7777-888888888888", http.StatusFound)
 		case "/0aa4affd-b611-4db9-8341-52eb92931368":
 			w.Header().Set("Content-Disposition", `attachment; filename="ExtremeRoles.dll"`)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(payload)
-		case "/11111111-2222-3333-4444-555555555555":
+		case "/11111111-2222-3333-4444-555555555555", "/44444444-5555-6666-7777-888888888888":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(payload)
 		case "/22222222-3333-4444-5555-666666666666":
@@ -206,8 +208,8 @@ func TestExternalFileVerifier_DownloadHashRedirectAndSize(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "My Mod.zip", vf.Filename)
 
-	// GitHub-style UUID redirect prefers Content-Disposition filename.
-	vf, err = v.VerifyExternalFile(context.Background(), "https://github.com/releases/download/v1.0.0/ExtremeRoles.dll", wantHash)
+	// GitHub-style UUID redirect prefers Content-Disposition filename over original URL basename.
+	vf, err = v.VerifyExternalFile(context.Background(), "https://github.com/releases/download/v1.0.0/asset-from-url.bin", wantHash)
 	require.NoError(t, err)
 	assert.Equal(t, "ExtremeRoles.dll", vf.Filename)
 
@@ -220,4 +222,9 @@ func TestExternalFileVerifier_DownloadHashRedirectAndSize(t *testing.T) {
 	vf, err = v.VerifyExternalFile(context.Background(), "https://github.com/releases/download/v1.0.0/UnsafeHeader.dll", wantHash)
 	require.NoError(t, err)
 	assert.Equal(t, "UnsafeHeader.dll", vf.Filename)
+
+	// Both original and final URLs being UUIDs without a safe header fall back to downloaded_file.
+	vf, err = v.VerifyExternalFile(context.Background(), "https://github.com/releases/download/v1.0.0/33333333-4444-5555-6666-777777777777", wantHash)
+	require.NoError(t, err)
+	assert.Equal(t, "downloaded_file", vf.Filename)
 }

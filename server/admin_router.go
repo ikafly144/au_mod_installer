@@ -44,6 +44,9 @@ func newAdminRouter(deps AdminRouterDeps, cfg AdminRouterConfig) http.Handler {
 		slog.Warn("Failed to configure trusted proxies on admin router", "error", err)
 	}
 
+	if err := validatePathPrefix(cfg.PathPrefix); err != nil {
+		panic(err)
+	}
 	prefix := normalizePathPrefix(cfg.PathPrefix)
 	base := r.Group(prefix)
 	base.GET(rest.EndpointHealth.Route, func(ctx *gin.Context) {

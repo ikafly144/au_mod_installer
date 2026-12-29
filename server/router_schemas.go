@@ -133,6 +133,9 @@ func ParseAPISchemas(spec string) ([]APISchemaMount, error) {
 }
 
 func (cfg RouterConfig) Validate() error {
+	if err := validatePathPrefix(cfg.PathPrefix); err != nil {
+		return err
+	}
 	if len(cfg.Mounts) == 0 {
 		return fmt.Errorf("at least one API schema mount is required")
 	}

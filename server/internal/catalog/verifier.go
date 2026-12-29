@@ -384,9 +384,6 @@ func resolveVerifiedFilename(contentDisposition string, originalURL, finalURL *u
 	if origName := filenameFromURL(originalURL); origName != "" && !isUUIDString(origName) {
 		return origName
 	}
-	if finalName != "" {
-		return finalName
-	}
 	return "downloaded_file"
 }
 

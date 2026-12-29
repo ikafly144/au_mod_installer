@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"strings"
 	"sync/atomic"
 
@@ -42,11 +43,19 @@ type RouterDeps struct {
 }
 
 func normalizePathPrefix(raw string) string {
-	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
+	cleaned := path.Clean("/" + strings.TrimSpace(raw))
+	if cleaned == "/" || cleaned == "." {
 		return ""
 	}
-	return "/" + trimmed
+	return cleaned
+}
+
+func validatePathPrefix(raw string) error {
+	prefix := normalizePathPrefix(raw)
+	if strings.ContainsAny(prefix, ":*") {
+		return fmt.Errorf("invalid path prefix %q: ':' and '*' are not allowed", raw)
+	}
+	return nil
 }
 
 func parseTrustedProxyPrefixes(raw []string) []netip.Prefix {
@@ -60,6 +69,9 @@ func parseTrustedProxyPrefixes(raw []string) []netip.Prefix {
 			continue
 		}
 		if p, err := netip.ParsePrefix(s); err == nil {
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
 			prefixes = append(prefixes, p)
 			continue
 		}
