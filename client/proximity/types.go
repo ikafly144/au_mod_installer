@@ -193,6 +193,10 @@ type ViewState struct {
 	RateLimited             bool
 	RateLimitUntil          time.Time
 	LastError               string
+	LobbyStatus             string
+	LobbyErrorCode          string
+	LobbyErrorPermanent     bool
+	LobbyRetryAfter         time.Time
 	CommsSabotaged          bool
 	ActiveConfig            RoomConfig
 	Participants            []ParticipantView

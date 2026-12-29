@@ -2,6 +2,7 @@ package proximity
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"strings"
 	"time"
@@ -103,20 +104,27 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 					rollbackLeave = c.activeLobbyID != 0
 				}
 				rollbackNotify = true
-			} else if !c.pendingHostVCRequestedAt.IsZero() && now.Sub(c.pendingHostVCRequestedAt) >= roomVCHandoverTimeout {
-				prevEnabled := c.roomVCEnabled
-				c.roomVCEnabled = c.roomSessionServerEnabled
-				c.pendingHostVCIntent = nil
-				c.pendingHostVCRequestedAt = time.Time{}
-				if !c.roomSessionAuthorizedHost || c.lastError == "" {
-					c.lastError = ErrRoomVoiceForbidden.Error()
+			} else {
+				waitingForCreate := isHost && c.roomSessionAuthorizedHost && *c.pendingHostVCIntent && c.roomLobbyStatus == "creating"
+				handoverStart := c.pendingHostVCRequestedAt
+				if isHost && c.roomSessionAuthorizedHost && *c.pendingHostVCIntent && !c.roomVCSyncNextAttemptAt.IsZero() && c.roomVCSyncNextAttemptAt.After(handoverStart) {
+					handoverStart = c.roomVCSyncNextAttemptAt
 				}
-				c.lastRoomVCSyncErr = true
-				if prevEnabled && !c.roomVCEnabled {
-					c.userOptedIn = false
-					rollbackLeave = c.activeLobbyID != 0
+				if !waitingForCreate && !handoverStart.IsZero() && now.Sub(handoverStart) >= roomVCHandoverTimeout {
+					prevEnabled := c.roomVCEnabled
+					c.roomVCEnabled = c.roomSessionServerEnabled
+					c.pendingHostVCIntent = nil
+					c.pendingHostVCRequestedAt = time.Time{}
+					if !c.roomSessionAuthorizedHost || c.lastError == "" {
+						c.lastError = ErrRoomVoiceForbidden.Error()
+					}
+					c.lastRoomVCSyncErr = true
+					if prevEnabled && !c.roomVCEnabled {
+						c.userOptedIn = false
+						rollbackLeave = c.activeLobbyID != 0
+					}
+					rollbackNotify = true
 				}
-				rollbackNotify = true
 			}
 		}
 
@@ -153,8 +161,11 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 					needHeartbeat = true
 				}
 				if c.pendingHostVCIntent != nil && isHost && c.roomSessionAuthorizedHost && !c.roomVCSyncInFlight {
-					if force || c.lastRoomVCSyncAttemptAt.IsZero() || now.Sub(c.lastRoomVCSyncAttemptAt) >= roomVCSyncRetryInterval {
-						v := *c.pendingHostVCIntent
+					wantEnable := *c.pendingHostVCIntent
+					blockedByCreating := wantEnable && c.roomLobbyStatus == "creating"
+					backoffElapsed := !wantEnable || c.roomVCSyncNextAttemptAt.IsZero() || !now.Before(c.roomVCSyncNextAttemptAt)
+					if !blockedByCreating && backoffElapsed && (force || c.lastRoomVCSyncAttemptAt.IsZero() || now.Sub(c.lastRoomVCSyncAttemptAt) >= roomVCSyncRetryInterval) {
+						v := wantEnable
 						voiceUpdateEnabled = &v
 						voiceUpdateIntentGen = c.pendingHostVCGen
 						if v {
@@ -272,19 +283,28 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 			return
 		}
 		if _, snapOK := c.lobby.GetProximityLobbySnapshot(serverLobbyID); !snapOK {
-			var timedOut bool
+			var notifyErr bool
+			localUID, hasLocalUID := c.lobby.CurrentUserID()
 			c.mu.Lock()
-			if c.lobbyWaitStartedAt.IsZero() {
+			serverSelfUID := c.roomSelfDiscordUserID
+			if hasLocalUID && localUID != 0 && serverSelfUID != 0 && localUID != serverSelfUID {
+				mismatchMsg := fmt.Sprintf("Discord account mismatch (local=%d, server=%d); please re-link Discord in Settings", localUID, serverSelfUID)
+				if c.lastError != mismatchMsg {
+					c.lastError = mismatchMsg
+					c.lastRoomVCSyncErr = false
+					notifyErr = true
+				}
+			} else if c.lobbyWaitStartedAt.IsZero() {
 				c.lobbyWaitStartedAt = now
 			} else if now.Sub(c.lobbyWaitStartedAt) >= joiningTimeout {
 				c.lastError = "waiting for Discord voice lobby timed out"
 				c.lastRoomVCSyncErr = false
 				c.roomSessionLastHeartbeatAt = time.Time{}
 				c.lobbyWaitStartedAt = now
-				timedOut = true
+				notifyErr = true
 			}
 			c.mu.Unlock()
-			if timedOut {
+			if notifyErr {
 				c.notifyUI(true)
 			}
 			return

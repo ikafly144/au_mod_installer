@@ -138,12 +138,19 @@ func TestHTTPClient_LobbyLifecycle(t *testing.T) {
 		assert.Equal(t, "Bot bot-secret", r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/lobbies":
-			var req CreateOrUpdateLobbyRequest
+		case r.Method == http.MethodPost && r.URL.Path == "/lobbies":
+			var raw map[string]any
+			require.NoError(t, json.UnmarshalRead(r.Body, &raw))
+			_, hasSecret := raw["secret"]
+			assert.False(t, hasSecret, "POST /lobbies must not send secret")
+			assert.Equal(t, float64(600), raw["idle_timeout_seconds"])
+			_, _ = w.Write([]byte(`{"id":"555000111","members":[{"id":"1001"}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/lobbies/555000111":
+			var req UpdateLobbyRequest
 			require.NoError(t, json.UnmarshalRead(r.Body, &req))
-			assert.Equal(t, "room-secret", req.Secret)
+			assert.Equal(t, "Lobby", req.Metadata["phase"])
 			assert.Equal(t, 600, req.IdleTimeoutSeconds)
-			_, _ = w.Write([]byte(`{"id":"555000111","secret":"room-secret","members":[{"id":"1001"}]}`))
+			_, _ = w.Write([]byte(`{"id":"555000111","metadata":{"phase":"Lobby"}}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/lobbies/555000111/members/1002":
 			_, _ = w.Write([]byte(`{"id":"1002","flags":1}`))
 		case r.Method == http.MethodDelete && r.URL.Path == "/lobbies/555000111/members/1002":
@@ -162,13 +169,19 @@ func TestHTTPClient_LobbyLifecycle(t *testing.T) {
 		BaseURL:  srv.URL,
 	})
 
-	lobby, err := client.CreateOrUpdateLobby(context.Background(), CreateOrUpdateLobbyRequest{
-		Secret:             "room-secret",
+	lobby, err := client.CreateLobby(context.Background(), CreateLobbyRequest{
 		Members:            []LobbyMember{{ID: "1001"}},
 		IdleTimeoutSeconds: 600,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "555000111", lobby.ID)
+
+	updated, err := client.UpdateLobby(context.Background(), lobby.ID, UpdateLobbyRequest{
+		Metadata:           map[string]string{"phase": "Lobby"},
+		IdleTimeoutSeconds: 600,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Lobby", updated.Metadata["phase"])
 
 	member, err := client.AddLobbyMember(context.Background(), lobby.ID, "1002", map[string]string{"role": "guest"}, 1)
 	require.NoError(t, err)

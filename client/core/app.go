@@ -756,39 +756,63 @@ func parseUint64OrZero(raw string) uint64 {
 	return v
 }
 
-func roomVoiceStateFromView(view commonrest.RoomView, isAuthorizedHost bool) proximity.RoomVoiceState {
+func roomVoiceStateFromView(view commonrest.RoomView, isAuthorizedHost bool, selfAccountID string) proximity.RoomVoiceState {
 	members := make([]proximity.RoomVoiceMember, 0, len(view.Members))
+	selfVoiceStatus := ""
+	var selfDiscordUserID uint64
 	for _, m := range view.Members {
+		uid := parseUint64OrZero(m.DiscordUserID)
+		if selfAccountID != "" && m.AccountID == selfAccountID {
+			selfVoiceStatus = m.VoiceStatus
+			selfDiscordUserID = uid
+		}
 		members = append(members, proximity.RoomVoiceMember{
 			AccountID:     m.AccountID,
-			DiscordUserID: parseUint64OrZero(m.DiscordUserID),
+			DiscordUserID: uid,
 			ClientID:      m.ClientID,
 			Role:          m.Role,
-			InVoice:       m.InVoice,
+			VoiceStatus:   m.VoiceStatus,
+			VoiceError:    m.VoiceError,
 		})
 	}
-	return proximity.RoomVoiceState{
-		RoomID:           view.RoomID,
-		RoomKey:          view.RoomKey,
-		State:            view.State,
-		Enabled:          view.Voice.Enabled,
-		Entitled:         view.Voice.Entitled,
-		DiscordLobbyID:   parseUint64OrZero(view.Voice.DiscordLobbyID),
-		VoiceConfig:      view.Voice.Config,
-		HostAccountID:    view.HostAccountID,
-		EffectiveHostID:  view.EffectiveHostClientID,
-		IsAuthorizedHost: isAuthorizedHost,
-		Version:          view.Version,
-		Members:          members,
-		ExpiresAt:        view.ExpiresAt,
+	st := proximity.RoomVoiceState{
+		RoomID:            view.RoomID,
+		RoomKey:           view.RoomKey,
+		State:             view.State,
+		Enabled:           view.Voice.Enabled,
+		Entitled:          view.Voice.Entitled,
+		SelfVoiceStatus:   selfVoiceStatus,
+		SelfDiscordUserID: selfDiscordUserID,
+		VoiceConfig:       view.Voice.Config,
+		HostAccountID:     view.HostAccountID,
+		EffectiveHostID:   view.EffectiveHostClientID,
+		IsAuthorizedHost:  isAuthorizedHost,
+		Version:           view.Version,
+		Members:           members,
+		ExpiresAt:         view.ExpiresAt,
 	}
+	if view.Voice.Lobby != nil {
+		st.DiscordLobbyID = parseUint64OrZero(view.Voice.Lobby.ID)
+		st.LobbyStatus = view.Voice.Lobby.Status
+		st.LobbyErrorCode = view.Voice.Lobby.ErrorCode
+		st.LobbyErrorPermanent = view.Voice.Lobby.ErrorPermanent
+		st.LobbyRetryAfter = view.Voice.Lobby.RetryAfter
+	}
+	return st
 }
 
-func roomVoiceStateFromSnapshot(rs *commonrest.RoomSnapshotResponse) proximity.RoomVoiceState {
+func roomVoiceStateFromSnapshot(rs *commonrest.RoomSnapshotResponse, selfAccountID string) proximity.RoomVoiceState {
 	if rs == nil {
 		return proximity.RoomVoiceState{}
 	}
-	return roomVoiceStateFromView(rs.Room, rs.IsAuthorizedHost)
+	return roomVoiceStateFromView(rs.Room, rs.IsAuthorizedHost, selfAccountID)
+}
+
+func (b restRoomVoiceBackend) selfAccountID() string {
+	if b.client == nil {
+		return ""
+	}
+	return b.client.AccountID()
 }
 
 func (b restRoomVoiceBackend) CreateOrJoinRoom(ctx context.Context, roomKey string, clientID, hostClientID int, voiceConfig map[string]string) (proximity.RoomVoiceState, error) {
@@ -804,7 +828,7 @@ func (b restRoomVoiceBackend) CreateOrJoinRoom(ctx context.Context, roomKey stri
 	if err != nil {
 		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
 	}
-	return roomVoiceStateFromSnapshot(rs), nil
+	return roomVoiceStateFromSnapshot(rs, b.selfAccountID()), nil
 }
 
 func (b restRoomVoiceBackend) HeartbeatRoom(ctx context.Context, roomID string, clientID, hostClientID int, gameState string) (proximity.RoomVoiceState, error) {
@@ -819,7 +843,7 @@ func (b restRoomVoiceBackend) HeartbeatRoom(ctx context.Context, roomID string, 
 	if err != nil {
 		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
 	}
-	return roomVoiceStateFromSnapshot(rs), nil
+	return roomVoiceStateFromSnapshot(rs, b.selfAccountID()), nil
 }
 
 func (b restRoomVoiceBackend) LeaveRoom(ctx context.Context, roomID string) error {
@@ -840,7 +864,7 @@ func (b restRoomVoiceBackend) UpdateRoomVoice(ctx context.Context, roomID string
 	if err != nil {
 		return proximity.RoomVoiceState{}, mapProximityRoomVoiceError(err)
 	}
-	return roomVoiceStateFromSnapshot(rs), nil
+	return roomVoiceStateFromSnapshot(rs, b.selfAccountID()), nil
 }
 
 func (b restRoomVoiceBackend) SubscribeRoomEvents(ctx context.Context, roomID string, onEvent func(proximity.RoomVoiceState)) error {
@@ -853,13 +877,13 @@ func (b restRoomVoiceBackend) SubscribeRoomEvents(ctx context.Context, roomID st
 		roomID,
 		func(snap commonrest.RoomSnapshotResponse) {
 			if onEvent != nil {
-				onEvent(roomVoiceStateFromSnapshot(&snap))
+				onEvent(roomVoiceStateFromSnapshot(&snap, selfID))
 			}
 		},
 		func(ev commonrest.RoomEvent) {
 			if onEvent != nil {
 				isHost := selfID != "" && ev.Room.HostAccountID == selfID
-				onEvent(roomVoiceStateFromView(ev.Room, isHost))
+				onEvent(roomVoiceStateFromView(ev.Room, isHost, selfID))
 			}
 		},
 	)

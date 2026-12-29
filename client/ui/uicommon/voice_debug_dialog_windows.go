@@ -183,7 +183,14 @@ func buildVoiceDiagnosticReport(state *State, devCache *cachedAudioDevices) stri
 
 	b.WriteString("\n=== [Discord Client] ===\n")
 	fmt.Fprintf(&b, "RoomVCEnabled: %t  UserOptedIn: %t  RoomKey: %s\n", diag.RoomVCEnabled, diag.UserOptedIn, emptyDash(diag.RoomKey))
-	fmt.Fprintf(&b, "RoomID: %s  ServerLobbyID: %d\n", emptyDash(diag.RoomID), diag.ServerDiscordLobbyID)
+	fmt.Fprintf(&b, "RoomID: %s  ServerLobbyID: %d  Status: %s  SelfVoice: %s\n", emptyDash(diag.RoomID), diag.ServerDiscordLobbyID, emptyDash(diag.ServerLobbyStatus), emptyDash(diag.SelfVoiceStatus))
+	if diag.ServerLobbyErrorCode != "" || !diag.ServerLobbyRetryAfter.IsZero() {
+		retryStr := "-"
+		if !diag.ServerLobbyRetryAfter.IsZero() {
+			retryStr = diag.ServerLobbyRetryAfter.Format(time.RFC3339)
+		}
+		fmt.Fprintf(&b, "LobbyError: %s (permanent=%t, retry_after=%s)\n", emptyDash(diag.ServerLobbyErrorCode), diag.ServerLobbyErrorPermanent, retryStr)
+	}
 	fmt.Fprintf(&b, "RoomSession: active=%t  sse=%t  effHost=%d  authHost=%t  ver=%d\n", diag.RoomVoiceSessionActive, diag.RoomVoiceSSEConnected, diag.RoomVoiceEffectiveHostID, diag.RoomVoiceAuthorizedHost, diag.RoomVoiceVersion)
 	fmt.Fprintf(&b, "LoggedIn: %t  ClientReady: %t  LocalUserID: %d\n", diag.DiscordLoggedIn, diag.DiscordClientReady, diag.LocalDiscordUID)
 	if ds != nil {

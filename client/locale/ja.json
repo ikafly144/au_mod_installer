@@ -650,5 +650,11 @@
     "friends.error.blocked": "ブロック関係にあるためフレンド申請を送れません。",
     "friends.error.request_exists": "既にフレンド申請が存在します。",
     "friends.error.user_not_found": "該当するフレンドコードのユーザーが見つかりませんでした。",
-    "friends.error.rate_limited": "リクエストが多すぎます。しばらくしてからお試しください。"
+    "friends.error.rate_limited": "リクエストが多すぎます。しばらくしてからお試しください。",
+    "voice.status.creating_lobby": "近接VC: ロビーを作成中...",
+    "voice.error.discord_unauthorized": "Discord ボットの権限設定エラーにより VC ロビーを作成できませんでした。サーバー設定を確認してください。",
+    "voice.error.discord_not_configured": "サーバー側で Discord ボット連携が設定されていないため VC を開始できません。",
+    "voice.error.discord_rate_limited": "Discord のレート制限により待機中です。しばらくしてから自動再試行します。",
+    "voice.error.discord_lobby_not_found": "Discord ロビーが見つかりませんでした。再接続を試してください。",
+    "voice.error.discord_upstream": "Discord サーバーとの通信に失敗しました。しばらくしてから再試行してください。"
 }
