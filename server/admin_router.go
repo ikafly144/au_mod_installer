@@ -3,7 +3,6 @@ package main
 import (
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -45,12 +44,17 @@ func newAdminRouter(deps AdminRouterDeps, cfg AdminRouterConfig) http.Handler {
 		slog.Warn("Failed to configure trusted proxies on admin router", "error", err)
 	}
 
-	r.GET(rest.EndpointHealth.Route, func(ctx *gin.Context) {
+	if err := validatePathPrefix(cfg.PathPrefix); err != nil {
+		panic(err)
+	}
+	prefix := normalizePathPrefix(cfg.PathPrefix)
+	base := r.Group(prefix)
+	base.GET(rest.EndpointHealth.Route, func(ctx *gin.Context) {
 		ctx.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
 	if deps.Auth != nil {
-		admin := r.Group("/"+rest.APIVersionV2+"/admin", authhttp.RequireAuth(deps.Auth))
+		admin := base.Group("/"+rest.APIVersionV2+"/admin", authhttp.RequireAuth(deps.Auth))
 		if deps.Catalog != nil {
 			cataloghttp.RegisterAdminRoutes(admin, deps.Catalog, deps.Verifier, deps.Audit, deps.IPHashSalt)
 		}
@@ -64,9 +68,5 @@ func newAdminRouter(deps AdminRouterDeps, cfg AdminRouterConfig) http.Handler {
 		}
 	}
 
-	prefix := strings.TrimRight(strings.TrimSpace(cfg.PathPrefix), "/")
-	if prefix != "" && prefix != "/" {
-		return http.StripPrefix(prefix, r.Handler())
-	}
-	return r.Handler()
+	return stripUntrustedForwardedPrefix(r.Handler(), proxyList)
 }
