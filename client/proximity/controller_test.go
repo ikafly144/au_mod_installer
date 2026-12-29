@@ -1035,15 +1035,13 @@ func TestController_LobbyLifecycleCreatingPermanentAndRetryAfter(t *testing.T) {
 	assert.True(t, diag.ServerLobbyErrorPermanent)
 
 	// 3. Transient failure honors RetryAfter and blocks forced reconcile until RetryAfter elapses.
+	retryAt := time.Now().Add(30 * time.Second)
 	ctrl.mu.Lock()
 	ctrl.pendingHostVCIntent = &vTrue
 	ctrl.pendingHostVCGen++
 	ctrl.pendingHostVCRequestedAt = time.Now()
 	ctrl.roomVCEnabled = true
-	ctrl.mu.Unlock()
-
-	retryAt := time.Now().Add(30 * time.Second)
-	rv.pushEvent(RoomVoiceState{
+	ctrl.applyServerRoomVoiceStateLocked(RoomVoiceState{
 		RoomID:              "room-lc-1",
 		RoomKey:             roomKey,
 		State:               "lobby",
@@ -1054,14 +1052,178 @@ func TestController_LobbyLifecycleCreatingPermanentAndRetryAfter(t *testing.T) {
 		LobbyRetryAfter:     retryAt,
 		IsAuthorizedHost:    true,
 		Version:             4,
-	})
-	require.Eventually(t, func() bool {
-		return ctrl.SnapshotViewState().LobbyErrorCode == "discord_rate_limited"
-	}, 2*time.Second, 20*time.Millisecond)
+	}, ctrl.roomStateGen, "room-lc-1", ctrl.pendingHostVCGen)
+	ctrl.mu.Unlock()
+
+	beforeTransientCalls := func() int {
+		rv.mu.Lock()
+		defer rv.mu.Unlock()
+		return rv.updateCalls
+	}()
 	ctrl.reconcileMembership(time.Now(), true)
 	time.Sleep(100 * time.Millisecond)
 	rv.mu.Lock()
 	afterTransientCalls := rv.updateCalls
 	rv.mu.Unlock()
-	assert.Equal(t, beforeCalls, afterTransientCalls, "must honor LobbyRetryAfter before retrying")
+	assert.Equal(t, beforeTransientCalls, afterTransientCalls, "must honor LobbyRetryAfter before retrying")
+	assert.Equal(t, "discord_rate_limited", ctrl.SnapshotViewState().LobbyErrorCode)
+}
+
+func TestController_ReviewAndStagingRegressions(t *testing.T) {
+	lobby := newMockLobbyBackend(100)
+	voice := &mockVoiceBackend{}
+	rv := newMockRoomVoiceBackend("room-regr-1", true)
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+	ctrl.SetRoomVoiceBackend(rv)
+	ctrl.SetHostVCFlagAllowed(true)
+
+	snap := sampleGameSnap("REGR", 1, 1, PhaseLobby, []PlayerState{
+		{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true},
+		{ClientID: 2, PlayerID: 1, Name: "いかふぇ", IsLocal: false},
+	})
+	roomKey := ComputeRoomVoiceKey(snap.MatchMakerIP, snap.MatchMakerPort, snap.ServerIP, snap.ServerPort, snap.LobbyCode)
+
+	ctrl.mu.Lock()
+	ctrl.roomKey = roomKey
+	ctrl.roomID = "room-regr-1"
+	ctrl.roomSessionAuthorizedHost = true
+	ctrl.wasHostInRoom = true
+	ctrl.lastSnapshot = snap
+	ctrl.lastSnapshotAt = time.Now()
+	ctrl.ipcConnected = true
+	ctrl.v2SessionSeen = true
+	ctrl.mu.Unlock()
+
+	// #2: Handover timeout (12s) must not expire pendingHostVCIntent while waiting on RetryAfter or creating.
+	baseNow := time.Now()
+	vTrue := true
+	ctrl.mu.Lock()
+	ctrl.pendingHostVCIntent = &vTrue
+	ctrl.pendingHostVCGen = 1
+	ctrl.pendingHostVCRequestedAt = baseNow
+	ctrl.roomVCEnabled = true
+	ctrl.userOptedIn = true
+	ctrl.roomLobbyStatus = "creating"
+	ctrl.mu.Unlock()
+
+	ctrl.reconcileMembership(baseNow.Add(roomVCHandoverTimeout+5*time.Second), false)
+	ctrl.mu.Lock()
+	assert.NotNil(t, ctrl.pendingHostVCIntent, "must not time out pendingHostVCIntent while creating")
+	ctrl.roomLobbyStatus = "failed"
+	ctrl.roomVCSyncNextAttemptAt = baseNow.Add(30 * time.Second)
+	ctrl.mu.Unlock()
+
+	ctrl.reconcileMembership(baseNow.Add(roomVCHandoverTimeout+5*time.Second), false)
+	ctrl.mu.Lock()
+	assert.NotNil(t, ctrl.pendingHostVCIntent, "must not time out pendingHostVCIntent during RetryAfter backoff")
+	ctrl.mu.Unlock()
+
+	// #3: Stale HTTP failure response (confirmedIntentGen=1) must not cancel newer intent (gen=2).
+	ctrl.mu.Lock()
+	ctrl.pendingHostVCGen = 2
+	ctrl.applyServerRoomVoiceStateLocked(RoomVoiceState{
+		RoomID:              "room-regr-1",
+		RoomKey:             roomKey,
+		State:               "lobby",
+		Enabled:             false,
+		LobbyStatus:         "failed",
+		LobbyErrorCode:      "discord_unauthorized",
+		LobbyErrorPermanent: true,
+		IsAuthorizedHost:    true,
+		Version:             10,
+	}, ctrl.roomStateGen, "room-regr-1", 1)
+	assert.NotNil(t, ctrl.pendingHostVCIntent, "stale HTTP failure must not cancel newer intent")
+	assert.True(t, ctrl.roomVCEnabled)
+	ctrl.mu.Unlock()
+
+	// #5: Duplicate delivery of the same failed snapshot version must not double-increment fail count.
+	ctrl.mu.Lock()
+	ctrl.roomVCSyncFailCount = 0
+	ctrl.roomVCSyncNextAttemptAt = time.Time{}
+	ctrl.lastAppliedFailedVersion = 0
+	expiredRetry := time.Now().Add(-time.Second)
+	failedSnap := RoomVoiceState{
+		RoomID:           "room-regr-1",
+		RoomKey:          roomKey,
+		State:            "lobby",
+		Enabled:          false,
+		LobbyStatus:      "failed",
+		LobbyErrorCode:   "discord_upstream_error",
+		LobbyRetryAfter:  expiredRetry,
+		IsAuthorizedHost: true,
+		Version:          11,
+	}
+	ctrl.applyServerRoomVoiceStateLocked(failedSnap, ctrl.roomStateGen, "room-regr-1", 2)
+	firstFailCount := ctrl.roomVCSyncFailCount
+	firstNextAt := ctrl.roomVCSyncNextAttemptAt
+	ctrl.applyServerRoomVoiceStateLocked(failedSnap, ctrl.roomStateGen, "room-regr-1", 0) // duplicate via SSE
+	assert.Equal(t, firstFailCount, ctrl.roomVCSyncFailCount)
+	assert.Equal(t, firstNextAt, ctrl.roomVCSyncNextAttemptAt)
+	ctrl.mu.Unlock()
+
+	// #4: When pendingHostVCIntent is nil (already active VC) and server reports failed + Enabled=false,
+	// controller must apply Enabled=false and request leave from active lobby.
+	ctrl.mu.Lock()
+	ctrl.pendingHostVCIntent = nil
+	ctrl.roomVCEnabled = true
+	ctrl.userOptedIn = true
+	ctrl.activeLobbyID = 777999
+	shouldLeave, changed, _ := ctrl.applyServerRoomVoiceStateLocked(RoomVoiceState{
+		RoomID:              "room-regr-1",
+		RoomKey:             roomKey,
+		State:               "lobby",
+		Enabled:             false,
+		LobbyStatus:         "failed",
+		LobbyErrorCode:      "discord_lobby_not_found",
+		LobbyErrorPermanent: false,
+		IsAuthorizedHost:    true,
+		Version:             12,
+	}, ctrl.roomStateGen, "room-regr-1", 0)
+	assert.True(t, shouldLeave)
+	assert.True(t, changed)
+	assert.False(t, ctrl.roomVCEnabled)
+	assert.False(t, ctrl.userOptedIn)
+	ctrl.mu.Unlock()
+
+	// Staging Bug A: Bot-added lobby member not in voice call must NOT appear as VC-connected "User <id>".
+	// Linked in-game player appears in non-VC list with in-game name; unlinked offline member is omitted.
+	ctrl.mu.Lock()
+	ctrl.roomVCEnabled = true
+	ctrl.userOptedIn = true
+	ctrl.activeLobbyID = 888999
+	ctrl.roomDiscordLobbyID = 888999
+	ctrl.roomMembers = []RoomVoiceMember{
+		{AccountID: "host-acc", DiscordUserID: 100, ClientID: 1, Role: "host", VoiceStatus: "joined"},
+		{AccountID: "guest-acc", DiscordUserID: 1586366094841479190, ClientID: 2, Role: "member", VoiceStatus: "joined"},
+	}
+	ctrl.cachedSnapshot = &LobbyStateSnapshot{
+		LobbyID: 888999,
+		Members: []LobbyMemberInfo{
+			{UserID: 100, DisplayName: "ikafly", Connected: true, Metadata: map[string]string{"client_id": "1"}},
+			{UserID: 1586366094841479190, DisplayName: "", Connected: false, Metadata: map[string]string{"client_id": "2"}},
+			{UserID: 999999999, DisplayName: "", Connected: false},
+		},
+		VoiceParticipants: []uint64{100},
+	}
+	ctrl.mu.Unlock()
+	ctrl.mapper.SyncMembers(ctrl.cachedSnapshot.Members)
+
+	vs := ctrl.SnapshotViewState()
+	require.Len(t, vs.Participants, 2)
+	assert.Equal(t, uint64(100), vs.Participants[0].UserID)
+	assert.True(t, vs.Participants[0].IsConnectedToVC)
+	assert.Equal(t, "いかふぇ", vs.Participants[1].DisplayName)
+	assert.False(t, vs.Participants[1].IsConnectedToVC)
+	assert.Equal(t, 2, vs.Participants[1].ClientID)
+
+	// Staging Bug B: UID mismatch between local Discord SDK and server SelfDiscordUserID surfaces clear error.
+	ctrl.mu.Lock()
+	ctrl.activeLobbyID = 0
+	ctrl.roomDiscordLobbyID = 888999
+	ctrl.roomSelfDiscordUserID = 1586366094841479190 // server thinks guest is provisional UID, local SDK is UID 100
+	ctrl.lastError = ""
+	ctrl.mu.Unlock()
+	ctrl.reconcileMembership(time.Now(), false)
+	assert.Contains(t, ctrl.SnapshotViewState().LastError, "Discord account mismatch")
 }

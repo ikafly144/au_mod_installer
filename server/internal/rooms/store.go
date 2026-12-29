@@ -74,6 +74,7 @@ func (st *store) loadRoom(ctx context.Context, roomID string) (*Room, bool, erro
 	if room.Members == nil {
 		room.Members = make(map[string]RoomMember)
 	}
+	room.migrateLegacyFields()
 	return &room, true, nil
 }
 
@@ -153,10 +154,14 @@ func (st *store) enqueuePendingDeleteLobby(ctx context.Context, lobbyID string, 
 	if err != nil {
 		return fmt.Errorf("marshal pending delete lobby meta: %w", err)
 	}
+	// Register in the Reaper ZSET first so a partial failure writing metadata never orphans the delete request.
+	if err := st.vk.ZAdd(ctx, pendingDeleteLobbiesKey, lobbyID, nextRetryAt.Unix()); err != nil {
+		return fmt.Errorf("enqueue pending delete lobby: %w", err)
+	}
 	if err := st.vk.Set(ctx, pendingDeleteMetaKey(lobbyID), string(raw), DefaultPendingDeleteTTL); err != nil {
 		return fmt.Errorf("save pending delete lobby meta: %w", err)
 	}
-	return st.vk.ZAdd(ctx, pendingDeleteLobbiesKey, lobbyID, nextRetryAt.Unix())
+	return nil
 }
 
 func (st *store) listDuePendingDeleteLobbies(ctx context.Context, maxScoreUnix int64) ([]string, error) {

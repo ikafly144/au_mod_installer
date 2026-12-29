@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/danieljoos/wincred"
@@ -204,9 +205,11 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 		return false
 	}
 	wasProvisional := s.loggedIn && s.provisional
-	s.resetReadyLocked()
-	s.authGen++
-	signInGen := s.authGen
+	if !s.loggedIn {
+		s.resetReadyLocked()
+	}
+	s.signInGen++
+	signInGen := s.signInGen
 	s.signingIn = true
 	s.signInMu.Unlock()
 
@@ -221,7 +224,7 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 			s.client.ProvisionalUserMergeCompleted(false)
 		}
 		s.signInMu.Lock()
-		if s.authGen == signInGen {
+		if s.signInGen == signInGen {
 			s.signingIn = false
 			s.markReadyLocked()
 		}
@@ -242,7 +245,7 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 			return
 		}
 		s.signInMu.Lock()
-		stale := s.authGen != signInGen
+		stale := s.signInGen != signInGen
 		s.signInMu.Unlock()
 		if stale {
 			if wasProvisional {
@@ -272,7 +275,7 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 			}
 
 			s.signInMu.Lock()
-			if s.authGen != signInGen {
+			if s.signInGen != signInGen {
 				s.signInMu.Unlock()
 				if res.Merged {
 					s.client.ProvisionalUserMergeCompleted(false)
@@ -296,7 +299,9 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 			}
 			s.loginWithCredentials(creds, res.Merged, func(success bool) {
 				s.signInMu.Lock()
-				s.signingIn = false
+				if s.signInGen == signInGen {
+					s.signingIn = false
+				}
 				if !success {
 					s.markReadyLocked()
 				}
@@ -313,7 +318,7 @@ func (s *DiscordService) StartSignIn(callback func(bool)) (started bool) {
 func (s *DiscordService) AbortSignIn() {
 	s.client.AbortAuthorize()
 	s.signInMu.Lock()
-	s.authGen++
+	s.signInGen++
 	s.signingIn = false
 	s.markReadyLocked()
 	s.signInMu.Unlock()
@@ -328,56 +333,87 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 		return
 	}
 
-	if creds.ExpiresAt > 0 && time.Now().Unix() >= creds.ExpiresAt-discordRefreshLeadSeconds && creds.RefreshToken != "" {
-		broker := s.tokenBroker()
-		if broker == nil {
-			s.loginWithCredentials(creds, false, callbacks...)
-			return
-		}
-		s.signInMu.Lock()
-		startGen := s.authGen
-		s.signInMu.Unlock()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), discordTokenRefreshTimeout)
-			defer cancel()
-			res, err := broker.RefreshDiscordToken(ctx, creds.RefreshToken)
-			if err != nil {
-				slog.Warn("Failed to refresh stored Discord token via server broker", "error", err)
-				if isPermanentTokenError(err) {
-					if clearErr := s.clearCredentials(); clearErr != nil {
-						slog.Warn("Failed to clear rejected Discord credentials", "error", clearErr)
-					}
-				}
-				for _, callback := range callbacks {
-					callback(false)
-				}
-				return
-			}
-			s.signInMu.Lock()
-			stale := s.authGen != startGen
-			s.signInMu.Unlock()
-			if stale {
-				for _, callback := range callbacks {
-					callback(false)
-				}
-				return
-			}
-			updated := &discordCredentials{
-				ClientID:     creds.ClientID,
-				AccessToken:  res.AccessToken,
-				RefreshToken: res.RefreshToken,
-				TokenType:    discord.AuthorizationTokenTypeBearer,
-				ExpiresAt:    res.ExpiresAt.Unix(),
-			}
-			if saveErr := s.saveCredentials(updated); saveErr != nil {
-				slog.Error("Failed to save refreshed Discord credentials", "error", saveErr)
-			}
-			s.loginWithCredentials(updated, false, callbacks...)
-		}()
+	broker := s.tokenBroker()
+	if broker == nil {
+		s.loginWithCredentials(creds, false, callbacks...)
 		return
 	}
 
-	s.loginWithCredentials(creds, false, callbacks...)
+	s.signInMu.Lock()
+	startGen := s.authGen
+	s.signInMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), discordTokenRefreshTimeout)
+		defer cancel()
+
+		expiring := creds.ExpiresAt > 0 && time.Now().Unix() >= creds.ExpiresAt-discordRefreshLeadSeconds
+		needsServerSync := false
+		if !expiring {
+			if me, meErr := broker.GetAuthMe(ctx); meErr == nil && me != nil && strings.TrimSpace(me.DiscordUserID) == "" {
+				slog.Info("Stored Discord token is not linked on current server; refreshing via server broker to synchronize identity")
+				needsServerSync = true
+			}
+		}
+
+		if expiring || needsServerSync {
+			if creds.RefreshToken == "" {
+				slog.Warn("Stored Discord token requires server sync/refresh but has no refresh token")
+				if needsServerSync {
+					for _, callback := range callbacks {
+						callback(false)
+					}
+					return
+				}
+			} else {
+				res, err := broker.RefreshDiscordToken(ctx, creds.RefreshToken)
+				if err != nil {
+					slog.Warn("Failed to refresh stored Discord token via server broker", "error", err)
+					if isPermanentTokenError(err) {
+						if clearErr := s.clearCredentials(); clearErr != nil {
+							slog.Warn("Failed to clear rejected Discord credentials", "error", clearErr)
+						}
+					}
+					for _, callback := range callbacks {
+						callback(false)
+					}
+					return
+				}
+				s.signInMu.Lock()
+				stale := s.authGen != startGen
+				s.signInMu.Unlock()
+				if stale {
+					for _, callback := range callbacks {
+						callback(false)
+					}
+					return
+				}
+				updated := &discordCredentials{
+					ClientID:     creds.ClientID,
+					AccessToken:  res.AccessToken,
+					RefreshToken: res.RefreshToken,
+					TokenType:    discord.AuthorizationTokenTypeBearer,
+					ExpiresAt:    res.ExpiresAt.Unix(),
+				}
+				if saveErr := s.saveCredentials(updated); saveErr != nil {
+					slog.Error("Failed to save refreshed Discord credentials", "error", saveErr)
+				}
+				s.loginWithCredentials(updated, false, callbacks...)
+				return
+			}
+		}
+
+		s.signInMu.Lock()
+		stale := s.authGen != startGen
+		s.signInMu.Unlock()
+		if stale {
+			for _, callback := range callbacks {
+				callback(false)
+			}
+			return
+		}
+		s.loginWithCredentials(creds, false, callbacks...)
+	}()
 }
 
 func (s *DiscordService) loginWithCredentials(creds *discordCredentials, mergedProvisional bool, callbacks ...func(bool)) {

@@ -70,7 +70,15 @@ func (s *Service) reapPendingDeleteLobbies(ctx context.Context, now time.Time) {
 		return
 	}
 	for _, lobbyID := range dueIDs {
-		meta, _, _ := s.store.getPendingDeleteLobbyMeta(ctx, lobbyID)
+		meta, hit, metaErr := s.store.getPendingDeleteLobbyMeta(ctx, lobbyID)
+		if metaErr != nil {
+			slog.WarnContext(ctx, "Failed to load pending delete Discord lobby metadata; deferring retry", "lobby_id", lobbyID, "error", metaErr)
+			continue
+		}
+		if !hit {
+			// Metadata may be missing after a partial enqueue or TTL expiration; avoid resetting to 0.
+			meta = pendingDeleteLobbyMeta{Attempts: 1, CreatedAt: now}
+		}
 		dCtx, cancel := context.WithTimeout(ctx, discordOpTimeout)
 		delErr := s.discord.DeleteLobby(dCtx, lobbyID)
 		cancel()
@@ -85,7 +93,7 @@ func (s *Service) reapPendingDeleteLobbies(ctx context.Context, now time.Time) {
 		if meta.CreatedAt.IsZero() {
 			meta.CreatedAt = now
 		}
-		if meta.Attempts >= MaxPendingDeleteAttempts {
+		if meta.Attempts >= MaxPendingDeleteAttempts || now.Sub(meta.CreatedAt) >= DefaultPendingDeleteTTL {
 			slog.ErrorContext(ctx, "Giving up pending Discord lobby delete after max attempts", "lobby_id", lobbyID, "attempts", meta.Attempts, "error", delErr)
 			_ = s.store.removePendingDeleteLobby(ctx, lobbyID)
 			continue
@@ -162,6 +170,7 @@ func (s *Service) reapRoom(ctx context.Context, roomID string, now time.Time) {
 	}
 
 	// Reconcile pending or retry-due failed members for active lobbies.
+	var recreatedLobbyID string
 	if room.Voice.Enabled && room.Voice.Entitled && room.Voice.Lobby.Status == rest.VoiceLobbyStatusActive && s.discord != nil && s.identity != nil {
 		reconciled := false
 		for accID, m := range room.Members {
@@ -170,7 +179,26 @@ func (s *Service) reapRoom(ctx context.Context, roomID string, now time.Time) {
 			if !needSync {
 				continue
 			}
-			syncEv := s.syncMemberIntoActiveLobbyLocked(ctx, room, accID, now)
+			if accID != room.HostAccountID && s.policy != nil {
+				allowed, pErr := s.policy.CheckGuestJoin(ctx, accID, m.ClientVersion)
+				if pErr != nil {
+					slog.WarnContext(ctx, "Guest join policy check failed during reaper voice retry", "room_id", room.ID, "account_id", accID, "error", pErr)
+					continue
+				}
+				if !allowed {
+					m.VoiceStatus = rest.MemberVoiceStatusNone
+					m.VoiceError = ""
+					m.VoiceRetryAfter = time.Time{}
+					m.VoiceAttempts = 0
+					room.Members[accID] = m
+					reconciled = true
+					continue
+				}
+			}
+			syncEv, newLobbyID := s.syncMemberIntoActiveLobbyLocked(ctx, room, accID, now)
+			if newLobbyID != "" {
+				recreatedLobbyID = newLobbyID
+			}
 			if syncEv != "" {
 				reconciled = true
 				if syncEv == rest.RoomEventVoiceUpdated {
@@ -194,6 +222,7 @@ func (s *Service) reapRoom(ctx context.Context, roomID string, now time.Time) {
 	room.UpdatedAt = now
 	if err := s.store.saveRoom(ctx, room, s.roomTTL, s.memberTimeout); err != nil {
 		slog.WarnContext(ctx, "Failed to save reaped v3 room", "room_id", roomID, "error", err)
+		s.reconcileSaveAfterLobbyCreate(ctx, room.ID, recreatedLobbyID)
 		return
 	}
 	if lobbyID != "" {

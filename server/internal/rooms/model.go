@@ -63,11 +63,13 @@ type RoomMember struct {
 	DiscordUserID   string    `json:"discord_user_id,omitempty"`
 	ClientID        int       `json:"client_id"`
 	HostClientID    int       `json:"host_client_id,omitempty"`
+	ClientVersion   string    `json:"client_version,omitempty"`
 	Role            string    `json:"role"`
 	VoiceStatus     string    `json:"voice_status,omitempty"`
 	VoiceError      string    `json:"voice_error,omitempty"`
 	VoiceRetryAfter time.Time `json:"voice_retry_after,omitzero"`
 	VoiceAttempts   int       `json:"voice_attempts,omitempty"`
+	InVoiceLegacy   bool      `json:"in_voice,omitempty"`
 	Attested        bool      `json:"attested"`
 	JoinedAt        time.Time `json:"joined_at"`
 	LastSeenAt      time.Time `json:"last_seen_at"`
@@ -90,11 +92,41 @@ type RoomVoiceLobby struct {
 }
 
 type RoomVoice struct {
-	DesiredEnabled bool              `json:"desired_enabled,omitempty"`
-	Enabled        bool              `json:"enabled"`
-	Entitled       bool              `json:"entitled"`
-	Lobby          RoomVoiceLobby    `json:"lobby,omitzero"`
-	Config         map[string]string `json:"config,omitempty"`
+	DesiredEnabled       bool              `json:"desired_enabled,omitempty"`
+	Enabled              bool              `json:"enabled"`
+	Entitled             bool              `json:"entitled"`
+	Lobby                RoomVoiceLobby    `json:"lobby,omitzero"`
+	LegacyDiscordLobbyID string            `json:"discord_lobby_id,omitempty"`
+	Config               map[string]string `json:"config,omitempty"`
+}
+
+// migrateLegacyFields converts pre-redesign Valkey JSON fields (discord_lobby_id, in_voice)
+// into the structured RoomVoice.Lobby and RoomMember.VoiceStatus fields upon load.
+func (r *Room) migrateLegacyFields() {
+	if r == nil {
+		return
+	}
+	if r.Voice.LegacyDiscordLobbyID != "" {
+		if r.Voice.Lobby.ID == "" {
+			r.Voice.Lobby.ID = r.Voice.LegacyDiscordLobbyID
+		}
+		if r.Voice.Lobby.Status == "" || r.Voice.Lobby.Status == rest.VoiceLobbyStatusNone {
+			if r.Voice.Enabled {
+				r.Voice.Lobby.Status = rest.VoiceLobbyStatusActive
+				r.Voice.DesiredEnabled = true
+			}
+		}
+		r.Voice.LegacyDiscordLobbyID = ""
+	}
+	for accID, m := range r.Members {
+		if m.InVoiceLegacy {
+			if m.VoiceStatus == "" || m.VoiceStatus == rest.MemberVoiceStatusNone {
+				m.VoiceStatus = rest.MemberVoiceStatusJoined
+			}
+			m.InVoiceLegacy = false
+			r.Members[accID] = m
+		}
+	}
 }
 
 type RoomShare struct {

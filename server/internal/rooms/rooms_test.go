@@ -743,3 +743,164 @@ func TestService_PendingDeleteRetryAnd404SelfHealAndStalledLease(t *testing.T) {
 	assert.Equal(t, rest.VoiceLobbyStatusFailed, recovered.Room.Voice.Lobby.Status)
 	assert.Equal(t, rest.VoiceLobbyErrorUpstream, recovered.Room.Voice.Lobby.ErrorCode)
 }
+
+func TestService_ReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 4, 20, 0, 0, time.UTC)
+	vk := valkey.NewMemoryStore()
+	vk.SetClock(func() time.Time { return now })
+	defer vk.Close()
+
+	// #7: Legacy Valkey JSON (discord_lobby_id + in_voice) migrates cleanly on loadRoom and deletes legacy lobby on disable.
+	dc := &fakeDiscordLobbies{nextLobbyID: "700001"}
+	policy := newFakeVoicePolicy(10)
+	policy.hostAllowed["h1"] = true
+	identity := fakeIdentity{
+		"h1": "700000000000000001",
+		"g1": "700000000000000002",
+		"g2": "700000000000000003",
+	}
+	svc, err := NewService(ServiceOptions{
+		Valkey:      vk,
+		Discord:     dc,
+		Identity:    identity,
+		VoicePolicy: policy,
+		Now:         func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer svc.Close()
+
+	legacyJSON := `{"id":"legacy-room-1","state":"lobby","version":3,"visibility":"invite_only","host_account_id":"h1","voice":{"enabled":true,"entitled":true,"discord_lobby_id":"999888777"},"members":{"h1":{"account_id":"h1","discord_user_id":"700000000000000001","client_id":1,"role":"host","in_voice":true,"joined_at":"2026-12-30T04:19:00Z","last_seen_at":"2026-12-30T04:19:50Z"}},"created_at":"2026-12-30T04:19:00Z","updated_at":"2026-12-30T04:19:50Z","expires_at":"2026-12-30T04:29:50Z"}`
+	require.NoError(t, vk.Set(ctx, roomRedisKey("legacy-room-1"), legacyJSON, 10*time.Minute))
+
+	loaded, hit, err := svc.store.loadRoom(ctx, "legacy-room-1")
+	require.NoError(t, err)
+	require.True(t, hit)
+	assert.Equal(t, "999888777", loaded.Voice.Lobby.ID)
+	assert.Equal(t, rest.VoiceLobbyStatusActive, loaded.Voice.Lobby.Status)
+	assert.True(t, loaded.Voice.DesiredEnabled)
+	assert.Equal(t, rest.MemberVoiceStatusJoined, loaded.Members["h1"].VoiceStatus)
+
+	disabled := false
+	_, err = svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", "legacy-room-1", rest.RoomVoiceUpdateRequest{Enabled: &disabled})
+	require.NoError(t, err)
+	assert.Contains(t, dc.deletedLobbies, "999888777")
+
+	// #10: JoinRoom into active lobby must persist VoiceStatus=joined and DiscordUserID immediately.
+	snap, err := svc.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	roomID := snap.Room.RoomID
+	enabled := true
+	_, err = svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+	require.NoError(t, err)
+
+	joinSnap, err := svc.JoinRoom(ctx, "g1", "v2.1.0", "198.51.100.2", roomID, rest.RoomJoinRequest{ClientID: 2, HostClientID: 1})
+	require.NoError(t, err)
+	var g1View *rest.RoomMemberView
+	for i := range joinSnap.Room.Members {
+		if joinSnap.Room.Members[i].AccountID == "g1" {
+			g1View = &joinSnap.Room.Members[i]
+		}
+	}
+	require.NotNil(t, g1View)
+	assert.Equal(t, rest.MemberVoiceStatusJoined, g1View.VoiceStatus)
+	assert.Equal(t, "700000000000000002", g1View.DiscordUserID)
+
+	// #11 & #14: Concurrent config update and member Leave during POST /lobbies.
+	inCreate := make(chan struct{})
+	releaseCreate := make(chan struct{})
+	var patchedMeta map[string]string
+	dc2 := &fakeDiscordLobbies{
+		nextLobbyID: "700002",
+		createFn: func(req discordapi.CreateLobbyRequest) (*discordapi.Lobby, error) {
+			close(inCreate)
+			<-releaseCreate
+			return &discordapi.Lobby{ID: "700002", Metadata: req.Metadata}, nil
+		},
+		updateFn: func(lobbyID string, req discordapi.UpdateLobbyRequest) (*discordapi.Lobby, error) {
+			patchedMeta = req.Metadata
+			return &discordapi.Lobby{ID: lobbyID, Metadata: req.Metadata}, nil
+		},
+	}
+	svc2, err := NewService(ServiceOptions{
+		Valkey:      vk,
+		Discord:     dc2,
+		Identity:    identity,
+		VoicePolicy: policy,
+		Now:         func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer svc2.Close()
+
+	s2, err := svc2.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	_, err = svc2.JoinRoom(ctx, "g1", "v2.1.0", "198.51.100.2", s2.Room.RoomID, rest.RoomJoinRequest{ClientID: 2, HostClientID: 1})
+	require.NoError(t, err)
+
+	createDone := make(chan *rest.RoomSnapshotResponse, 1)
+	go func() {
+		res, uErr := svc2.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", s2.Room.RoomID, rest.RoomVoiceUpdateRequest{
+			Enabled: &enabled,
+			Config:  map[string]string{"mode": "old"},
+		})
+		if uErr == nil {
+			createDone <- res
+		}
+	}()
+	<-inCreate
+
+	// Update config and remove g1 while POST /lobbies is in flight.
+	_, err = svc2.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", s2.Room.RoomID, rest.RoomVoiceUpdateRequest{
+		Enabled: &enabled,
+		Config:  map[string]string{"mode": "new"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, svc2.LeaveRoom(ctx, "g1", s2.Room.RoomID))
+
+	// Disallowed guest trying to join while creating must be rejected (#9).
+	policy.guestAllowed = false
+	_, err = svc2.JoinRoom(ctx, "g2", "v2.1.0", "198.51.100.3", s2.Room.RoomID, rest.RoomJoinRequest{ClientID: 3, HostClientID: 1})
+	assert.ErrorIs(t, err, ErrFeatureNotEnabled)
+	policy.guestAllowed = true
+
+	close(releaseCreate)
+	doneSnap := <-createDone
+	assert.Equal(t, rest.VoiceLobbyStatusActive, doneSnap.Room.Voice.Lobby.Status)
+	assert.Equal(t, "new", patchedMeta["mode"], "concurrent config update during creating must be PATCHed after POST")
+	assert.Contains(t, dc2.removedMembers, "700002:700000000000000002", "member who left during POST must be removed from created lobby")
+
+	// #12: Config update during failed cooldown is persisted without calling Discord.
+	dc3 := &fakeDiscordLobbies{
+		createFn: func(discordapi.CreateLobbyRequest) (*discordapi.Lobby, error) {
+			return nil, &discordapi.APIError{StatusCode: 429, RetryAfter: 30, Message: "rate limited"}
+		},
+	}
+	svc3, err := NewService(ServiceOptions{
+		Valkey:      vk,
+		Discord:     dc3,
+		Identity:    identity,
+		VoicePolicy: policy,
+		Now:         func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer svc3.Close()
+
+	s3, err := svc3.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	_, err = svc3.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", s3.Room.RoomID, rest.RoomVoiceUpdateRequest{
+		Enabled: &enabled,
+		Config:  map[string]string{"mode": "old"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, dc3.createCalls)
+
+	_, err = svc3.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", s3.Room.RoomID, rest.RoomVoiceUpdateRequest{
+		Enabled: &enabled,
+		Config:  map[string]string{"mode": "updated"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, dc3.createCalls, "cooldown must suppress Discord create call")
+	got3, err := svc3.GetRoom(ctx, "h1", s3.Room.RoomID)
+	require.NoError(t, err)
+	assert.Equal(t, "updated", got3.Room.Voice.Config["mode"])
+}

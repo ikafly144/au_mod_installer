@@ -216,6 +216,7 @@ type DiscordService struct {
 	signInMu             sync.Mutex
 	broker               TokenBroker
 	authGen              uint64
+	signInGen            uint64
 	signingIn            bool
 	loggedIn             bool
 	provisional          bool

@@ -97,6 +97,8 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 		c.roomLobbyErrorPermanent = false
 		c.roomLobbyRetryAfter = time.Time{}
 		c.roomSelfVoiceStatus = ""
+		c.roomSelfDiscordUserID = 0
+		c.lastAppliedFailedVersion = 0
 		c.roomVCSyncFailCount = 0
 		c.roomVCSyncNextAttemptAt = time.Time{}
 		c.roomSSEConnected = false
@@ -127,6 +129,7 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 	c.roomLobbyErrorPermanent = state.LobbyErrorPermanent
 	c.roomLobbyRetryAfter = state.LobbyRetryAfter
 	c.roomSelfVoiceStatus = state.SelfVoiceStatus
+	c.roomSelfDiscordUserID = state.SelfDiscordUserID
 	if prevLobbyStatus != state.LobbyStatus || prevLobbyErr != state.LobbyErrorCode {
 		changed = true
 	}
@@ -150,6 +153,7 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 	if state.LobbyStatus == "active" && state.Enabled {
 		c.roomVCSyncFailCount = 0
 		c.roomVCSyncNextAttemptAt = time.Time{}
+		c.lastAppliedFailedVersion = 0
 	}
 
 	// Suppress duplicate POST /lobbies requests while server reports creating.
@@ -163,24 +167,34 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 			c.lastError = state.LobbyErrorCode
 			c.lastRoomVCSyncErr = true
 		}
-		if state.LobbyErrorPermanent {
-			if c.pendingHostVCIntent != nil && *c.pendingHostVCIntent {
+		if c.pendingHostVCIntent != nil && *c.pendingHostVCIntent {
+			// Ignore stale HTTP failure responses from an earlier intent generation.
+			if confirmedIntentGen != 0 && confirmedIntentGen != c.pendingHostVCGen {
+				return shouldLeave, changed, false
+			}
+			if state.LobbyErrorPermanent {
 				c.pendingHostVCIntent = nil
 				c.pendingHostVCRequestedAt = time.Time{}
 				c.roomVCEnabled = false
 				c.userOptedIn = false
 				shouldLeave = c.activeLobbyID != 0
+				return shouldLeave, true, false
+			}
+			if c.lastAppliedFailedVersion != state.Version || c.roomVCSyncNextAttemptAt.IsZero() {
+				c.lastAppliedFailedVersion = state.Version
+				c.roomVCSyncFailCount++
+				now := time.Now()
+				nextAt := state.LobbyRetryAfter
+				if nextAt.IsZero() || !nextAt.After(now) {
+					nextAt = now.Add(voiceSyncRetryBackoff(c.roomVCSyncFailCount))
+				}
+				c.roomVCSyncNextAttemptAt = nextAt
 			}
 			return shouldLeave, true, false
 		}
-		c.roomVCSyncFailCount++
-		now := time.Now()
-		nextAt := state.LobbyRetryAfter
-		if nextAt.IsZero() || !nextAt.After(now) {
-			nextAt = now.Add(voiceSyncRetryBackoff(c.roomVCSyncFailCount))
-		}
-		c.roomVCSyncNextAttemptAt = nextAt
-		return shouldLeave, true, false
+		// No pending host enable intent (e.g. an active lobby failed during 404 recreate,
+		// or caller is a guest): fall through so server Enabled=false triggers normal disconnect.
+		changed = true
 	}
 
 	if c.pendingHostVCIntent != nil {

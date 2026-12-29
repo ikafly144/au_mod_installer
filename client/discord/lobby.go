@@ -1,7 +1,6 @@
 package discord
 
 import (
-	"fmt"
 	"strings"
 
 	discord "github.com/ikafly144/discord_social_sdk"
@@ -68,9 +67,6 @@ func lobbyMemberInfoFromHandle(m *discord.LobbyMemberHandle) proximity.LobbyMemb
 	if user, ok := m.User(); ok {
 		displayName, avatarURL = userDisplayInfo(&user)
 		user.Drop()
-	}
-	if displayName == "" {
-		displayName = fmt.Sprintf("User %d", mID)
 	}
 	return proximity.LobbyMemberInfo{
 		UserID:      mID,
@@ -171,15 +167,12 @@ func (s *DiscordService) GetProximityLobbySnapshot(lobbyID uint64) (*proximity.L
 			displayName, avatarURL = userDisplayInfo(&user)
 			user.Drop()
 		}
-		if displayName == "" {
-			displayName = fmt.Sprintf("User %d", mid)
-		}
 		seenMembers[mid] = true
 		members = append(members, proximity.LobbyMemberInfo{
 			UserID:      mid,
 			DisplayName: displayName,
 			AvatarURL:   avatarURL,
-			Connected:   true,
+			Connected:   false,
 		})
 	}
 

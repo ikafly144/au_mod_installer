@@ -759,13 +759,16 @@ func parseUint64OrZero(raw string) uint64 {
 func roomVoiceStateFromView(view commonrest.RoomView, isAuthorizedHost bool, selfAccountID string) proximity.RoomVoiceState {
 	members := make([]proximity.RoomVoiceMember, 0, len(view.Members))
 	selfVoiceStatus := ""
+	var selfDiscordUserID uint64
 	for _, m := range view.Members {
+		uid := parseUint64OrZero(m.DiscordUserID)
 		if selfAccountID != "" && m.AccountID == selfAccountID {
 			selfVoiceStatus = m.VoiceStatus
+			selfDiscordUserID = uid
 		}
 		members = append(members, proximity.RoomVoiceMember{
 			AccountID:     m.AccountID,
-			DiscordUserID: parseUint64OrZero(m.DiscordUserID),
+			DiscordUserID: uid,
 			ClientID:      m.ClientID,
 			Role:          m.Role,
 			VoiceStatus:   m.VoiceStatus,
@@ -773,19 +776,20 @@ func roomVoiceStateFromView(view commonrest.RoomView, isAuthorizedHost bool, sel
 		})
 	}
 	st := proximity.RoomVoiceState{
-		RoomID:           view.RoomID,
-		RoomKey:          view.RoomKey,
-		State:            view.State,
-		Enabled:          view.Voice.Enabled,
-		Entitled:         view.Voice.Entitled,
-		SelfVoiceStatus:  selfVoiceStatus,
-		VoiceConfig:      view.Voice.Config,
-		HostAccountID:    view.HostAccountID,
-		EffectiveHostID:  view.EffectiveHostClientID,
-		IsAuthorizedHost: isAuthorizedHost,
-		Version:          view.Version,
-		Members:          members,
-		ExpiresAt:        view.ExpiresAt,
+		RoomID:            view.RoomID,
+		RoomKey:           view.RoomKey,
+		State:             view.State,
+		Enabled:           view.Voice.Enabled,
+		Entitled:          view.Voice.Entitled,
+		SelfVoiceStatus:   selfVoiceStatus,
+		SelfDiscordUserID: selfDiscordUserID,
+		VoiceConfig:       view.Voice.Config,
+		HostAccountID:     view.HostAccountID,
+		EffectiveHostID:   view.EffectiveHostClientID,
+		IsAuthorizedHost:  isAuthorizedHost,
+		Version:           view.Version,
+		Members:           members,
+		ExpiresAt:         view.ExpiresAt,
 	}
 	if view.Voice.Lobby != nil {
 		st.DiscordLobbyID = parseUint64OrZero(view.Voice.Lobby.ID)

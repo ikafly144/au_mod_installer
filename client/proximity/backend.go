@@ -54,6 +54,7 @@ type RoomVoiceState struct {
 	LobbyErrorPermanent bool
 	LobbyRetryAfter     time.Time
 	SelfVoiceStatus     string
+	SelfDiscordUserID   uint64
 	VoiceConfig         map[string]string
 	HostAccountID       string
 	EffectiveHostID     int

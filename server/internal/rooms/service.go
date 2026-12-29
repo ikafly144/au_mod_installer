@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -338,21 +339,53 @@ func (s *Service) buildInitialLobbyMembers(ctx context.Context, roomID string, c
 	return initial, overflow, resolved, memberErrors, nil
 }
 
-func (s *Service) recreateLostLobbyLocked(ctx context.Context, room *Room, now time.Time) {
-	if room.Voice.Lobby.RecreatedOn404 {
-		room.Voice.DesiredEnabled = false
-		room.Voice.Enabled = false
-		room.Voice.Entitled = false
-		room.Voice.Lobby.Status = rest.VoiceLobbyStatusFailed
-		room.Voice.Lobby.AttemptCount++
-		room.Voice.Lobby.ErrorCode = rest.VoiceLobbyErrorLobbyNotFound
-		room.Voice.Lobby.ErrorMessage = "discord lobby disappeared after recreate attempt"
-		room.Voice.Lobby.ErrorPermanent = false
-		room.Voice.Lobby.RetryAfter = now.Add(lobbyRetryBackoff(room.Voice.Lobby.AttemptCount))
-		room.Voice.Lobby.UpdatedAt = now
-		resetMembersVoice(room)
-		s.bestEffortReleaseVCSlot(ctx, room.ID)
+func (s *Service) isGuestVoiceAllowed(ctx context.Context, room *Room, accountID, clientVersion string) bool {
+	if room == nil || accountID == room.HostAccountID || s.policy == nil {
+		return true
+	}
+	allowed, err := s.policy.CheckGuestJoin(ctx, accountID, clientVersion)
+	if err != nil {
+		slog.WarnContext(ctx, "Guest join policy check failed", "room_id", room.ID, "account_id", accountID, "error", err)
+		return false
+	}
+	return allowed
+}
+
+func (s *Service) reconcileSaveAfterLobbyCreate(ctx context.Context, roomID, createdLobbyID string) {
+	if createdLobbyID == "" {
 		return
+	}
+	saved, hit, loadErr := s.store.loadRoom(ctx, roomID)
+	if loadErr != nil {
+		slog.WarnContext(ctx, "Could not verify persisted room state after saveRoom error; skipping lobby cleanup", "room_id", roomID, "lobby_id", createdLobbyID, "error", loadErr)
+		return
+	}
+	if hit && saved.State != rest.RoomStateClosed && saved.Voice.Lobby.ID == createdLobbyID {
+		return
+	}
+	s.deleteLobbyOrEnqueue(ctx, createdLobbyID)
+}
+
+func (s *Service) failLobbyNotFoundLocked(ctx context.Context, room *Room, now time.Time, message string) {
+	room.Voice.DesiredEnabled = false
+	room.Voice.Enabled = false
+	room.Voice.Entitled = false
+	room.Voice.Lobby.Status = rest.VoiceLobbyStatusFailed
+	room.Voice.Lobby.CreatingLeaseUntil = time.Time{}
+	room.Voice.Lobby.AttemptCount++
+	room.Voice.Lobby.ErrorCode = rest.VoiceLobbyErrorLobbyNotFound
+	room.Voice.Lobby.ErrorMessage = message
+	room.Voice.Lobby.ErrorPermanent = false
+	room.Voice.Lobby.RetryAfter = now.Add(lobbyRetryBackoff(room.Voice.Lobby.AttemptCount))
+	room.Voice.Lobby.UpdatedAt = now
+	resetMembersVoice(room)
+	s.bestEffortReleaseVCSlot(ctx, room.ID)
+}
+
+func (s *Service) recreateLostLobbyLocked(ctx context.Context, room *Room, now time.Time) string {
+	if room.Voice.Lobby.RecreatedOn404 {
+		s.failLobbyNotFoundLocked(ctx, room, now, "discord lobby disappeared after recreate attempt")
+		return ""
 	}
 
 	room.Voice.Lobby.RecreatedOn404 = true
@@ -369,11 +402,16 @@ func (s *Service) recreateLostLobbyLocked(ctx context.Context, room *Room, now t
 		room.Voice.Lobby.UpdatedAt = now
 		resetMembersVoice(room)
 		s.bestEffortReleaseVCSlot(ctx, room.ID)
-		return
+		return ""
 	}
 
 	candidates := make([]RoomMember, 0, len(room.Members))
-	for _, m := range room.Members {
+	disallowed := make(map[string]bool)
+	for accID, m := range room.Members {
+		if !s.isGuestVoiceAllowed(ctx, room, accID, m.ClientVersion) {
+			disallowed[accID] = true
+			continue
+		}
 		candidates = append(candidates, m)
 	}
 	initial, overflow, resolved, memberErrors, hostErr := s.buildInitialLobbyMembers(ctx, room.ID, candidates, room.HostAccountID)
@@ -390,7 +428,7 @@ func (s *Service) recreateLostLobbyLocked(ctx context.Context, room *Room, now t
 		room.Voice.Lobby.UpdatedAt = now
 		resetMembersVoice(room)
 		s.bestEffortReleaseVCSlot(ctx, room.ID)
-		return
+		return ""
 	}
 
 	lobby, err := s.discord.CreateLobby(ctx, discordapi.CreateLobbyRequest{
@@ -412,13 +450,14 @@ func (s *Service) recreateLostLobbyLocked(ctx context.Context, room *Room, now t
 		room.Voice.Lobby.UpdatedAt = now
 		resetMembersVoice(room)
 		s.bestEffortReleaseVCSlot(ctx, room.ID)
-		return
+		return ""
 	}
 
 	joinedSet := make(map[string]bool, len(initial)+len(overflow))
 	for _, lm := range initial {
 		joinedSet[lm.ID] = true
 	}
+	memberRetryAfter := make(map[string]time.Time)
 	for _, m := range overflow {
 		uid := resolved[m.AccountID]
 		meta := map[string]string{"role": m.Role}
@@ -426,8 +465,14 @@ func (s *Service) recreateLostLobbyLocked(ctx context.Context, room *Room, now t
 			meta["client_id"] = fmt.Sprintf("%d", m.ClientID)
 		}
 		if _, addErr := s.discord.AddLobbyMember(ctx, lobby.ID, uid, meta, 0); addErr != nil {
-			code, _, _, _ := classifyDiscordLobbyError(addErr, 1, now)
+			if errors.Is(addErr, discordapi.ErrNotFound) {
+				// RecreatedOn404 is already true; fail immediately per 404 single-recreate contract.
+				s.failLobbyNotFoundLocked(ctx, room, now, "discord lobby disappeared during overflow member sync after recreate")
+				return ""
+			}
+			code, _, _, retryAt := classifyDiscordLobbyError(addErr, m.VoiceAttempts+1, now)
 			memberErrors[m.AccountID] = code
+			memberRetryAfter[m.AccountID] = retryAt
 			continue
 		}
 		joinedSet[uid] = true
@@ -448,17 +493,29 @@ func (s *Service) recreateLostLobbyLocked(ctx context.Context, room *Room, now t
 	room.Voice.Lobby.UpdatedAt = now
 	room.Voice.Lobby.LastSyncedAt = now
 	for accID, m := range room.Members {
-		if uid := resolved[accID]; uid != "" && joinedSet[uid] {
+		if disallowed[accID] {
+			m.VoiceStatus = rest.MemberVoiceStatusNone
+			m.VoiceError = ""
+			m.VoiceRetryAfter = time.Time{}
+			m.VoiceAttempts = 0
+		} else if uid := resolved[accID]; uid != "" && joinedSet[uid] {
 			m.DiscordUserID = uid
 			m.VoiceStatus = rest.MemberVoiceStatusJoined
 			m.VoiceError = ""
 			m.VoiceRetryAfter = time.Time{}
 			m.VoiceAttempts = 0
 		} else if errCode := memberErrors[accID]; errCode != "" {
+			if uid := resolved[accID]; uid != "" {
+				m.DiscordUserID = uid
+			}
 			m.VoiceStatus = rest.MemberVoiceStatusFailed
 			m.VoiceError = errCode
 			m.VoiceAttempts++
-			m.VoiceRetryAfter = now.Add(lobbyRetryBackoff(m.VoiceAttempts))
+			if retryAt, ok := memberRetryAfter[accID]; ok && !retryAt.IsZero() {
+				m.VoiceRetryAfter = retryAt
+			} else {
+				m.VoiceRetryAfter = now.Add(lobbyRetryBackoff(m.VoiceAttempts))
+			}
 		} else {
 			m.VoiceStatus = rest.MemberVoiceStatusPending
 			m.VoiceError = ""
@@ -466,15 +523,16 @@ func (s *Service) recreateLostLobbyLocked(ctx context.Context, room *Room, now t
 		}
 		room.Members[accID] = m
 	}
+	return lobby.ID
 }
 
-func (s *Service) syncMemberIntoActiveLobbyLocked(ctx context.Context, room *Room, accountID string, now time.Time) string {
+func (s *Service) syncMemberIntoActiveLobbyLocked(ctx context.Context, room *Room, accountID string, now time.Time) (string, string) {
 	member, ok := room.Members[accountID]
 	if !ok {
-		return ""
+		return "", ""
 	}
 	if s.discord == nil || s.identity == nil || room.Voice.Lobby.ID == "" {
-		return ""
+		return "", ""
 	}
 	discordUID, idErr := s.identity.ResolveDiscordSDKUserID(ctx, accountID)
 	if idErr != nil {
@@ -484,7 +542,7 @@ func (s *Service) syncMemberIntoActiveLobbyLocked(ctx context.Context, room *Roo
 		member.VoiceAttempts++
 		member.VoiceRetryAfter = now.Add(lobbyRetryBackoff(member.VoiceAttempts))
 		room.Members[accountID] = member
-		return rest.RoomEventUpdated
+		return rest.RoomEventUpdated, ""
 	}
 	meta := map[string]string{"role": member.Role}
 	if member.ClientID > 0 {
@@ -492,8 +550,8 @@ func (s *Service) syncMemberIntoActiveLobbyLocked(ctx context.Context, room *Roo
 	}
 	if _, addErr := s.discord.AddLobbyMember(ctx, room.Voice.Lobby.ID, discordUID, meta, 0); addErr != nil {
 		if errors.Is(addErr, discordapi.ErrNotFound) {
-			s.recreateLostLobbyLocked(ctx, room, now)
-			return rest.RoomEventVoiceUpdated
+			newLobbyID := s.recreateLostLobbyLocked(ctx, room, now)
+			return rest.RoomEventVoiceUpdated, newLobbyID
 		}
 		code, _, _, retryAt := classifyDiscordLobbyError(addErr, member.VoiceAttempts+1, now)
 		slog.WarnContext(ctx, "Failed to add member to Discord lobby", "room_id", room.ID, "account_id", accountID, "error", addErr)
@@ -503,7 +561,7 @@ func (s *Service) syncMemberIntoActiveLobbyLocked(ctx context.Context, room *Roo
 		member.VoiceAttempts++
 		member.VoiceRetryAfter = retryAt
 		room.Members[accountID] = member
-		return rest.RoomEventUpdated
+		return rest.RoomEventUpdated, ""
 	}
 	member.DiscordUserID = discordUID
 	member.VoiceStatus = rest.MemberVoiceStatusJoined
@@ -511,7 +569,7 @@ func (s *Service) syncMemberIntoActiveLobbyLocked(ctx context.Context, room *Roo
 	member.VoiceRetryAfter = time.Time{}
 	member.VoiceAttempts = 0
 	room.Members[accountID] = member
-	return rest.RoomEventUpdated
+	return rest.RoomEventUpdated, ""
 }
 
 func (s *Service) bestEffortReleaseVCSlot(ctx context.Context, roomID string) {
@@ -548,7 +606,7 @@ func (s *Service) CreateOrJoinRoom(ctx context.Context, accountID, clientVersion
 			if acquired {
 				unlock := s.lockRoom(candidateID)
 				defer unlock()
-				room, err := s.createFreshRoom(ctx, candidateID, roomKey, accountID, vis, req)
+				room, err := s.createFreshRoom(ctx, candidateID, roomKey, accountID, clientVersion, vis, req)
 				if err != nil {
 					_ = s.store.delRoomKey(ctx, roomKey)
 					return nil, err
@@ -579,14 +637,14 @@ func (s *Service) CreateOrJoinRoom(ctx context.Context, accountID, clientVersion
 	roomID := uuid.NewV7().String()
 	unlock := s.lockRoom(roomID)
 	defer unlock()
-	room, err := s.createFreshRoom(ctx, roomID, "", accountID, vis, req)
+	room, err := s.createFreshRoom(ctx, roomID, "", accountID, clientVersion, vis, req)
 	if err != nil {
 		return nil, err
 	}
 	return room.snapshotFor(accountID, s.now().UTC(), true), nil
 }
 
-func (s *Service) createFreshRoom(ctx context.Context, roomID, roomKey, accountID, visibility string, req rest.RoomCreateRequest) (*Room, error) {
+func (s *Service) createFreshRoom(ctx context.Context, roomID, roomKey, accountID, clientVersion, visibility string, req rest.RoomCreateRequest) (*Room, error) {
 	now := s.now().UTC()
 	room := &Room{
 		ID:                    roomID,
@@ -602,12 +660,13 @@ func (s *Service) createFreshRoom(ctx context.Context, roomID, roomKey, accountI
 		},
 		Members: map[string]RoomMember{
 			accountID: {
-				AccountID:    accountID,
-				ClientID:     req.ClientID,
-				HostClientID: req.HostClientID,
-				Role:         rest.RoomRoleHost,
-				JoinedAt:     now,
-				LastSeenAt:   now,
+				AccountID:     accountID,
+				ClientID:      req.ClientID,
+				HostClientID:  req.HostClientID,
+				ClientVersion: clientVersion,
+				Role:          rest.RoomRoleHost,
+				JoinedAt:      now,
+				LastSeenAt:    now,
 			},
 		},
 		CreatedAt: now,
@@ -674,12 +733,13 @@ func (s *Service) JoinRoom(ctx context.Context, accountID, clientVersion, _ stri
 			role = rest.RoomRoleHost
 		}
 		member = RoomMember{
-			AccountID:    accountID,
-			ClientID:     req.ClientID,
-			HostClientID: req.HostClientID,
-			Role:         role,
-			JoinedAt:     now,
-			LastSeenAt:   now,
+			AccountID:     accountID,
+			ClientID:      req.ClientID,
+			HostClientID:  req.HostClientID,
+			ClientVersion: clientVersion,
+			Role:          role,
+			JoinedAt:      now,
+			LastSeenAt:    now,
 		}
 	} else {
 		if req.ClientID > 0 {
@@ -687,6 +747,9 @@ func (s *Service) JoinRoom(ctx context.Context, accountID, clientVersion, _ stri
 		}
 		if req.HostClientID > 0 {
 			member.HostClientID = req.HostClientID
+		}
+		if clientVersion != "" {
+			member.ClientVersion = clientVersion
 		}
 		member.LastSeenAt = now
 	}
@@ -706,8 +769,9 @@ func (s *Service) JoinRoom(ctx context.Context, accountID, clientVersion, _ stri
 		}
 	}
 
+	var recreatedLobbyID string
 	if room.Voice.Enabled && room.Voice.Entitled && room.Voice.Lobby.Status == rest.VoiceLobbyStatusActive && member.VoiceStatus != rest.MemberVoiceStatusJoined {
-		if s.policy != nil {
+		if accountID != room.HostAccountID && s.policy != nil {
 			allowed, err := s.policy.CheckGuestJoin(ctx, accountID, clientVersion)
 			if err != nil {
 				return nil, err
@@ -716,19 +780,32 @@ func (s *Service) JoinRoom(ctx context.Context, accountID, clientVersion, _ stri
 				return nil, ErrFeatureNotEnabled
 			}
 		}
-		if syncEv := s.syncMemberIntoActiveLobbyLocked(ctx, room, accountID, now); syncEv == rest.RoomEventVoiceUpdated {
+		syncEv, newLobbyID := s.syncMemberIntoActiveLobbyLocked(ctx, room, accountID, now)
+		if newLobbyID != "" {
+			recreatedLobbyID = newLobbyID
+		}
+		if syncEv == rest.RoomEventVoiceUpdated {
 			evType = rest.RoomEventVoiceUpdated
 		}
 	} else if room.Voice.Lobby.Status == rest.VoiceLobbyStatusCreating && member.VoiceStatus != rest.MemberVoiceStatusJoined {
+		if accountID != room.HostAccountID && s.policy != nil {
+			allowed, err := s.policy.CheckGuestJoin(ctx, accountID, clientVersion)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				return nil, ErrFeatureNotEnabled
+			}
+		}
 		member.VoiceStatus = rest.MemberVoiceStatusPending
 		room.Members[accountID] = member
 	}
 
-	room.Members[accountID] = member
 	room.Version++
 	room.UpdatedAt = now
 	room.ExpiresAt = now.Add(s.roomTTL)
 	if err := s.store.saveRoom(ctx, room, s.roomTTL, s.memberTimeout); err != nil {
+		s.reconcileSaveAfterLobbyCreate(ctx, room.ID, recreatedLobbyID)
 		return nil, err
 	}
 	s.recordCoPlayers(ctx, room.Members)
@@ -764,9 +841,15 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, clientVersion, _ str
 			room.EffectiveHostClientID = member.ClientID
 		}
 		evType = rest.RoomEventUpdated
+	} else if room.HostAccountID == accountID && room.EffectiveHostClientID == 0 && member.ClientID > 0 {
+		room.EffectiveHostClientID = member.ClientID
+		evType = rest.RoomEventUpdated
 	}
 	if req.HostClientID > 0 {
 		member.HostClientID = req.HostClientID
+	}
+	if clientVersion != "" {
+		member.ClientVersion = clientVersion
 	}
 	member.LastSeenAt = now
 	room.Members[accountID] = member
@@ -816,6 +899,7 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, clientVersion, _ str
 		}
 	}
 
+	var recreatedLobbyID string
 	if room.Voice.Enabled && room.Voice.Entitled && room.Voice.Lobby.Status == rest.VoiceLobbyStatusActive && member.VoiceStatus != rest.MemberVoiceStatusJoined {
 		shouldAttempt := member.VoiceStatus == "" ||
 			member.VoiceStatus == rest.MemberVoiceStatusNone ||
@@ -832,7 +916,11 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, clientVersion, _ str
 				}
 			}
 			if allowed {
-				if syncEv := s.syncMemberIntoActiveLobbyLocked(ctx, room, accountID, now); syncEv != "" {
+				syncEv, newLobbyID := s.syncMemberIntoActiveLobbyLocked(ctx, room, accountID, now)
+				if newLobbyID != "" {
+					recreatedLobbyID = newLobbyID
+				}
+				if syncEv != "" {
 					if syncEv == rest.RoomEventVoiceUpdated || evType == "" {
 						evType = syncEv
 					}
@@ -868,6 +956,7 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, clientVersion, _ str
 		room.Version++
 	}
 	if err := s.store.saveRoom(ctx, room, s.roomTTL, s.memberTimeout); err != nil {
+		s.reconcileSaveAfterLobbyCreate(ctx, room.ID, recreatedLobbyID)
 		return nil, err
 	}
 	if lobbyToDelete != "" {
@@ -1097,6 +1186,16 @@ func (s *Service) UpdateVoice(ctx context.Context, accountID, clientVersion, _ s
 		if room.Voice.Lobby.Status == rest.VoiceLobbyStatusFailed &&
 			!room.Voice.Lobby.RetryAfter.IsZero() &&
 			now.Before(room.Voice.Lobby.RetryAfter) {
+			if configUpdated {
+				room.Version++
+				room.UpdatedAt = now
+				room.ExpiresAt = now.Add(s.roomTTL)
+				if err := s.store.saveRoom(ctx, room, s.roomTTL, s.memberTimeout); err != nil {
+					unlock()
+					return nil, err
+				}
+				s.store.publishEvent(ctx, room.ID, s.newEvent(rest.RoomEventVoiceUpdated, room, accountID, "", now))
+			}
 			snap := room.snapshotFor(accountID, now, true)
 			unlock()
 			return snap, nil
@@ -1164,14 +1263,19 @@ func (s *Service) UpdateVoice(ctx context.Context, accountID, clientVersion, _ s
 		room.Voice.Lobby.ErrorPermanent = false
 		room.Voice.Lobby.RetryAfter = time.Time{}
 		room.Voice.Lobby.UpdatedAt = now
+		candidates := make([]RoomMember, 0, len(room.Members))
 		for accID, m := range room.Members {
+			if !s.isGuestVoiceAllowed(ctx, room, accID, m.ClientVersion) {
+				m.VoiceStatus = rest.MemberVoiceStatusNone
+				m.VoiceError = ""
+				m.VoiceRetryAfter = time.Time{}
+				room.Members[accID] = m
+				continue
+			}
 			m.VoiceStatus = rest.MemberVoiceStatusPending
 			m.VoiceError = ""
 			m.VoiceRetryAfter = time.Time{}
 			room.Members[accID] = m
-		}
-		candidates := make([]RoomMember, 0, len(room.Members))
-		for _, m := range room.Members {
 			candidates = append(candidates, m)
 		}
 		hostAccountID := room.HostAccountID
@@ -1219,7 +1323,8 @@ func (s *Service) UpdateVoice(ctx context.Context, accountID, clientVersion, _ s
 			if createdLobby != nil {
 				s.deleteLobbyOrEnqueue(ctx, createdLobby.ID)
 			}
-			s.bestEffortReleaseVCSlot(ctx, roomID)
+			// Do not release the VC slot without confirming generation ownership; a newer
+			// generation may already own it, and any stalled creating lease is reaped by Reaper.
 			return nil, rErr
 		}
 		if !rHit || reloaded.State == rest.RoomStateClosed {
@@ -1227,7 +1332,9 @@ func (s *Service) UpdateVoice(ctx context.Context, accountID, clientVersion, _ s
 			if createdLobby != nil {
 				s.deleteLobbyOrEnqueue(ctx, createdLobby.ID)
 			}
-			s.bestEffortReleaseVCSlot(ctx, roomID)
+			if !rHit || reloaded.Voice.Lobby.Generation == opGen {
+				s.bestEffortReleaseVCSlot(ctx, roomID)
+			}
 			return nil, ErrRoomClosed
 		}
 		if reloaded.Voice.Lobby.Generation != opGen || !reloaded.Voice.DesiredEnabled {
@@ -1280,58 +1387,124 @@ func (s *Service) UpdateVoice(ctx context.Context, accountID, clientVersion, _ s
 		for _, lm := range initial {
 			joinedSet[lm.ID] = true
 		}
+		// Remove any initial candidates that left or were kicked while POST /lobbies was in flight.
+		for _, c := range candidates {
+			uid := resolved[c.AccountID]
+			if uid == "" || !joinedSet[uid] {
+				continue
+			}
+			if _, stillMember := reloaded.Members[c.AccountID]; !stillMember {
+				s.bestEffortRemoveLobbyMember(ctx, createdLobby.ID, uid)
+				delete(joinedSet, uid)
+			}
+		}
+
+		memberRetryAfter := make(map[string]time.Time)
+		recreatedBy404 := false
+		finalLobbyID := createdLobby.ID
+		reloaded.Voice.Lobby.RecreatedOn404 = false
 		for _, m := range overflow {
+			curMember, stillMember := reloaded.Members[m.AccountID]
+			if !stillMember {
+				continue
+			}
 			uid := resolved[m.AccountID]
-			meta := map[string]string{"role": m.Role}
-			if m.ClientID > 0 {
-				meta["client_id"] = fmt.Sprintf("%d", m.ClientID)
+			meta := map[string]string{"role": curMember.Role}
+			if curMember.ClientID > 0 {
+				meta["client_id"] = fmt.Sprintf("%d", curMember.ClientID)
 			}
 			if _, addErr := s.discord.AddLobbyMember(ctx, createdLobby.ID, uid, meta, 0); addErr != nil {
-				code, _, _, _ := classifyDiscordLobbyError(addErr, 1, finishNow)
+				if errors.Is(addErr, discordapi.ErrNotFound) {
+					reloaded.Voice.Lobby.ID = createdLobby.ID
+					finalLobbyID = s.recreateLostLobbyLocked(ctx, reloaded, finishNow)
+					recreatedBy404 = true
+					break
+				}
+				code, _, _, retryAt := classifyDiscordLobbyError(addErr, curMember.VoiceAttempts+1, finishNow)
 				memberErrors[m.AccountID] = code
+				memberRetryAfter[m.AccountID] = retryAt
 				continue
 			}
 			joinedSet[uid] = true
 		}
 
-		reloaded.Voice.Enabled = true
-		reloaded.Voice.Entitled = true
-		reloaded.Voice.DesiredEnabled = true
-		reloaded.Voice.Lobby.ID = createdLobby.ID
-		reloaded.Voice.Lobby.Status = rest.VoiceLobbyStatusActive
-		reloaded.Voice.Lobby.CreatingLeaseUntil = time.Time{}
-		reloaded.Voice.Lobby.AttemptCount = 0
-		reloaded.Voice.Lobby.RecreatedOn404 = false
-		reloaded.Voice.Lobby.ErrorCode = ""
-		reloaded.Voice.Lobby.ErrorMessage = ""
-		reloaded.Voice.Lobby.ErrorPermanent = false
-		reloaded.Voice.Lobby.RetryAfter = time.Time{}
-		reloaded.Voice.Lobby.CreatedAt = finishNow
-		reloaded.Voice.Lobby.UpdatedAt = finishNow
-		reloaded.Voice.Lobby.LastSyncedAt = finishNow
-		for accID, m := range reloaded.Members {
-			if uid := resolved[accID]; uid != "" && joinedSet[uid] {
-				m.DiscordUserID = uid
-				m.VoiceStatus = rest.MemberVoiceStatusJoined
-				m.VoiceError = ""
-				m.VoiceRetryAfter = time.Time{}
-				m.VoiceAttempts = 0
-			} else if code := memberErrors[accID]; code != "" {
-				m.VoiceStatus = rest.MemberVoiceStatusFailed
-				m.VoiceError = code
-				m.VoiceAttempts++
-				m.VoiceRetryAfter = finishNow.Add(lobbyRetryBackoff(m.VoiceAttempts))
-			} else {
-				m.VoiceStatus = rest.MemberVoiceStatusPending
-				m.VoiceError = ""
-				m.VoiceRetryAfter = time.Time{}
+		if !recreatedBy404 {
+			configSynced := true
+			if !maps.Equal(cfgCopy, reloaded.Voice.Config) {
+				if _, patchErr := s.discord.UpdateLobby(ctx, createdLobby.ID, discordapi.UpdateLobbyRequest{
+					Metadata:           cloneStringMap(reloaded.Voice.Config),
+					IdleTimeoutSeconds: int(s.roomTTL.Seconds()),
+				}); patchErr != nil {
+					if errors.Is(patchErr, discordapi.ErrNotFound) {
+						reloaded.Voice.Lobby.ID = createdLobby.ID
+						finalLobbyID = s.recreateLostLobbyLocked(ctx, reloaded, finishNow)
+						recreatedBy404 = true
+					} else {
+						slog.WarnContext(ctx, "Failed to sync concurrent config update after Discord lobby creation", "room_id", reloaded.ID, "lobby_id", createdLobby.ID, "error", patchErr)
+						configSynced = false
+					}
+				}
 			}
-			reloaded.Members[accID] = m
+
+			if !recreatedBy404 {
+				reloaded.Voice.Enabled = true
+				reloaded.Voice.Entitled = true
+				reloaded.Voice.DesiredEnabled = true
+				reloaded.Voice.Lobby.ID = createdLobby.ID
+				reloaded.Voice.Lobby.Status = rest.VoiceLobbyStatusActive
+				reloaded.Voice.Lobby.CreatingLeaseUntil = time.Time{}
+				reloaded.Voice.Lobby.AttemptCount = 0
+				reloaded.Voice.Lobby.RecreatedOn404 = false
+				reloaded.Voice.Lobby.ErrorCode = ""
+				reloaded.Voice.Lobby.ErrorMessage = ""
+				reloaded.Voice.Lobby.ErrorPermanent = false
+				reloaded.Voice.Lobby.RetryAfter = time.Time{}
+				reloaded.Voice.Lobby.CreatedAt = finishNow
+				reloaded.Voice.Lobby.UpdatedAt = finishNow
+				if configSynced {
+					reloaded.Voice.Lobby.LastSyncedAt = finishNow
+				} else {
+					reloaded.Voice.Lobby.LastSyncedAt = time.Time{}
+				}
+				for accID, m := range reloaded.Members {
+					if !s.isGuestVoiceAllowed(ctx, reloaded, accID, m.ClientVersion) {
+						m.VoiceStatus = rest.MemberVoiceStatusNone
+						m.VoiceError = ""
+						m.VoiceRetryAfter = time.Time{}
+						m.VoiceAttempts = 0
+					} else if uid := resolved[accID]; uid != "" && joinedSet[uid] {
+						m.DiscordUserID = uid
+						m.VoiceStatus = rest.MemberVoiceStatusJoined
+						m.VoiceError = ""
+						m.VoiceRetryAfter = time.Time{}
+						m.VoiceAttempts = 0
+					} else if code := memberErrors[accID]; code != "" {
+						if uid := resolved[accID]; uid != "" {
+							m.DiscordUserID = uid
+						}
+						m.VoiceStatus = rest.MemberVoiceStatusFailed
+						m.VoiceError = code
+						m.VoiceAttempts++
+						if retryAt, ok := memberRetryAfter[accID]; ok && !retryAt.IsZero() {
+							m.VoiceRetryAfter = retryAt
+						} else {
+							m.VoiceRetryAfter = finishNow.Add(lobbyRetryBackoff(m.VoiceAttempts))
+						}
+					} else {
+						m.VoiceStatus = rest.MemberVoiceStatusPending
+						m.VoiceError = ""
+						m.VoiceRetryAfter = time.Time{}
+					}
+					reloaded.Members[accID] = m
+				}
+			}
 		}
+
 		reloaded.Version++
 		reloaded.UpdatedAt = finishNow
 		reloaded.ExpiresAt = finishNow.Add(s.roomTTL)
 		if err := s.store.saveRoom(ctx, reloaded, s.roomTTL, s.memberTimeout); err != nil {
+			s.reconcileSaveAfterLobbyCreate(ctx, reloaded.ID, finalLobbyID)
 			unlock()
 			return nil, err
 		}
@@ -1364,12 +1537,13 @@ func (s *Service) UpdateVoice(ctx context.Context, accountID, clientVersion, _ s
 		return snap, nil
 
 	case wantEnabled && room.Voice.Lobby.Status == rest.VoiceLobbyStatusActive && configUpdated && s.discord != nil && room.Voice.Lobby.ID != "":
+		var recreatedLobbyID string
 		if _, err := s.discord.UpdateLobby(ctx, room.Voice.Lobby.ID, discordapi.UpdateLobbyRequest{
 			Metadata:           cloneStringMap(room.Voice.Config),
 			IdleTimeoutSeconds: int(s.roomTTL.Seconds()),
 		}); err != nil {
 			if errors.Is(err, discordapi.ErrNotFound) {
-				s.recreateLostLobbyLocked(ctx, room, now)
+				recreatedLobbyID = s.recreateLostLobbyLocked(ctx, room, now)
 			} else {
 				slog.WarnContext(ctx, "Failed to sync Discord lobby metadata update", "room_id", room.ID, "error", err)
 			}
@@ -1377,6 +1551,19 @@ func (s *Service) UpdateVoice(ctx context.Context, accountID, clientVersion, _ s
 			room.Voice.Lobby.LastSyncedAt = now
 			room.Voice.Lobby.UpdatedAt = now
 		}
+
+		room.Version++
+		room.UpdatedAt = now
+		room.ExpiresAt = now.Add(s.roomTTL)
+		if err := s.store.saveRoom(ctx, room, s.roomTTL, s.memberTimeout); err != nil {
+			s.reconcileSaveAfterLobbyCreate(ctx, room.ID, recreatedLobbyID)
+			unlock()
+			return nil, err
+		}
+		s.store.publishEvent(ctx, room.ID, s.newEvent(rest.RoomEventVoiceUpdated, room, accountID, "", now))
+		snap := room.snapshotFor(accountID, now, true)
+		unlock()
+		return snap, nil
 	}
 
 	room.Version++

@@ -108,6 +108,8 @@ type Controller struct {
 	roomLobbyErrorPermanent    bool
 	roomLobbyRetryAfter        time.Time
 	roomSelfVoiceStatus        string
+	roomSelfDiscordUserID      uint64
+	lastAppliedFailedVersion   uint64
 	roomVCSyncFailCount        int
 	roomVCSyncNextAttemptAt    time.Time
 	roomCallEpochFloor         uint64
@@ -403,6 +405,8 @@ func (c *Controller) detachRoomSessionLocked() (oldRoomID string, cancelSSE cont
 	c.roomLobbyErrorPermanent = false
 	c.roomLobbyRetryAfter = time.Time{}
 	c.roomSelfVoiceStatus = ""
+	c.roomSelfDiscordUserID = 0
+	c.lastAppliedFailedVersion = 0
 	c.roomVCSyncFailCount = 0
 	c.roomVCSyncNextAttemptAt = time.Time{}
 	c.lobbyWaitStartedAt = time.Time{}

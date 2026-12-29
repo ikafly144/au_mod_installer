@@ -585,8 +585,56 @@ func (c *Controller) SnapshotViewState() ViewState {
 		})
 	}
 
+	appendNonVCPlayer := func(up PlayerState) {
+		if up.Disconnected {
+			return
+		}
+		inGameName := strings.TrimSpace(up.Name)
+		displayName := inGameName
+		if displayName == "" {
+			if up.PlayerID >= 0 {
+				displayName = fmt.Sprintf("Player %d", up.PlayerID)
+			} else {
+				displayName = fmt.Sprintf("Client %d", up.ClientID)
+			}
+		}
+		displayAsGhost := false
+		if inActiveMatch {
+			if localIsGhost {
+				displayAsGhost = up.IsDead
+			} else if key, ok := playerTrackKey(up); ok {
+				displayAsGhost = revealedDead[key]
+			}
+		}
+		vs.Participants = append(vs.Participants, ParticipantView{
+			UserID:          0,
+			ClientID:        up.ClientID,
+			PlayerID:        up.PlayerID,
+			DisplayName:     displayName,
+			IsSelf:          false,
+			IsLinked:        true,
+			IsConnectedToVC: false,
+			InGameName:      inGameName,
+			ColorID:         up.ColorID,
+			BodyColorHex:    up.BodyColor,
+			ShadowColorHex:  up.ShadowColor,
+			DisplayAsGhost:  displayAsGhost,
+			UserVolumePct:   100,
+		})
+	}
+
+	var nonVCLinkedPlayers []PlayerState
 	if lobbySnap != nil {
 		for _, mem := range lobbySnap.Members {
+			isSelf := localUID != 0 && mem.UserID == localUID
+			if !isSelf && !voiceSet[mem.UserID] {
+				// Bot-managed lobbies list all room members even before they join the voice call.
+				// Keep unconnected members out of the VC-connected list; show in-game players as non-VC.
+				if lp := linked[mem.UserID]; lp != nil {
+					nonVCLinkedPlayers = append(nonVCLinkedPlayers, *lp)
+				}
+				continue
+			}
 			appendMember(mem.UserID, mem.DisplayName, mem.AvatarURL, lobbySnap.VoiceStates[mem.UserID])
 		}
 		for _, uid := range lobbySnap.VoiceParticipants {
@@ -604,42 +652,21 @@ func (c *Controller) SnapshotViewState() ViewState {
 		appendMember(localUID, "", "", VoiceParticipantState{})
 	}
 	if vs.ConnectedToVCRoom && snap != nil {
+		seenNonVC := make(map[int]bool, len(nonVCLinkedPlayers)+len(unlinked))
+		for _, lp := range nonVCLinkedPlayers {
+			if lp.ClientID > 0 {
+				if seenNonVC[lp.ClientID] {
+					continue
+				}
+				seenNonVC[lp.ClientID] = true
+			}
+			appendNonVCPlayer(lp)
+		}
 		for _, up := range unlinked {
-			if up.Disconnected {
+			if up.ClientID > 0 && seenNonVC[up.ClientID] {
 				continue
 			}
-			inGameName := strings.TrimSpace(up.Name)
-			displayName := inGameName
-			if displayName == "" {
-				if up.PlayerID >= 0 {
-					displayName = fmt.Sprintf("Player %d", up.PlayerID)
-				} else {
-					displayName = fmt.Sprintf("Client %d", up.ClientID)
-				}
-			}
-			displayAsGhost := false
-			if inActiveMatch {
-				if localIsGhost {
-					displayAsGhost = up.IsDead
-				} else if key, ok := playerTrackKey(up); ok {
-					displayAsGhost = revealedDead[key]
-				}
-			}
-			vs.Participants = append(vs.Participants, ParticipantView{
-				UserID:          0,
-				ClientID:        up.ClientID,
-				PlayerID:        up.PlayerID,
-				DisplayName:     displayName,
-				IsSelf:          false,
-				IsLinked:        true,
-				IsConnectedToVC: false,
-				InGameName:      inGameName,
-				ColorID:         up.ColorID,
-				BodyColorHex:    up.BodyColor,
-				ShadowColorHex:  up.ShadowColor,
-				DisplayAsGhost:  displayAsGhost,
-				UserVolumePct:   100,
-			})
+			appendNonVCPlayer(up)
 		}
 	}
 	sort.Slice(vs.Participants, func(i, j int) bool {
