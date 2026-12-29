@@ -1570,7 +1570,7 @@ func TestRouter_RoomsV3RoutesAndSSE(t *testing.T) {
 	dlResp.Body.Close()
 	assert.Equal(t, []byte("v3-pack"), dlOut.Aupack)
 
-	// Revoke temporary link: external link returns 404 while DiscordJoinURL still downloads.
+	// Revoke temporary link: external link returns 410 Gone while DiscordJoinURL still downloads.
 	delLinkReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/v3/rooms/"+roomID+"/join-link", nil)
 	require.NoError(t, err)
 	delLinkReq.Header.Set("Authorization", "Bearer "+hostAcc.AccessToken)
@@ -1581,8 +1581,13 @@ func TestRouter_RoomsV3RoutesAndSSE(t *testing.T) {
 
 	revokedResp, err := ts.Client().Get(linkOut.URL + "?download=1")
 	require.NoError(t, err)
-	assert.Equal(t, http.StatusNotFound, revokedResp.StatusCode)
+	assert.Equal(t, http.StatusGone, revokedResp.StatusCode)
 	revokedResp.Body.Close()
+
+	unknownResp, err := ts.Client().Get(ts.URL + "/api/v3/join/AAAAAAAAAAAAAAAAAAAAAAAA?download=1")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, unknownResp.StatusCode)
+	unknownResp.Body.Close()
 
 	discordDlResp, err := ts.Client().Get(shareOut.DiscordJoinURL + "?download=1")
 	require.NoError(t, err)

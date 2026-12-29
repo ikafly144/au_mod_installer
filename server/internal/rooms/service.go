@@ -311,7 +311,7 @@ func (s *Service) revokeDiscordTokenLocked(ctx context.Context, room *Room) {
 	if room == nil || room.Share == nil || room.Share.DiscordToken == "" {
 		return
 	}
-	_ = s.store.deleteJoinToken(ctx, room.Share.DiscordToken)
+	_ = s.store.revokeJoinToken(ctx, room.Share.DiscordToken)
 	room.Share.DiscordToken = ""
 }
 
@@ -940,11 +940,14 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, clientVersion, _ str
 				evType = rest.RoomEventUpdated
 			}
 		}
+		staleShareGen := req.ShareGeneration != nil &&
+			((room.Share != nil && *req.ShareGeneration != room.Share.Generation) ||
+				(room.Share == nil && *req.ShareGeneration != room.ShareGeneration))
 		if req.Visibility != "" {
 			if req.Visibility != rest.RoomVisibilityPublic && req.Visibility != rest.RoomVisibilityInviteOnly {
 				return nil, fmt.Errorf("%w: invalid room visibility", ErrInvalidInput)
 			}
-			if room.Visibility != req.Visibility {
+			if !staleShareGen && room.Visibility != req.Visibility {
 				room.Visibility = req.Visibility
 				evType = rest.RoomEventUpdated
 			}
@@ -964,7 +967,7 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, clientVersion, _ str
 			}
 		}
 		if room.Share != nil {
-			if req.FriendsOpen != nil && room.Share.FriendsOpen != *req.FriendsOpen {
+			if req.FriendsOpen != nil && !staleShareGen && room.Share.FriendsOpen != *req.FriendsOpen {
 				room.Share.FriendsOpen = *req.FriendsOpen
 				if !room.Share.FriendsOpen {
 					s.revokeDiscordTokenLocked(ctx, room)
@@ -983,14 +986,14 @@ func (s *Service) Heartbeat(ctx context.Context, accountID, clientVersion, _ str
 				}
 				// Never extend manual temporary join link TTL on heartbeat; prune if expired.
 				if room.Share.ActiveLink != nil && !now.Before(room.Share.ActiveLink.ExpiresAt) {
-					_ = s.store.deleteJoinToken(ctx, room.Share.ActiveLink.Token)
+					_ = s.store.revokeJoinToken(ctx, room.Share.ActiveLink.Token)
 					room.Share.ActiveLink = nil
 					evType = rest.RoomEventUpdated
 				}
 			} else {
 				s.revokeDiscordTokenLocked(ctx, room)
 				if room.Share.ActiveLink != nil {
-					_ = s.store.deleteJoinToken(ctx, room.Share.ActiveLink.Token)
+					_ = s.store.revokeJoinToken(ctx, room.Share.ActiveLink.Token)
 				}
 				room.ShareGeneration++
 				room.Share = nil
@@ -1743,14 +1746,14 @@ func (s *Service) PutShare(ctx context.Context, accountID, ip, roomID string, au
 		share.ExpiresAt = now.Add(s.shareTTL)
 		share.FriendsOpen = friendsOpen
 		if share.ActiveLink != nil && !now.Before(share.ActiveLink.ExpiresAt) {
-			_ = s.store.deleteJoinToken(ctx, share.ActiveLink.Token)
+			_ = s.store.revokeJoinToken(ctx, share.ActiveLink.Token)
 			share.ActiveLink = nil
 		}
 	} else {
 		if room.Share != nil {
 			s.revokeDiscordTokenLocked(ctx, room)
 			if room.Share.ActiveLink != nil {
-				_ = s.store.deleteJoinToken(ctx, room.Share.ActiveLink.Token)
+				_ = s.store.revokeJoinToken(ctx, room.Share.ActiveLink.Token)
 			}
 		}
 		room.ShareGeneration++
@@ -1857,11 +1860,23 @@ func (s *Service) CreateJoinLink(ctx context.Context, accountID, ip, roomID stri
 	room.Version++
 	room.UpdatedAt = now
 	if err := s.store.saveRoom(ctx, room, s.roomTTL, s.memberTimeout); err != nil {
-		_ = s.store.deleteJoinToken(ctx, token)
+		// saveRoom may fail on index ZAdd after the room JSON SET already succeeded.
+		// Reload the persisted room before deciding whether the new token is unused.
+		persisted, hit, loadErr := s.store.loadRoom(ctx, room.ID)
+		if loadErr == nil {
+			persistedNew := hit && persisted.Share != nil && persisted.Share.ActiveLink != nil && persisted.Share.ActiveLink.Token == token
+			if persistedNew {
+				if oldToken != "" && oldToken != token {
+					_ = s.store.revokeJoinToken(ctx, oldToken)
+				}
+			} else {
+				_ = s.store.deleteJoinToken(ctx, token)
+			}
+		}
 		return nil, err
 	}
 	if oldToken != "" && oldToken != token {
-		_ = s.store.deleteJoinToken(ctx, oldToken)
+		_ = s.store.revokeJoinToken(ctx, oldToken)
 	}
 	s.store.publishEvent(ctx, room.ID, s.newEvent(rest.RoomEventUpdated, room, accountID, "", now))
 	return link, nil
@@ -1895,7 +1910,7 @@ func (s *Service) RevokeJoinLink(ctx context.Context, accountID, roomID string) 
 	if err := s.store.saveRoom(ctx, room, s.roomTTL, s.memberTimeout); err != nil {
 		return err
 	}
-	_ = s.store.deleteJoinToken(ctx, oldToken)
+	_ = s.store.revokeJoinToken(ctx, oldToken)
 	s.store.publishEvent(ctx, room.ID, s.newEvent(rest.RoomEventUpdated, room, accountID, "", now))
 	return nil
 }
@@ -1921,7 +1936,7 @@ func (s *Service) DeleteShare(ctx context.Context, accountID, roomID string) err
 	if room.Share != nil {
 		s.revokeDiscordTokenLocked(ctx, room)
 		if room.Share.ActiveLink != nil {
-			_ = s.store.deleteJoinToken(ctx, room.Share.ActiveLink.Token)
+			_ = s.store.revokeJoinToken(ctx, room.Share.ActiveLink.Token)
 		}
 	}
 	now := s.now().UTC()
@@ -1998,9 +2013,11 @@ func (s *Service) resolveJoinToken(ctx context.Context, ip, token string) (*Room
 	if !hit {
 		return nil, nil, ErrJoinTokenNotFound
 	}
+	if rec.Revoked {
+		return nil, nil, ErrJoinTokenExpired
+	}
 	now := s.now().UTC()
 	if !now.Before(rec.ExpiresAt) {
-		_ = s.store.deleteJoinToken(ctx, token)
 		return nil, nil, ErrJoinTokenExpired
 	}
 	room, roomHit, err := s.store.loadRoom(ctx, rec.RoomID)

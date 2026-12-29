@@ -1031,16 +1031,20 @@ func TestService_TemporaryJoinLinksLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, link1.Token, link2.Token)
 	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link1.Token)
-	assert.ErrorIs(t, err, ErrJoinTokenNotFound)
+	assert.ErrorIs(t, err, ErrJoinTokenExpired)
 	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link2.Token)
 	require.NoError(t, err)
+
+	// Truly unknown token (valid 24-char format) returns ErrJoinTokenNotFound (404).
+	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", "AAAAAAAAAAAAAAAAAAAAAAAA")
+	assert.ErrorIs(t, err, ErrJoinTokenNotFound)
 
 	// Invite token issued for friend works independently of share link revoke.
 	invTok, err := svc.IssueInviteJoinToken(ctx, roomID, "h1", "friend-1", 5*time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, svc.RevokeJoinLink(ctx, "h1", roomID))
 	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link2.Token)
-	assert.ErrorIs(t, err, ErrJoinTokenNotFound)
+	assert.ErrorIs(t, err, ErrJoinTokenExpired)
 	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", share.DiscordToken)
 	require.NoError(t, err)
 	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", invTok)
@@ -1068,7 +1072,7 @@ func TestService_TemporaryJoinLinksLifecycle(t *testing.T) {
 	assert.False(t, hbOff.Room.Share.FriendsOpen)
 	assert.Empty(t, hbOff.Room.Share.DiscordJoinURL)
 	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", share.DiscordToken)
-	assert.ErrorIs(t, err, ErrJoinTokenNotFound)
+	assert.ErrorIs(t, err, ErrJoinTokenExpired)
 	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link3.Token)
 	require.NoError(t, err)
 	_, err = svc.IssueInviteJoinToken(ctx, roomID, "h1", "friend-2", 5*time.Minute)
@@ -1077,7 +1081,7 @@ func TestService_TemporaryJoinLinksLifecycle(t *testing.T) {
 	// Past 15 minutes (8m + 8m = 16m), link3 expires even though room & share are alive (room TTL renewed at +8m).
 	now = now.Add(8 * time.Minute)
 	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", link3.Token)
-	assert.True(t, errors.Is(err, ErrJoinTokenNotFound) || errors.Is(err, ErrJoinTokenExpired))
+	assert.ErrorIs(t, err, ErrJoinTokenExpired)
 
 	// Re-enabling FriendsOpen=true mints a fresh DiscordToken; DeleteShare invalidates everything via ShareGeneration.
 	friendsOn := true
@@ -1095,4 +1099,123 @@ func TestService_TemporaryJoinLinksLifecycle(t *testing.T) {
 	require.NoError(t, svc.DeleteShare(ctx, "h1", roomID))
 	_, err = svc.GetJoinDownloadByToken(ctx, "198.51.100.9", invTok2)
 	assert.ErrorIs(t, err, ErrJoinTokenExpired)
+}
+
+func TestService_HeartbeatStaleShareGenerationIgnored(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 5, 0, 0, 0, time.UTC)
+	vk := valkey.NewMemoryStore()
+	vk.SetClock(func() time.Time { return now })
+	defer vk.Close()
+
+	svc, err := NewService(ServiceOptions{
+		Valkey: vk,
+		Now:    func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer svc.Close()
+
+	snap, err := svc.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{
+		ClientID:     1,
+		HostClientID: 1,
+		Visibility:   rest.RoomVisibilityPublic,
+		Room:         rest.RoomInfo{LobbyCode: "STALE1", ServerIP: "1.2.3.4", ServerPort: 22023},
+	})
+	require.NoError(t, err)
+	roomID := snap.Room.RoomID
+
+	publicShare, err := svc.PutShare(ctx, "h1", "198.51.100.1", roomID, []byte("pack-pub"), rest.RoomVisibilityPublic, true, nil)
+	require.NoError(t, err)
+	oldGen := publicShare.Generation
+
+	require.NoError(t, svc.DeleteShare(ctx, "h1", roomID))
+	privateShare, err := svc.PutShare(ctx, "h1", "198.51.100.1", roomID, []byte("pack-priv"), rest.RoomVisibilityInviteOnly, false, nil)
+	require.NoError(t, err)
+	require.Greater(t, privateShare.Generation, oldGen)
+
+	// Delayed heartbeat from the previous public share generation must NOT revert visibility or FriendsOpen.
+	friendsOn := true
+	hbSnap, err := svc.Heartbeat(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomHeartbeatRequest{
+		ClientID:        1,
+		HostClientID:    1,
+		Visibility:      rest.RoomVisibilityPublic,
+		FriendsOpen:     &friendsOn,
+		ShareGeneration: &oldGen,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, rest.RoomVisibilityInviteOnly, hbSnap.Room.Visibility)
+	require.NotNil(t, hbSnap.Room.Share)
+	assert.False(t, hbSnap.Room.Share.FriendsOpen)
+	assert.Equal(t, privateShare.Generation, hbSnap.Room.Share.ShareGeneration)
+	assert.Empty(t, hbSnap.Room.Share.DiscordJoinURL)
+}
+
+type failOnceZAddStore struct {
+	*valkey.MemoryStore
+	mu     sync.Mutex
+	armed  bool
+	failed bool
+}
+
+func (f *failOnceZAddStore) ZAdd(ctx context.Context, key string, member string, score int64) error {
+	f.mu.Lock()
+	shouldFail := f.armed && !f.failed
+	if shouldFail {
+		f.failed = true
+	}
+	f.mu.Unlock()
+	if shouldFail {
+		return errors.New("injected zadd failure")
+	}
+	return f.MemoryStore.ZAdd(ctx, key, member, score)
+}
+
+func TestService_CreateJoinLinkZAddFailureKeepsPersistedToken(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 5, 0, 0, 0, time.UTC)
+	baseVK := valkey.NewMemoryStore()
+	baseVK.SetClock(func() time.Time { return now })
+	defer baseVK.Close()
+	vk := &failOnceZAddStore{MemoryStore: baseVK}
+
+	svc, err := NewService(ServiceOptions{
+		Valkey: vk,
+		Now:    func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer svc.Close()
+
+	snap, err := svc.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{
+		ClientID:     1,
+		HostClientID: 1,
+		Visibility:   rest.RoomVisibilityInviteOnly,
+		Room:         rest.RoomInfo{LobbyCode: "ZADD01", ServerIP: "1.2.3.4", ServerPort: 22023},
+	})
+	require.NoError(t, err)
+	roomID := snap.Room.RoomID
+
+	_, err = svc.PutShare(ctx, "h1", "198.51.100.1", roomID, []byte("pack-zadd"), rest.RoomVisibilityInviteOnly, false, nil)
+	require.NoError(t, err)
+
+	vk.mu.Lock()
+	vk.armed = true
+	vk.mu.Unlock()
+
+	_, err = svc.CreateJoinLink(ctx, "h1", "198.51.100.1", roomID)
+	require.Error(t, err)
+
+	// Because the room JSON SET succeeded before ZAdd failed, ActiveLink points to the new token
+	// and that token must remain downloadable rather than being deleted.
+	hbSnap, err := svc.Heartbeat(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomHeartbeatRequest{
+		ClientID:     1,
+		HostClientID: 1,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, hbSnap.Room.Share)
+	require.NotNil(t, hbSnap.Room.Share.JoinLink)
+	_, tok, ok := strings.Cut(hbSnap.Room.Share.JoinLink.URL, "/join/")
+	require.True(t, ok)
+	dl, err := svc.GetJoinDownloadByToken(ctx, "198.51.100.9", tok)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("pack-zadd"), dl.Aupack)
 }

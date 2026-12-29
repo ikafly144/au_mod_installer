@@ -88,9 +88,13 @@ type App struct {
 	OnProfileMetricsUpdated func(profileID uuid.UUID)
 
 	// Shared room state
-	roomShareMu         sync.Mutex
-	roomShareGenerating bool
-	roomShareCache      SharedRoomLink
+	roomShareMu           sync.Mutex
+	roomShareGenerating   bool
+	roomShareCache        SharedRoomLink
+	currentRoomModeKey    string
+	currentRoomMode       string
+	roomShareLinkOpGen    uint64
+	roomShareHeartbeatGen uint64
 
 	// Throttled native presence state
 	presenceMu                 sync.Mutex
@@ -200,6 +204,7 @@ type SharedRoomLink struct {
 	RoomKey               string
 	RoomID                string
 	ShareMode             string
+	ShareGeneration       uint64
 	FriendsOpen           bool
 	ShareExpiresAt        time.Time
 	DiscordJoinURL        string
@@ -280,13 +285,75 @@ func (a *App) HasActiveJoinableShare() bool {
 	return ok
 }
 
+// SetCurrentRoomShareMode records the selected visibility mode for the active room key.
+func (a *App) SetCurrentRoomShareMode(roomKey, mode string) {
+	a.roomShareMu.Lock()
+	if roomKey == "" {
+		a.currentRoomModeKey = ""
+		a.currentRoomMode = ""
+	} else {
+		a.currentRoomModeKey = roomKey
+		a.currentRoomMode = NormalizeRoomShareMode(mode)
+	}
+	a.roomShareMu.Unlock()
+}
+
+// ClearCurrentRoomShareMode clears the room-key-scoped visibility override.
+func (a *App) ClearCurrentRoomShareMode() {
+	a.roomShareMu.Lock()
+	a.currentRoomModeKey = ""
+	a.currentRoomMode = ""
+	a.roomShareMu.Unlock()
+}
+
+// CurrentRoomShareModeForKey returns the effective visibility mode for roomKey,
+// falling back to the user's configured default when unset for that room.
+func (a *App) CurrentRoomShareModeForKey(roomKey string) string {
+	a.roomShareMu.Lock()
+	if roomKey != "" {
+		if a.currentRoomModeKey == roomKey && a.currentRoomMode != "" {
+			mode := a.currentRoomMode
+			a.roomShareMu.Unlock()
+			return mode
+		}
+		if a.roomShareCache.RoomKey == roomKey && a.roomShareCache.ShareMode != "" {
+			mode := a.roomShareCache.ShareMode
+			a.roomShareMu.Unlock()
+			return mode
+		}
+	}
+	a.roomShareMu.Unlock()
+	return a.DefaultRoomShareMode()
+}
+
+// CurrentRoomShareMode returns the effective visibility mode for the currently hosted room.
+func (a *App) CurrentRoomShareMode() string {
+	a.runningProfileMu.Lock()
+	profileID := a.runningProfileID
+	lobby := a.lobbyInfo
+	a.runningProfileMu.Unlock()
+
+	if room, ok := a.CurrentRoomInfo(lobby); ok && profileID != uuid.Nil() {
+		return a.CurrentRoomShareModeForKey(RoomKeyForCache(room, profileID))
+	}
+	a.roomShareMu.Lock()
+	if a.currentRoomMode != "" {
+		mode := a.currentRoomMode
+		a.roomShareMu.Unlock()
+		return mode
+	}
+	if a.roomShareCache.ShareMode != "" {
+		mode := a.roomShareCache.ShareMode
+		a.roomShareMu.Unlock()
+		return mode
+	}
+	a.roomShareMu.Unlock()
+	return a.DefaultRoomShareMode()
+}
+
 // IsCurrentRoomPublic reports whether the currently hosted room is set to public visibility.
 func (a *App) IsCurrentRoomPublic() bool {
-	share := a.GetSharedRoom()
-	if share.ShareMode != "" {
-		return share.ShareMode == RoomShareModePublic
-	}
-	return a.DefaultRoomShareMode() == RoomShareModePublic
+	return a.CurrentRoomShareMode() == RoomShareModePublic
 }
 
 func (a *App) GetSharedRoom() SharedRoomLink {
@@ -298,16 +365,24 @@ func (a *App) GetSharedRoom() SharedRoomLink {
 func (a *App) SetSharedRoom(link SharedRoomLink) {
 	a.roomShareMu.Lock()
 	a.roomShareCache = link
+	a.roomShareLinkOpGen++
+	if link.RoomKey != "" && link.ShareMode != "" {
+		a.currentRoomModeKey = link.RoomKey
+		a.currentRoomMode = NormalizeRoomShareMode(link.ShareMode)
+	}
 	a.roomShareMu.Unlock()
 }
 
-func (a *App) SetTempJoinLink(roomID, linkURL string, expiresAt time.Time) {
+func (a *App) SetTempJoinLink(roomID, linkURL string, expiresAt time.Time) bool {
 	a.roomShareMu.Lock()
-	if a.roomShareCache.RoomID == roomID {
-		a.roomShareCache.ShareLinkURL = linkURL
-		a.roomShareCache.ShareLinkExpiresAt = expiresAt
+	defer a.roomShareMu.Unlock()
+	if roomID == "" || a.roomShareCache.RoomID != roomID {
+		return false
 	}
-	a.roomShareMu.Unlock()
+	a.roomShareCache.ShareLinkURL = linkURL
+	a.roomShareCache.ShareLinkExpiresAt = expiresAt
+	a.roomShareLinkOpGen++
+	return true
 }
 
 func (a *App) ClearTempJoinLink(roomID string) (shouldDeleteShare bool) {
@@ -315,6 +390,7 @@ func (a *App) ClearTempJoinLink(roomID string) (shouldDeleteShare bool) {
 	if a.roomShareCache.RoomID == roomID {
 		a.roomShareCache.ShareLinkURL = ""
 		a.roomShareCache.ShareLinkExpiresAt = time.Time{}
+		a.roomShareLinkOpGen++
 		shouldDeleteShare = !a.roomShareCache.FriendsOpen
 	}
 	a.roomShareMu.Unlock()
@@ -327,6 +403,7 @@ func (a *App) ClearExpiredTempJoinLink(now time.Time) (expired bool, shouldDelet
 	if a.roomShareCache.ShareLinkURL != "" && !a.roomShareCache.ShareLinkExpiresAt.After(now) {
 		a.roomShareCache.ShareLinkURL = ""
 		a.roomShareCache.ShareLinkExpiresAt = time.Time{}
+		a.roomShareLinkOpGen++
 		expired = true
 		shouldDeleteShare = !a.roomShareCache.FriendsOpen && a.roomShareCache.RoomID != ""
 	}
@@ -338,6 +415,11 @@ func (a *App) UpdateSharedRoomMode(roomKey, mode string) (hasRoom bool, shouldDe
 	norm := NormalizeRoomShareMode(mode)
 	friendsOpen := norm != RoomShareModePrivate
 	a.roomShareMu.Lock()
+	a.roomShareLinkOpGen++
+	if roomKey != "" {
+		a.currentRoomModeKey = roomKey
+		a.currentRoomMode = norm
+	}
 	if a.roomShareCache.RoomID != "" && a.roomShareCache.RoomKey == roomKey {
 		hasRoom = true
 		a.roomShareCache.ShareMode = norm
@@ -369,8 +451,9 @@ func (a *App) InvalidateCachedRoomShareAsync() {
 	a.roomShareMu.Lock()
 	cache := a.roomShareCache
 	a.roomShareCache = SharedRoomLink{}
+	a.roomShareLinkOpGen++
 	a.roomShareMu.Unlock()
-	if cache.RoomID == "" {
+	if cache.RoomID == "" || a.Rest == nil {
 		return
 	}
 	go func() {
@@ -382,6 +465,24 @@ func (a *App) InvalidateCachedRoomShareAsync() {
 	}()
 }
 
+// InvalidateCachedRoomShareSync clears the cached room share (preserving the room's selected
+// visibility mode) and deletes the server-side share synchronously.
+func (a *App) InvalidateCachedRoomShareSync() {
+	a.roomShareMu.Lock()
+	cache := a.roomShareCache
+	a.roomShareCache = SharedRoomLink{}
+	a.roomShareLinkOpGen++
+	a.roomShareMu.Unlock()
+	if cache.RoomID == "" || a.Rest == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.Rest.DeleteRoomShare(ctx, cache.RoomID); err != nil {
+		slog.Warn("Failed to invalidate shared room link", "error", err, "room_id", cache.RoomID)
+	}
+}
+
 func visibilityForShareMode(mode string) string {
 	if mode == RoomShareModePublic {
 		return commonrest.RoomVisibilityPublic
@@ -390,11 +491,7 @@ func visibilityForShareMode(mode string) string {
 }
 
 func (a *App) currentRoomVisibility() string {
-	share := a.GetSharedRoom()
-	if share.ShareMode != "" {
-		return visibilityForShareMode(share.ShareMode)
-	}
-	return visibilityForShareMode(a.DefaultRoomShareMode())
+	return visibilityForShareMode(a.CurrentRoomShareMode())
 }
 
 func (a *App) resolveServerRelativeURL(raw string) string {
@@ -468,9 +565,18 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 	}
 	a.roomShareCache.InFlight = true
 	a.roomShareCache.PendingForceHeartbeat = false
+	a.roomShareHeartbeatGen++
+	hbGen := a.roomShareHeartbeatGen
+	startLinkGen := a.roomShareLinkOpGen
+	shareGen := a.roomShareCache.ShareGeneration
 	friendsOpen := a.roomShareCache.FriendsOpen
 	visibility := visibilityForShareMode(a.roomShareCache.ShareMode)
 	a.roomShareMu.Unlock()
+
+	var shareGenPtr *uint64
+	if shareGen > 0 {
+		shareGenPtr = &shareGen
+	}
 
 	var clientID, hostClientID int
 	if a.Proximity != nil {
@@ -486,7 +592,7 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 		defer func() {
 			var retryForce bool
 			a.roomShareMu.Lock()
-			if a.roomShareCache.RoomID == cache.RoomID {
+			if a.roomShareCache.RoomID == cache.RoomID && a.roomShareHeartbeatGen == hbGen {
 				a.roomShareCache.InFlight = false
 				if a.roomShareCache.PendingForceHeartbeat {
 					a.roomShareCache.PendingForceHeartbeat = false
@@ -502,12 +608,13 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		rs, err := a.Rest.HeartbeatRoom(ctx, cache.RoomID, commonrest.RoomHeartbeatRequest{
-			ClientID:     clientID,
-			HostClientID: hostClientID,
-			State:        gameState,
-			Visibility:   visibility,
-			FriendsOpen:  &friendsOpen,
-			Room:         &room,
+			ClientID:        clientID,
+			HostClientID:    hostClientID,
+			State:           gameState,
+			Visibility:      visibility,
+			FriendsOpen:     &friendsOpen,
+			ShareGeneration: shareGenPtr,
+			Room:            &room,
 		})
 		if err != nil {
 			slog.Warn("Failed to heartbeat shared room link", "error", err, "room_id", cache.RoomID)
@@ -515,11 +622,14 @@ func (a *App) heartbeatRoomShareAsync(force bool) {
 		}
 		var refreshPresence bool
 		a.roomShareMu.Lock()
-		if a.roomShareCache.RoomID == cache.RoomID {
+		if a.roomShareCache.RoomID == cache.RoomID && a.roomShareLinkOpGen == startLinkGen {
 			a.roomShareCache.LastHeartbeatAt = time.Now()
 			if rs != nil && rs.Room.Share != nil {
 				if !rs.Room.Share.ExpiresAt.IsZero() {
 					a.roomShareCache.ShareExpiresAt = rs.Room.Share.ExpiresAt
+				}
+				if rs.Room.Share.ShareGeneration > 0 {
+					a.roomShareCache.ShareGeneration = rs.Room.Share.ShareGeneration
 				}
 				newDiscordURL := a.resolveServerRelativeURL(rs.Room.Share.DiscordJoinURL)
 				if a.roomShareCache.DiscordJoinURL != newDiscordURL {
@@ -715,7 +825,7 @@ func (a *App) updateRichPresence() {
 				p.SetId(partyID)
 				p.SetMaxSize(int32(lobby.MaxPlayers))
 				p.SetCurrentSize(int32(lobby.JoinedPlayers))
-				if share.ShareMode == RoomShareModePublic || (share.ShareMode == "" && a.DefaultRoomShareMode() == RoomShareModePublic) {
+				if a.CurrentRoomShareMode() == RoomShareModePublic {
 					p.SetPrivacy(sdk.ActivityPartyPrivacyPublic)
 				} else {
 					p.SetPrivacy(sdk.ActivityPartyPrivacyPrivate)

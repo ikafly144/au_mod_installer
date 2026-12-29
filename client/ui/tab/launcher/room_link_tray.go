@@ -253,7 +253,9 @@ func (l *Launcher) startTempLinkCountdown() {
 				if expired {
 					l.stopTempLinkCountdown()
 					if shouldDeleteShare {
-						l.state.Core.InvalidateCachedRoomShareAsync()
+						l.roomShareOpMu.Lock()
+						l.state.Core.InvalidateCachedRoomShareSync()
+						l.roomShareOpMu.Unlock()
 					}
 					fyne.Do(func() {
 						l.syncRoomLinkActionButtons(false, 0)
@@ -332,11 +334,48 @@ func (l *Launcher) applyProfileBorderStyle(bg *uitheme.ThemedRect, profileID uui
 	bg.Refresh()
 }
 
+func (l *Launcher) resetAutoShareRetry() {
+	l.autoShareRetryMu.Lock()
+	l.autoShareNextRetryAt = time.Time{}
+	l.autoShareFailCount = 0
+	l.autoShareRetryMu.Unlock()
+}
+
+func autoShareBackoff(failCount int) time.Duration {
+	switch failCount {
+	case 0, 1:
+		return 5 * time.Second
+	case 2:
+		return 10 * time.Second
+	case 3:
+		return 20 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
+func (l *Launcher) triggerAutoShareIfNeeded(roomKey, shareMode string, gen uint64, now time.Time) {
+	if shareMode == core.RoomShareModePrivate || roomKey == "" {
+		return
+	}
+	l.autoShareRetryMu.Lock()
+	if l.autoShareInFlight || (!l.autoShareNextRetryAt.IsZero() && now.Before(l.autoShareNextRetryAt)) {
+		l.autoShareRetryMu.Unlock()
+		return
+	}
+	l.autoShareInFlight = true
+	l.autoShareRetryMu.Unlock()
+	go l.ensureRoomShareForCurrentLobby(roomKey, shareMode, gen)
+}
+
 func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 	if !running || !l.state.Core.IsDirectJoinEnabledForRunningProfile() {
+		l.roomVisibilityOpGen.Add(1)
+		l.resetAutoShareRetry()
 		l.stopTempLinkCountdown()
 		l.hostHasRoomLinkInfo = false
 		l.currentLobbyRoomKey = ""
+		l.state.Core.ClearCurrentRoomShareMode()
 		l.syncRoomLinkActionButtons(false, 0)
 		l.updateRoomLinkTrayVisibility()
 		l.notifyRoomShareStateChanged()
@@ -344,9 +383,12 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 	}
 	room, ok := l.state.Core.CurrentRoomInfo(info)
 	if !ok {
+		l.roomVisibilityOpGen.Add(1)
+		l.resetAutoShareRetry()
 		l.stopTempLinkCountdown()
 		l.hostHasRoomLinkInfo = false
 		l.currentLobbyRoomKey = ""
+		l.state.Core.ClearCurrentRoomShareMode()
 		l.syncRoomLinkActionButtons(false, 0)
 		l.updateRoomLinkTrayVisibility()
 		hadShare := l.state.Core.GetSharedRoom().RoomID != ""
@@ -364,10 +406,13 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 	now := time.Now()
 
 	if l.currentLobbyRoomKey != key {
+		gen := l.roomVisibilityOpGen.Add(1)
+		l.resetAutoShareRetry()
 		l.stopTempLinkCountdown()
 		l.currentLobbyRoomKey = key
 		defaultMode := l.state.Core.DefaultRoomShareMode()
 		l.currentRoomShareMode = defaultMode
+		l.state.Core.SetCurrentRoomShareMode(key, defaultMode)
 		l.setRoomVisibilitySelectorMode(defaultMode)
 
 		cache := l.state.Core.GetSharedRoom()
@@ -380,7 +425,7 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 		l.notifyRoomShareStateChanged()
 
 		if defaultMode != core.RoomShareModePrivate {
-			go l.ensureRoomShareForCurrentLobby(key, defaultMode)
+			l.triggerAutoShareIfNeeded(key, defaultMode, gen, now)
 		}
 		return
 	}
@@ -388,11 +433,19 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 	if expired, shouldDeleteShare := l.state.Core.ClearExpiredTempJoinLink(now); expired {
 		l.stopTempLinkCountdown()
 		if shouldDeleteShare {
-			l.state.Core.InvalidateCachedRoomShareAsync()
+			go func() {
+				l.roomShareOpMu.Lock()
+				defer l.roomShareOpMu.Unlock()
+				l.state.Core.InvalidateCachedRoomShareSync()
+			}()
 		}
 	}
 
 	cache := l.state.Core.GetSharedRoom()
+	if l.currentRoomShareMode != core.RoomShareModePrivate &&
+		(cache.RoomKey != key || cache.RoomID == "" || !cache.ShareExpiresAt.After(now)) {
+		l.triggerAutoShareIfNeeded(key, l.currentRoomShareMode, l.roomVisibilityOpGen.Load(), now)
+	}
 	if cache.RoomKey == key && cache.HasActiveTempJoinLink(now) {
 		l.syncRoomLinkActionButtons(true, cache.ShareLinkExpiresAt.Sub(now))
 		l.startTempLinkCountdown()
@@ -405,20 +458,27 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 func (l *Launcher) onRoomVisibilitySelected(mode string) {
 	norm := core.NormalizeRoomShareMode(mode)
 	l.currentRoomShareMode = norm
+	gen := l.roomVisibilityOpGen.Add(1)
+	l.resetAutoShareRetry()
 	roomKey := l.currentLobbyRoomKey
 	if roomKey == "" || l.state == nil || l.state.Core == nil {
 		return
 	}
+	l.state.Core.SetCurrentRoomShareMode(roomKey, norm)
 
 	go func() {
 		l.roomShareOpMu.Lock()
 		defer l.roomShareOpMu.Unlock()
 
+		if l.roomVisibilityOpGen.Load() != gen {
+			return
+		}
+
 		hasRoom, shouldDeleteShare := l.state.Core.UpdateSharedRoomMode(roomKey, norm)
 		if norm == core.RoomShareModePrivate {
 			if hasRoom {
 				if shouldDeleteShare {
-					l.state.Core.InvalidateCachedRoomShareAsync()
+					l.state.Core.InvalidateCachedRoomShareSync()
 				} else {
 					l.state.Core.SyncRoomShareVisibilityAsync()
 				}
@@ -433,7 +493,7 @@ func (l *Launcher) onRoomVisibilitySelected(mode string) {
 			l.notifyRoomShareStateChanged()
 			return
 		}
-		if _, err := l.ensureRoomShareLocked(roomKey, norm); err != nil {
+		if _, err := l.ensureRoomShareLocked(roomKey, norm, gen); err != nil {
 			slog.Warn("Failed to open room for friends/Discord", "error", err)
 			fyne.Do(func() {
 				l.state.ShowErrorDialog(err)
@@ -474,7 +534,7 @@ func (l *Launcher) revokeCurrentTempJoinLink() {
 		l.stopTempLinkCountdown()
 		shouldDeleteShare := l.state.Core.ClearTempJoinLink(roomID)
 		if shouldDeleteShare {
-			l.state.Core.InvalidateCachedRoomShareAsync()
+			l.state.Core.InvalidateCachedRoomShareSync()
 		}
 		l.state.Core.RefreshRichPresence()
 		l.notifyRoomShareStateChanged()
@@ -486,15 +546,36 @@ func (l *Launcher) revokeCurrentTempJoinLink() {
 	}()
 }
 
-func (l *Launcher) ensureRoomShareForCurrentLobby(expectedRoomKey, shareMode string) {
+func (l *Launcher) ensureRoomShareForCurrentLobby(expectedRoomKey, shareMode string, expectedGen uint64) {
+	defer func() {
+		l.autoShareRetryMu.Lock()
+		l.autoShareInFlight = false
+		l.autoShareRetryMu.Unlock()
+	}()
 	l.roomShareOpMu.Lock()
 	defer l.roomShareOpMu.Unlock()
-	if _, err := l.ensureRoomShareLocked(expectedRoomKey, shareMode); err != nil {
+	if l.roomVisibilityOpGen.Load() != expectedGen {
+		return
+	}
+	roomID, err := l.ensureRoomShareLocked(expectedRoomKey, shareMode, expectedGen)
+	l.autoShareRetryMu.Lock()
+	if err != nil {
+		l.autoShareFailCount++
+		l.autoShareNextRetryAt = time.Now().Add(autoShareBackoff(l.autoShareFailCount))
+	} else if roomID != "" {
+		l.autoShareFailCount = 0
+		l.autoShareNextRetryAt = time.Time{}
+	}
+	l.autoShareRetryMu.Unlock()
+	if err != nil {
 		slog.Warn("Failed to auto-open room for friends/Discord", "error", err)
 	}
 }
 
-func (l *Launcher) ensureRoomShareLocked(expectedRoomKey, shareMode string) (string, error) {
+func (l *Launcher) ensureRoomShareLocked(expectedRoomKey, shareMode string, expectedGen uint64) (string, error) {
+	if expectedGen != 0 && l.roomVisibilityOpGen.Load() != expectedGen {
+		return "", nil
+	}
 	prof, _, ok := l.state.Core.CurrentRunningProfile()
 	if !ok {
 		return "", errors.New(lang.LocalizeKey("launcher.join_link.no_running_profile", "No running profile found."))
@@ -578,7 +659,10 @@ func (l *Launcher) ensureRoomShareLocked(expectedRoomKey, shareMode string) (str
 		tempExp = rs.JoinLink.ExpiresAt
 	}
 
-	// Guard against lobby change while upload was in flight.
+	// Guard against lobby or visibility change while upload was in flight.
+	if expectedGen != 0 && l.roomVisibilityOpGen.Load() != expectedGen {
+		return "", nil
+	}
 	curRoom, curOK := l.state.Core.CurrentRoomInfo(l.state.Core.GetLobbyInfo())
 	curProfID, _ := l.state.Core.CurrentRunningProfileAndPID()
 	if !curOK || core.RoomKeyForCache(curRoom, curProfID) != roomKey {
@@ -589,6 +673,7 @@ func (l *Launcher) ensureRoomShareLocked(expectedRoomKey, shareMode string) (str
 		RoomKey:            roomKey,
 		RoomID:             roomID,
 		ShareMode:          normMode,
+		ShareGeneration:    rs.ShareGeneration,
 		FriendsOpen:        rs.FriendsOpen,
 		ShareExpiresAt:     rs.ExpiresAt,
 		DiscordJoinURL:     discordURL,
@@ -612,7 +697,6 @@ func (l *Launcher) createOrRegenerateTempJoinLink() {
 		l.syncRoomLinkActionButtons(cache.HasActiveTempJoinLink(now), cache.ShareLinkExpiresAt.Sub(now))
 	})
 
-	shareMode := l.currentRoomShareMode
 	expectedRoomKey := l.currentLobbyRoomKey
 
 	go func() {
@@ -632,7 +716,8 @@ func (l *Launcher) createOrRegenerateTempJoinLink() {
 			})
 		}()
 
-		roomID, err := l.ensureRoomShareLocked(expectedRoomKey, shareMode)
+		shareMode := l.state.Core.CurrentRoomShareModeForKey(expectedRoomKey)
+		roomID, err := l.ensureRoomShareLocked(expectedRoomKey, shareMode, 0)
 		if err != nil {
 			l.state.ShowErrorDialog(err)
 			return
@@ -656,9 +741,19 @@ func (l *Launcher) createOrRegenerateTempJoinLink() {
 			}
 		}
 
-		l.state.Core.SetTempJoinLink(roomID, linkURL, res.ExpiresAt)
+		curRoom, curOK := l.state.Core.CurrentRoomInfo(l.state.Core.GetLobbyInfo())
+		curProfID, _ := l.state.Core.CurrentRunningProfileAndPID()
+		if !curOK || (expectedRoomKey != "" && core.RoomKeyForCache(curRoom, curProfID) != expectedRoomKey) {
+			return
+		}
+		if !l.state.Core.SetTempJoinLink(roomID, linkURL, res.ExpiresAt) {
+			return
+		}
 		l.startTempLinkCountdown()
 		fyne.Do(func() {
+			if l.currentLobbyRoomKey != expectedRoomKey {
+				return
+			}
 			l.hostHasRoomLinkInfo = true
 			l.syncRoomLinkActionButtons(true, time.Until(res.ExpiresAt))
 			l.updateRoomLinkTrayVisibility()

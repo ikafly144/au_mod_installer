@@ -151,7 +151,7 @@ func (s *Service) reapRoom(ctx context.Context, roomID string, now time.Time) {
 
 	// Prune expired manual temporary join link without extending its fixed TTL.
 	if room.Share != nil && room.Share.ActiveLink != nil && !now.Before(room.Share.ActiveLink.ExpiresAt) {
-		_ = s.store.deleteJoinToken(ctx, room.Share.ActiveLink.Token)
+		_ = s.store.revokeJoinToken(ctx, room.Share.ActiveLink.Token)
 		room.Share.ActiveLink = nil
 		if evType == "" {
 			evType = rest.RoomEventUpdated

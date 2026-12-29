@@ -16,6 +16,7 @@ const (
 	DefaultMemberTimeout      = 90 * time.Second
 	DefaultShareTTL           = 30 * time.Minute
 	DefaultShareLinkTTL       = 15 * time.Minute
+	DefaultJoinTokenRetention = 1 * time.Hour
 	DefaultReaperInterval     = 15 * time.Second
 	DefaultLobbyCreatingLease = 20 * time.Second
 	DefaultPendingDeleteTTL   = 24 * time.Hour
@@ -152,13 +153,14 @@ type RoomShare struct {
 
 type JoinTokenRecord struct {
 	Token           string    `json:"token"`
-	RoomID          string    `json:"room_id"`
-	Kind            string    `json:"kind"`
-	ShareGeneration uint64    `json:"share_generation"`
+	RoomID          string    `json:"room_id,omitempty"`
+	Kind            string    `json:"kind,omitempty"`
+	ShareGeneration uint64    `json:"share_generation,omitempty"`
 	IssuedBy        string    `json:"issued_by,omitempty"`
 	TargetAccountID string    `json:"target_account_id,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
-	ExpiresAt       time.Time `json:"expires_at"`
+	CreatedAt       time.Time `json:"created_at,omitzero"`
+	ExpiresAt       time.Time `json:"expires_at,omitzero"`
+	Revoked         bool      `json:"revoked,omitempty"`
 }
 
 type Room struct {
@@ -242,9 +244,10 @@ func (r *Room) toView(now time.Time, includePrivate bool, includeHostSecrets boo
 	}
 	if r.Share != nil && now.Before(r.Share.ExpiresAt) {
 		sv := &rest.RoomShareView{
-			Available:   true,
-			FriendsOpen: r.Share.FriendsOpen,
-			ExpiresAt:   r.Share.ExpiresAt,
+			Available:       true,
+			FriendsOpen:     r.Share.FriendsOpen,
+			ShareGeneration: r.Share.Generation,
+			ExpiresAt:       r.Share.ExpiresAt,
 		}
 		if includeHostSecrets {
 			if r.Share.FriendsOpen && r.Share.DiscordToken != "" {

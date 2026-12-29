@@ -79,11 +79,12 @@ type RoomJoinLinkView struct {
 }
 
 type RoomShareView struct {
-	Available      bool              `json:"available"`
-	FriendsOpen    bool              `json:"friends_open"`
-	ExpiresAt      time.Time         `json:"expires_at,omitzero"`
-	DiscordJoinURL string            `json:"discord_join_url,omitempty"`
-	JoinLink       *RoomJoinLinkView `json:"join_link,omitempty"`
+	Available       bool              `json:"available"`
+	FriendsOpen     bool              `json:"friends_open"`
+	ShareGeneration uint64            `json:"share_generation,omitempty"`
+	ExpiresAt       time.Time         `json:"expires_at,omitzero"`
+	DiscordJoinURL  string            `json:"discord_join_url,omitempty"`
+	JoinLink        *RoomJoinLinkView `json:"join_link,omitempty"`
 }
 
 type RoomView struct {
@@ -124,12 +125,13 @@ type RoomJoinRequest struct {
 }
 
 type RoomHeartbeatRequest struct {
-	ClientID     int       `json:"client_id"`
-	HostClientID int       `json:"host_client_id"`
-	State        string    `json:"state,omitempty"`
-	Visibility   string    `json:"visibility,omitempty"`
-	FriendsOpen  *bool     `json:"friends_open,omitempty"`
-	Room         *RoomInfo `json:"room,omitempty"`
+	ClientID        int       `json:"client_id"`
+	HostClientID    int       `json:"host_client_id"`
+	State           string    `json:"state,omitempty"`
+	Visibility      string    `json:"visibility,omitempty"`
+	FriendsOpen     *bool     `json:"friends_open,omitempty"`
+	ShareGeneration *uint64   `json:"share_generation,omitempty"`
+	Room            *RoomInfo `json:"room,omitempty"`
 }
 
 type RoomTransferHostRequest struct {
@@ -146,11 +148,12 @@ type RoomVoiceUpdateRequest struct {
 }
 
 type RoomShareResponse struct {
-	RoomID         string            `json:"room_id"`
-	FriendsOpen    bool              `json:"friends_open"`
-	ExpiresAt      time.Time         `json:"expires_at"`
-	DiscordJoinURL string            `json:"discord_join_url,omitempty"`
-	JoinLink       *RoomJoinLinkView `json:"join_link,omitempty"`
+	RoomID          string            `json:"room_id"`
+	FriendsOpen     bool              `json:"friends_open"`
+	ShareGeneration uint64            `json:"share_generation,omitempty"`
+	ExpiresAt       time.Time         `json:"expires_at"`
+	DiscordJoinURL  string            `json:"discord_join_url,omitempty"`
+	JoinLink        *RoomJoinLinkView `json:"join_link,omitempty"`
 }
 
 type RoomJoinLinkResponse struct {

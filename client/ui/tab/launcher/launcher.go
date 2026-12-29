@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -51,6 +52,11 @@ type Launcher struct {
 	currentLobbyRoomKey      string
 	currentRoomShareMode     string
 	roomShareOpMu            sync.Mutex
+	roomVisibilityOpGen      atomic.Uint64
+	autoShareRetryMu         sync.Mutex
+	autoShareInFlight        bool
+	autoShareNextRetryAt     time.Time
+	autoShareFailCount       int
 	tempLinkTickerMu         sync.Mutex
 	tempLinkTickerStop       chan struct{}
 	copyFeedbackMu           sync.Mutex
@@ -255,7 +261,10 @@ func (l *Launcher) init() {
 		})
 	}
 	l.state.OnGameExited = func(profileID uuid.UUID) {
+		l.roomVisibilityOpGen.Add(1)
+		l.resetAutoShareRetry()
 		l.stopTempLinkCountdown()
+		l.state.Core.ClearCurrentRoomShareMode()
 		l.state.Core.InvalidateCachedRoomShareAsync()
 		l.notifyRoomShareStateChanged()
 		fyne.Do(func() {

@@ -375,9 +375,10 @@ func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *rooms.Se
 			return
 		}
 		resp := rest.RoomShareResponse{
-			RoomID:      roomID,
-			FriendsOpen: share.FriendsOpen,
-			ExpiresAt:   share.ExpiresAt,
+			RoomID:          roomID,
+			FriendsOpen:     share.FriendsOpen,
+			ShareGeneration: share.Generation,
+			ExpiresAt:       share.ExpiresAt,
 		}
 		if share.FriendsOpen && share.DiscordToken != "" {
 			resp.DiscordJoinURL = resolveShareRouteURL(ctx, opts, joinTokenRoute(share.DiscordToken))
@@ -463,6 +464,7 @@ func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *rooms.Se
 			case errors.Is(err, rooms.ErrJoinTokenExpired), errors.Is(err, rooms.ErrShareExpired), errors.Is(err, rooms.ErrRoomClosed):
 				message = "この参加リンクは有効期限切れです。"
 				errorType = rest.JoinGameErrorSessionExpired
+				status = http.StatusGone
 			case errors.Is(err, rooms.ErrJoinTokenNotFound), errors.Is(err, rooms.ErrRoomNotFound), errors.Is(err, rooms.ErrShareNotFound):
 				message = "この参加リンクは見つかりません。"
 				errorType = rest.JoinGameErrorSessionNotFound
