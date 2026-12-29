@@ -43,7 +43,6 @@ import (
 type Settings struct {
 	state                       *uicommon.State
 	BranchEntry                 *widget.Entry
-	BranchHintLabel             *widget.Label
 	BranchStatusLabel           *widget.RichText
 	DefaultRoomVisibilitySelect *widget.Select
 	TrayResidentCheck           *widget.Check
@@ -119,9 +118,7 @@ type thirdPartyLicense struct {
 
 func NewSettings(state *uicommon.State) *Settings {
 	branchEntry := widget.NewEntry()
-	branchEntry.PlaceHolder = lang.LocalizeKey("settings.update_branch_placeholder", "Enter update branch (advanced)")
-	branchHintLabel := widget.NewLabelWithStyle(lang.LocalizeKey("settings.update_branch_hint", "Advanced: enter branch name manually. Leave blank for stable."), fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
-	branchHintLabel.Wrapping = fyne.TextWrapWord
+	branchEntry.PlaceHolder = lang.LocalizeKey("settings.update_branch_placeholder", "Enter channel name")
 	branchStatusLabel := widget.NewRichText()
 	branchStatusLabel.Hide()
 	currentBranch := strings.TrimSpace(fyne.CurrentApp().Preferences().StringWithFallback("core.update_branch", "stable"))
@@ -221,7 +218,6 @@ func NewSettings(state *uicommon.State) *Settings {
 	currentScale := normalizedDisplayScale(fyne.CurrentApp().Settings().Scale())
 	displayScaleValues, displayScaleOptions := availableDisplayScales(currentScale)
 	displayScaleSelect := widget.NewSelect(displayScaleOptions, nil)
-	displayScaleSelect.PlaceHolder = lang.LocalizeKey("settings.display_scale_hint", "Adjust UI display scale")
 
 	displayScaleSlider := widget.NewSlider(float64(displayScaleMin), float64(displayScaleMax))
 	displayScaleSlider.Step = float64(displayScaleStep)
@@ -230,7 +226,6 @@ func NewSettings(state *uicommon.State) *Settings {
 	s := &Settings{
 		state:                       state,
 		BranchEntry:                 branchEntry,
-		BranchHintLabel:             branchHintLabel,
 		BranchStatusLabel:           branchStatusLabel,
 		DefaultRoomVisibilitySelect: defaultRoomVisibilitySelect,
 		TrayResidentCheck:           trayResidentCheck,
@@ -286,7 +281,7 @@ func NewSettings(state *uicommon.State) *Settings {
 	})
 	s.discordLogoutButton.Hide()
 	s.discordSocialSettingsButton = widget.NewButtonWithIcon(
-		lang.LocalizeKey("settings.discord_social_experience.title", "Discord Social Experience"),
+		lang.LocalizeKey("settings.discord_social_experience.open", "Open Settings"),
 		theme.SettingsIcon(),
 		s.openDiscordSocialSettings,
 	)
@@ -489,31 +484,20 @@ func (s *Settings) Content() (fyne.CanvasObject, error) {
 		widget.NewCard(
 			lang.LocalizeKey("settings.display_scale", "Display Scale"),
 			"",
-			container.NewVBox(
-				settingsEntryWithRefresh(
-					lang.LocalizeKey("settings.display_scale_label", "Scale"),
-					container.NewBorder(
-						nil,
-						nil,
-						nil,
-						fixedWidthBox(84, s.DisplayScaleSelect),
-						s.DisplayScaleSlider,
-					),
-					basicRefresh.Request,
-				),
-				newHintLabel(lang.LocalizeKey("settings.display_scale_hint", "Adjust the UI display scale.")),
+			container.NewBorder(
+				nil,
+				nil,
+				nil,
+				fixedWidthBox(84, s.DisplayScaleSelect),
+				s.DisplayScaleSlider,
 			),
 		),
 		widget.NewCard(
-			lang.LocalizeKey("settings.room_visibility", "Default Room Visibility"),
+			lang.LocalizeKey("settings.room_visibility", "Room Visibility"),
 			"",
 			container.NewVBox(
-				settingsEntryWithRefresh(
-					lang.LocalizeKey("settings.room_visibility_label", "Default Visibility"),
-					s.DefaultRoomVisibilitySelect,
-					basicRefresh.Request,
-				),
-				newHintLabel(lang.LocalizeKey("settings.room_visibility_hint", "Default friend and Discord visibility when hosting a room. External temporary join links are created manually from the launcher.")),
+				s.DefaultRoomVisibilitySelect,
+				newHintLabel(lang.LocalizeKey("settings.room_visibility_hint", "Default visibility for who can join when you host a room.")),
 			),
 		),
 		widget.NewCard(
@@ -521,17 +505,16 @@ func (s *Settings) Content() (fyne.CanvasObject, error) {
 			"",
 			container.NewVBox(
 				newWrappedCheckFor(s.TrayResidentCheck, lang.LocalizeKey("settings.tray_resident_label", "Stay in System Tray"), basicRefresh.Request),
-				newHintLabel(lang.LocalizeKey("settings.tray_resident_hint", "Keep running in the background and stay in the system tray when the window is closed.")),
+				newHintLabel(lang.LocalizeKey("settings.tray_resident_hint", "Keep running in the background when the window is closed.")),
 			),
 		),
 		widget.NewCard(
-			lang.LocalizeKey("settings.autostart", "Run on Startup"),
+			lang.LocalizeKey("settings.autostart", "Auto-Start"),
 			"",
 			container.NewVBox(
 				newWrappedCheckFor(s.AutoStartCheck, lang.LocalizeKey("settings.autostart_label", "Launch on OS Startup"), basicRefresh.Request),
-				newHintLabel(lang.LocalizeKey("settings.autostart_hint", "Automatically start the application when Windows starts.")),
 				newWrappedCheckFor(s.StartSilentCheck, lang.LocalizeKey("settings.start_silent_label", "Start Minimized to Tray on OS Startup"), basicRefresh.Request),
-				newHintLabel(lang.LocalizeKey("settings.start_silent_hint", "Start the application minimized in the system tray when launching on OS startup.")),
+				newHintLabel(lang.LocalizeKey("settings.start_silent_hint", "Minimize to the system tray without opening the window on startup.")),
 			),
 		),
 		widget.NewCard(
@@ -575,20 +558,18 @@ func (s *Settings) Content() (fyne.CanvasObject, error) {
 	warningText := widget.NewRichText(
 		&widget.TextSegment{
 			Style: widget.RichTextStyleStrong,
-			Text:  lang.LocalizeKey("settings.page.advanced.warning", "These settings typically do not need to be changed. If you choose to change them, please do so carefully with an understanding of what they do."),
+			Text:  lang.LocalizeKey("settings.page.advanced.warning", "Usually does not need to be changed. Modify only if you understand what these settings do."),
 		},
 	)
 	warningText.Wrapping = fyne.TextWrapBreak
 
-	advRefresh := &settingsPageRefresher{}
 	advancedContent := container.NewVBox(
 		warningText,
 		widget.NewCard(
 			lang.LocalizeKey("settings.update_channel", "Update Channel"),
 			"",
 			container.NewVBox(
-				settingsEntryWithRefresh(lang.LocalizeKey("settings.update_branch_input", "Update Branch"), s.BranchEntry, advRefresh.Request),
-				s.BranchHintLabel,
+				s.BranchEntry,
 				s.BranchStatusLabel,
 			),
 		),
@@ -599,8 +580,6 @@ func (s *Settings) Content() (fyne.CanvasObject, error) {
 		),
 	)
 	advancedPage := container.NewVScroll(advancedContent)
-	advRefresh.scroll = advancedPage
-	advRefresh.content = advancedContent
 
 	voicePage, stopVoiceTest := s.newVoiceSettingsPage()
 	if stopVoiceTest != nil {

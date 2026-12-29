@@ -93,8 +93,8 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 	}
 
 	// --- Section 1: General ---
-	hostDefaultEnabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.host_default_enabled", "Automatically enable proximity voice chat when hosting a room"), nil, voiceRefresh.Request)
-	stereoEnabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.stereo_enabled", "Enable stereo spatial audio (left/right direction)"), nil, voiceRefresh.Request)
+	hostDefaultEnabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.host_default_enabled", "Auto-enable proximity VC when hosting"), nil, voiceRefresh.Request)
+	stereoEnabledCheck := newWrappedCheck(lang.LocalizeKey("settings.voice.stereo_enabled", "Enable spatial audio (stereo)"), nil, voiceRefresh.Request)
 
 	// --- Section 2: Audio Devices & Volume ---
 	defaultDevLabel := lang.LocalizeKey("settings.voice.device.system_default", "System Default")
@@ -925,9 +925,9 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		"",
 		container.NewVBox(
 			hostDefaultEnabledCheck,
-			newHintLabel(lang.LocalizeKey("settings.voice.host_default_enabled.hint", "When enabled, proximity voice chat turns on automatically whenever you create a room while signed in to Discord. You can also toggle it per room.")),
+			newHintLabel(lang.LocalizeKey("settings.voice.host_default_enabled.hint", "Automatically enabled when creating a room while linked to Discord (toggleable per room).")),
 			stereoEnabledCheck,
-			newHintLabel(lang.LocalizeKey("settings.voice.stereo_enabled.hint", "Makes voices sound like they come from each player's direction. Distance volume and wall muffling stay active even when turned off.")),
+			newHintLabel(lang.LocalizeKey("settings.voice.stereo_enabled.hint", "Voices pan left and right based on player position.")),
 		),
 	)
 
@@ -946,7 +946,6 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 			noAudioAlertCheck,
 			widget.NewSeparator(),
 			widget.NewLabelWithStyle(lang.LocalizeKey("settings.voice.test.title", "Device Test"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			newHintLabel(lang.LocalizeKey("settings.voice.test.hint", "Verify microphone input levels and speaker test sound output.")),
 			newWrapRow(voiceRefresh.Request, micTestBtn, outputTestBtn),
 			micLoopbackCheck,
 			container.NewBorder(nil, nil, nil, fixedWidthBox(settingsSliderValueWidth, micDBLabel), micLevelBar),
@@ -973,7 +972,7 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		lang.LocalizeKey("settings.voice.card.hotkeys", "Global Hotkeys"),
 		"",
 		container.NewVBox(
-			newHintLabel(lang.LocalizeKey("settings.voice.hotkeys.hint", "Works even while Among Us is focused. Supports Mouse4/Mouse5 and modifier keys (Ctrl/Alt/Shift). Press Esc to cancel.")),
+			newHintLabel(lang.LocalizeKey("settings.voice.hotkeys.hint", "Usable in-game (supports side mouse buttons and Ctrl/Alt/Shift; press Esc to cancel).")),
 			muteHotkeyRow,
 			deafHotkeyRow,
 			pttHotkeyRow,
@@ -984,7 +983,6 @@ func (s *Settings) newVoiceSettingsPage() (fyne.CanvasObject, func()) {
 		lang.LocalizeKey("settings.voice.card.room_rules", "Default Room Rules (Host)"),
 		"",
 		container.NewVBox(
-			newHintLabel(lang.LocalizeKey("settings.voice.room_rules.hint", "Applied automatically when you are the host of an Among Us room and synced to all voice participants.")),
 			row(lang.LocalizeKey("voice.rule.max_distance", "Max Hearing Distance"), maxDistSlider.row),
 			row(lang.LocalizeKey("voice.rule.min_distance", "Full Volume Distance"), minDistSlider.row),
 			row(lang.LocalizeKey("voice.rule.falloff_curve", "Falloff Curve"), curveSelect),

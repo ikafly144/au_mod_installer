@@ -41,24 +41,20 @@ type Launcher struct {
 	revokeRoomLinkButton     *widget.Button
 	roomLinkStatusLabel      *widget.Label
 	roomVisibilitySelector   *widget.Select
-	roomLinkEntry            *widget.Label
-	roomLinkContainer        *fyne.Container
-	roomLinkHeaderBar        *fyne.Container
-	roomLinkActionBar        *fyne.Container
+	roomLinkRow              *fyne.Container
 	roomLinkTray             *fyne.Container
-	roomLinkTrayToggle       *widget.Button
 	roomVoiceToggleCheck     *widget.Check
 	updatingRoomVoiceToggle  bool
 	updatingRoomVisibility   bool
 	hostHasRoomLinkInfo      bool
 	hostInRoomForVC          bool
-	roomLinkTrayExpanded     bool
-	roomLinkExpiredNotice    bool
 	currentLobbyRoomKey      string
 	currentRoomShareMode     string
 	roomShareOpMu            sync.Mutex
 	tempLinkTickerMu         sync.Mutex
 	tempLinkTickerStop       chan struct{}
+	copyFeedbackMu           sync.Mutex
+	copyFeedbackGen          uint64
 	voicePanel               *voicePanel
 	createProfileButton      *widget.Button
 	importProfileButton      *widget.Button
@@ -135,9 +131,9 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 	l = Launcher{
 		state:                    s,
 		launchButton:             widget.NewButtonWithIcon(lang.LocalizeKey("launcher.launch", "Launch"), theme.MediaPlayIcon(), l.runLaunch),
-		shareRoomButton:          widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.create", "Create Join Link"), theme.MailForwardIcon(), func() { l.createOrRegenerateTempJoinLink(false) }),
-		copyRoomLinkButton:       widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.copy", "Copy Link"), theme.ContentCopyIcon(), l.copyRoomLinkToClipboard),
-		regenerateRoomLinkButton: widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.regenerate", "Regenerate"), theme.ViewRefreshIcon(), func() { l.createOrRegenerateTempJoinLink(true) }),
+		shareRoomButton:          widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.create", "Create Link"), theme.MailForwardIcon(), l.createOrRegenerateTempJoinLink),
+		copyRoomLinkButton:       widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.copy", "Copy"), theme.ContentCopyIcon(), l.copyRoomLinkToClipboard),
+		regenerateRoomLinkButton: widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.regenerate", "Regenerate"), theme.ViewRefreshIcon(), l.createOrRegenerateTempJoinLink),
 		revokeRoomLinkButton:     widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.revoke", "Revoke"), theme.CancelIcon(), l.revokeCurrentTempJoinLink),
 		roomLinkStatusLabel:      widget.NewLabel(""),
 		roomVisibilitySelector: widget.NewSelect([]string{publicVisibilityLabel, inviteOnlyVisibilityLabel, closedVisibilityLabel}, func(selected string) {
@@ -153,7 +149,6 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 			}
 			l.onRoomVisibilitySelected(mode)
 		}),
-		roomLinkEntry:          widget.NewLabel(""),
 		currentRoomShareMode:   defaultShareMode,
 		createProfileButton:    widget.NewButtonWithIcon(lang.LocalizeKey("profile.create", "Create Profile"), theme.ContentAddIcon(), l.createProfile),
 		importProfileButton:    widget.NewButtonWithIcon(lang.LocalizeKey("profile.import", "Import"), theme.ContentPasteIcon(), l.showImportDialog),
@@ -176,8 +171,6 @@ func NewLauncherTab(s *uicommon.State) *Launcher {
 	l.regenerateRoomLinkButton.Disable()
 	l.revokeRoomLinkButton.Importance = widget.LowImportance
 	l.revokeRoomLinkButton.Disable()
-	l.roomLinkEntry.Selectable = true
-	l.roomLinkEntry.Wrapping = fyne.TextWrapOff
 	l.setRoomVisibilitySelectorMode(defaultShareMode)
 
 	l.init()

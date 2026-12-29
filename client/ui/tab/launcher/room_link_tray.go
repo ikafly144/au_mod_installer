@@ -48,7 +48,7 @@ func (l *Launcher) setRoomVisibilitySelectorMode(mode string) {
 
 func formatTempLinkRemaining(remaining time.Duration) string {
 	if remaining <= 0 {
-		return lang.LocalizeKey("launcher.join_link.expired_notice", "Temporary link expired")
+		return ""
 	}
 	if remaining >= time.Minute {
 		mins := int(math.Ceil(remaining.Minutes()))
@@ -58,9 +58,41 @@ func formatTempLinkRemaining(remaining time.Duration) string {
 	return lang.LocalizeKey("launcher.join_link.remaining_seconds", "{{.Seconds}}s left", map[string]any{"Seconds": secs})
 }
 
+func (l *Launcher) showCopyLinkButtonFeedback() {
+	l.copyFeedbackMu.Lock()
+	l.copyFeedbackGen++
+	gen := l.copyFeedbackGen
+	l.copyFeedbackMu.Unlock()
+
+	l.copyRoomLinkButton.SetText(lang.LocalizeKey("common.copied", "Copied"))
+	time.AfterFunc(2*time.Second, func() {
+		l.copyFeedbackMu.Lock()
+		stillCurrent := l.copyFeedbackGen == gen
+		l.copyFeedbackMu.Unlock()
+		if !stillCurrent {
+			return
+		}
+		fyne.Do(func() {
+			l.copyFeedbackMu.Lock()
+			ok := l.copyFeedbackGen == gen
+			l.copyFeedbackMu.Unlock()
+			if ok {
+				l.copyRoomLinkButton.SetText(lang.LocalizeKey("launcher.join_link.copy", "Copy"))
+			}
+		})
+	})
+}
+
+func (l *Launcher) resetCopyLinkButtonFeedback() {
+	l.copyFeedbackMu.Lock()
+	l.copyFeedbackGen++
+	l.copyFeedbackMu.Unlock()
+	l.copyRoomLinkButton.SetText(lang.LocalizeKey("launcher.join_link.copy", "Copy"))
+}
+
 func (l *Launcher) setupRoomLinkUI() {
-	l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No temporary join link created"))
-	l.roomLinkStatusLabel.SetText(lang.LocalizeKey("launcher.join_link.ttl_hint", "Temporary link (15m TTL)"))
+	l.roomLinkStatusLabel.SetText("")
+	l.roomLinkStatusLabel.Hide()
 	l.copyRoomLinkButton.Disable()
 	l.copyRoomLinkButton.Hide()
 	l.regenerateRoomLinkButton.Disable()
@@ -69,30 +101,19 @@ func (l *Launcher) setupRoomLinkUI() {
 	l.revokeRoomLinkButton.Hide()
 	l.shareRoomButton.Hide()
 	panelBackground := uitheme.NewThemedInputRadiusRect(theme.ColorNameInputBackground)
-	linkBackground := uitheme.NewThemedInputRadiusRect(theme.ColorNameBackground)
-	l.roomLinkContainer = container.NewStack(
-		linkBackground,
-		container.NewHScroll(l.roomLinkEntry),
-	)
-	l.roomLinkTrayToggle = widget.NewButtonWithIcon(lang.LocalizeKey("launcher.join_link.tray_title", "URL"), theme.MoveUpIcon(), func() {
-		l.setRoomLinkTrayExpanded(!l.roomLinkTrayExpanded)
-	})
-	l.roomLinkTrayToggle.Importance = widget.LowImportance
-	l.roomLinkTrayToggle.Hide()
-	l.roomLinkHeaderBar = container.NewBorder(
+	l.roomLinkRow = container.NewBorder(
 		nil, nil,
 		l.roomVisibilitySelector,
-		container.NewHBox(l.roomLinkStatusLabel, l.roomLinkTrayToggle),
+		container.NewHBox(
+			l.roomLinkStatusLabel,
+			l.shareRoomButton,
+			l.copyRoomLinkButton,
+			l.regenerateRoomLinkButton,
+			l.revokeRoomLinkButton,
+		),
 	)
-	l.roomLinkHeaderBar.Hide()
-	l.roomLinkActionBar = container.NewHBox(
-		l.shareRoomButton,
-		l.copyRoomLinkButton,
-		l.regenerateRoomLinkButton,
-		l.revokeRoomLinkButton,
-	)
-	l.roomLinkActionBar.Hide()
-	l.roomVoiceToggleCheck = widget.NewCheck(lang.LocalizeKey("voice.host_toggle.label", "Enable proximity VC for this room"), func(checked bool) {
+	l.roomLinkRow.Hide()
+	l.roomVoiceToggleCheck = widget.NewCheck(lang.LocalizeKey("voice.host_toggle.label", "Enable proximity VC"), func(checked bool) {
 		if l.updatingRoomVoiceToggle || l.state.Core == nil || l.state.Core.Proximity == nil {
 			return
 		}
@@ -121,13 +142,10 @@ func (l *Launcher) setupRoomLinkUI() {
 	l.roomLinkTray = container.NewStack(
 		panelBackground,
 		container.NewPadded(container.NewVBox(
-			l.roomLinkContainer,
-			l.roomLinkHeaderBar,
-			l.roomLinkActionBar,
+			l.roomLinkRow,
 			l.roomVoiceToggleCheck,
 		)),
 	)
-	l.setRoomLinkTrayExpanded(false)
 	l.roomLinkTray.Hide()
 }
 
@@ -146,43 +164,33 @@ func (l *Launcher) syncRoomLinkActionButtons(hasActiveTempLink bool, remaining t
 			l.regenerateRoomLinkButton.Enable()
 			l.revokeRoomLinkButton.Enable()
 		}
-		l.roomLinkTrayToggle.Show()
 		l.roomLinkStatusLabel.SetText(formatTempLinkRemaining(remaining))
+		l.roomLinkStatusLabel.Show()
 	} else {
 		l.shareRoomButton.Show()
 		if generating {
 			l.shareRoomButton.SetText(lang.LocalizeKey("launcher.join_link.creating", "Creating..."))
 			l.shareRoomButton.Disable()
 		} else {
-			l.shareRoomButton.SetText(lang.LocalizeKey("launcher.join_link.create", "Create Join Link"))
+			l.shareRoomButton.SetText(lang.LocalizeKey("launcher.join_link.create", "Create Link"))
 			if l.hostHasRoomLinkInfo {
 				l.shareRoomButton.Enable()
 			} else {
 				l.shareRoomButton.Disable()
 			}
 		}
+		l.resetCopyLinkButtonFeedback()
 		l.copyRoomLinkButton.Disable()
 		l.copyRoomLinkButton.Hide()
 		l.regenerateRoomLinkButton.Disable()
 		l.regenerateRoomLinkButton.Hide()
 		l.revokeRoomLinkButton.Disable()
 		l.revokeRoomLinkButton.Hide()
-		l.roomLinkTrayToggle.Hide()
-		l.setRoomLinkTrayExpanded(false)
-		if l.roomLinkExpiredNotice {
-			l.roomLinkStatusLabel.SetText(lang.LocalizeKey("launcher.join_link.expired_notice", "Temporary link expired"))
-		} else {
-			l.roomLinkStatusLabel.SetText(lang.LocalizeKey("launcher.join_link.ttl_hint", "Temporary link (15m TTL)"))
-		}
+		l.roomLinkStatusLabel.SetText("")
+		l.roomLinkStatusLabel.Hide()
 	}
-	if l.roomLinkHeaderBar != nil {
-		l.roomLinkHeaderBar.Refresh()
-	}
-	if l.roomLinkActionBar != nil {
-		l.roomLinkActionBar.Refresh()
-	}
-	if l.roomLinkContainer != nil {
-		l.roomLinkContainer.Refresh()
+	if l.roomLinkRow != nil {
+		l.roomLinkRow.Refresh()
 	}
 }
 
@@ -190,19 +198,11 @@ func (l *Launcher) updateRoomLinkTrayVisibility() {
 	if l.roomLinkTray == nil {
 		return
 	}
-	if l.roomLinkHeaderBar != nil {
+	if l.roomLinkRow != nil {
 		if l.hostHasRoomLinkInfo {
-			l.roomLinkHeaderBar.Show()
+			l.roomLinkRow.Show()
 		} else {
-			l.roomLinkHeaderBar.Hide()
-			l.setRoomLinkTrayExpanded(false)
-		}
-	}
-	if l.roomLinkActionBar != nil {
-		if l.hostHasRoomLinkInfo {
-			l.roomLinkActionBar.Show()
-		} else {
-			l.roomLinkActionBar.Hide()
+			l.roomLinkRow.Hide()
 		}
 	}
 	if l.roomVoiceToggleCheck != nil {
@@ -256,8 +256,6 @@ func (l *Launcher) startTempLinkCountdown() {
 						l.state.Core.InvalidateCachedRoomShareAsync()
 					}
 					fyne.Do(func() {
-						l.roomLinkExpiredNotice = true
-						l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No temporary join link created"))
 						l.syncRoomLinkActionButtons(false, 0)
 						l.updateRoomLinkTrayVisibility()
 					})
@@ -303,23 +301,6 @@ func (l *Launcher) syncHostRoomVoiceToggle(inHostRoom, vcEnabled bool) {
 	}
 }
 
-func (l *Launcher) setRoomLinkTrayExpanded(expanded bool) {
-	l.roomLinkTrayExpanded = expanded
-	if l.roomLinkContainer == nil || l.roomLinkTrayToggle == nil {
-		return
-	}
-	if expanded {
-		l.roomLinkContainer.Show()
-		l.roomLinkTrayToggle.SetIcon(theme.MoveDownIcon())
-	} else {
-		l.roomLinkContainer.Hide()
-		l.roomLinkTrayToggle.SetIcon(theme.MoveUpIcon())
-	}
-	if l.roomLinkTray != nil {
-		l.roomLinkTray.Refresh()
-	}
-}
-
 func (l *Launcher) refreshProfileHighlights() {
 	l.profileList.Refresh()
 	l.refreshProfileGrid()
@@ -356,9 +337,6 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 		l.stopTempLinkCountdown()
 		l.hostHasRoomLinkInfo = false
 		l.currentLobbyRoomKey = ""
-		l.roomLinkExpiredNotice = false
-		l.setRoomLinkTrayExpanded(false)
-		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No temporary join link created"))
 		l.syncRoomLinkActionButtons(false, 0)
 		l.updateRoomLinkTrayVisibility()
 		l.notifyRoomShareStateChanged()
@@ -369,9 +347,6 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 		l.stopTempLinkCountdown()
 		l.hostHasRoomLinkInfo = false
 		l.currentLobbyRoomKey = ""
-		l.roomLinkExpiredNotice = false
-		l.setRoomLinkTrayExpanded(false)
-		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No temporary join link created"))
 		l.syncRoomLinkActionButtons(false, 0)
 		l.updateRoomLinkTrayVisibility()
 		hadShare := l.state.Core.GetSharedRoom().RoomID != ""
@@ -391,8 +366,6 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 	if l.currentLobbyRoomKey != key {
 		l.stopTempLinkCountdown()
 		l.currentLobbyRoomKey = key
-		l.roomLinkExpiredNotice = false
-		l.setRoomLinkTrayExpanded(false)
 		defaultMode := l.state.Core.DefaultRoomShareMode()
 		l.currentRoomShareMode = defaultMode
 		l.setRoomVisibilitySelectorMode(defaultMode)
@@ -402,7 +375,6 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 			l.state.Core.InvalidateCachedRoomShareAsync()
 			l.state.Core.RefreshRichPresence()
 		}
-		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No temporary join link created"))
 		l.syncRoomLinkActionButtons(false, 0)
 		l.updateRoomLinkTrayVisibility()
 		l.notifyRoomShareStateChanged()
@@ -415,7 +387,6 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 
 	if expired, shouldDeleteShare := l.state.Core.ClearExpiredTempJoinLink(now); expired {
 		l.stopTempLinkCountdown()
-		l.roomLinkExpiredNotice = true
 		if shouldDeleteShare {
 			l.state.Core.InvalidateCachedRoomShareAsync()
 		}
@@ -423,12 +394,9 @@ func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {
 
 	cache := l.state.Core.GetSharedRoom()
 	if cache.RoomKey == key && cache.HasActiveTempJoinLink(now) {
-		l.roomLinkExpiredNotice = false
-		l.roomLinkEntry.SetText(cache.ShareLinkURL)
 		l.syncRoomLinkActionButtons(true, cache.ShareLinkExpiresAt.Sub(now))
 		l.startTempLinkCountdown()
 	} else {
-		l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No temporary join link created"))
 		l.syncRoomLinkActionButtons(false, 0)
 	}
 	l.updateRoomLinkTrayVisibility()
@@ -480,10 +448,7 @@ func (l *Launcher) copyRoomLinkToClipboard() {
 		return
 	}
 	fyne.CurrentApp().Clipboard().SetContent(link)
-	l.state.ShowInfoDialog(
-		lang.LocalizeKey("common.success", "Success"),
-		lang.LocalizeKey("launcher.join_link.copied", "Copied temporary join link to clipboard."),
-	)
+	l.showCopyLinkButtonFeedback()
 }
 
 func (l *Launcher) revokeCurrentTempJoinLink() {
@@ -515,15 +480,9 @@ func (l *Launcher) revokeCurrentTempJoinLink() {
 		l.notifyRoomShareStateChanged()
 
 		fyne.Do(func() {
-			l.roomLinkExpiredNotice = false
-			l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No temporary join link created"))
 			l.syncRoomLinkActionButtons(false, 0)
 			l.updateRoomLinkTrayVisibility()
 		})
-		l.state.ShowInfoDialog(
-			lang.LocalizeKey("common.success", "Success"),
-			lang.LocalizeKey("launcher.join_link.revoked", "Revoked temporary join link."),
-		)
 	}()
 }
 
@@ -642,7 +601,7 @@ func (l *Launcher) ensureRoomShareLocked(expectedRoomKey, shareMode string) (str
 	return roomID, nil
 }
 
-func (l *Launcher) createOrRegenerateTempJoinLink(isRegenerate bool) {
+func (l *Launcher) createOrRegenerateTempJoinLink() {
 	if l.state.Core.IsRoomShareGenerating() {
 		return
 	}
@@ -665,10 +624,8 @@ func (l *Launcher) createOrRegenerateTempJoinLink(isRegenerate bool) {
 				cache := l.state.Core.GetSharedRoom()
 				now := time.Now()
 				if cache.HasActiveTempJoinLink(now) {
-					l.roomLinkEntry.SetText(cache.ShareLinkURL)
 					l.syncRoomLinkActionButtons(true, cache.ShareLinkExpiresAt.Sub(now))
 				} else {
-					l.roomLinkEntry.SetText(lang.LocalizeKey("launcher.join_link.placeholder", "No temporary join link created"))
 					l.syncRoomLinkActionButtons(false, 0)
 				}
 				l.updateRoomLinkTrayVisibility()
@@ -702,22 +659,11 @@ func (l *Launcher) createOrRegenerateTempJoinLink(isRegenerate bool) {
 		l.state.Core.SetTempJoinLink(roomID, linkURL, res.ExpiresAt)
 		l.startTempLinkCountdown()
 		fyne.Do(func() {
-			l.roomLinkExpiredNotice = false
 			l.hostHasRoomLinkInfo = true
-			l.roomLinkEntry.SetText(linkURL)
 			l.syncRoomLinkActionButtons(true, time.Until(res.ExpiresAt))
 			l.updateRoomLinkTrayVisibility()
 			fyne.CurrentApp().Clipboard().SetContent(linkURL)
-			msgKey := "launcher.join_link.copied"
-			msgFallback := "Copied temporary join link to clipboard."
-			if isRegenerate {
-				msgKey = "launcher.join_link.regenerated"
-				msgFallback = "Regenerated and copied temporary join link."
-			}
-			l.state.ShowInfoDialog(
-				lang.LocalizeKey("common.success", "Success"),
-				lang.LocalizeKey(msgKey, msgFallback),
-			)
+			l.showCopyLinkButtonFeedback()
 		})
 	}()
 }
