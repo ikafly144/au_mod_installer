@@ -359,7 +359,7 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 		if expiring || needsServerSync {
 			if creds.RefreshToken == "" {
 				slog.Warn("Stored Discord token requires server sync/refresh but has no refresh token")
-				if needsServerSync {
+				if expiring {
 					for _, callback := range callbacks {
 						callback(false)
 					}
@@ -373,10 +373,37 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 						if clearErr := s.clearCredentials(); clearErr != nil {
 							slog.Warn("Failed to clear rejected Discord credentials", "error", clearErr)
 						}
+						for _, callback := range callbacks {
+							callback(false)
+						}
+						return
 					}
-					for _, callback := range callbacks {
-						callback(false)
+					if expiring {
+						for _, callback := range callbacks {
+							callback(false)
+						}
+						return
 					}
+					// Token is still valid locally and failure was transient while only syncing
+					// server identity: continue full login and retry server sync in background.
+					s.signInMu.Lock()
+					stale := s.authGen != startGen
+					s.signInMu.Unlock()
+					if stale {
+						for _, callback := range callbacks {
+							callback(false)
+						}
+						return
+					}
+					syncCreds := *creds
+					allCallbacks := make([]func(bool), 0, len(callbacks)+1)
+					allCallbacks = append(allCallbacks, callbacks...)
+					allCallbacks = append(allCallbacks, func(loggedIn bool) {
+						if loggedIn {
+							s.scheduleServerCredentialSync(syncCreds)
+						}
+					})
+					s.loginWithCredentials(creds, false, allCallbacks...)
 					return
 				}
 				s.signInMu.Lock()
@@ -413,6 +440,82 @@ func (s *DiscordService) Login(callbacks ...func(bool)) {
 			return
 		}
 		s.loginWithCredentials(creds, false, callbacks...)
+	}()
+}
+
+var serverCredentialSyncBackoffs = []time.Duration{
+	5 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
+}
+
+func (s *DiscordService) scheduleServerCredentialSync(creds discordCredentials) {
+	if creds.RefreshToken == "" {
+		return
+	}
+	s.signInMu.Lock()
+	if !s.loggedIn || s.provisional || s.broker == nil {
+		s.signInMu.Unlock()
+		return
+	}
+	gen := s.authGen
+	s.signInMu.Unlock()
+
+	go func() {
+		for _, delay := range serverCredentialSyncBackoffs {
+			time.Sleep(delay)
+
+			s.signInMu.Lock()
+			if s.authGen != gen || !s.loggedIn || s.provisional || s.broker == nil {
+				s.signInMu.Unlock()
+				return
+			}
+			broker := s.broker
+			s.signInMu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), discordTokenRefreshTimeout)
+			res, err := broker.RefreshDiscordToken(ctx, creds.RefreshToken)
+			cancel()
+			if err != nil {
+				slog.Warn("Background Discord server credential sync failed", "error", err)
+				if isPermanentTokenError(err) {
+					return
+				}
+				continue
+			}
+
+			s.signInMu.Lock()
+			if s.authGen != gen || !s.loggedIn || s.provisional {
+				s.signInMu.Unlock()
+				return
+			}
+			s.signInMu.Unlock()
+
+			updated := &discordCredentials{
+				ClientID:     creds.ClientID,
+				AccessToken:  res.AccessToken,
+				RefreshToken: res.RefreshToken,
+				TokenType:    discord.AuthorizationTokenTypeBearer,
+				ExpiresAt:    res.ExpiresAt.Unix(),
+			}
+			if saveErr := s.saveCredentials(updated); saveErr != nil {
+				slog.Error("Failed to save synced Discord credentials", "error", saveErr)
+			}
+			if s.client != nil {
+				s.client.UpdateToken(discord.AuthorizationTokenTypeBearer, updated.AccessToken, func(updRes *discord.ClientResult) {
+					if updRes == nil || !updRes.Successful() {
+						var code int32
+						if updRes != nil {
+							code = updRes.ErrorCode()
+						}
+						slog.Warn("Failed to apply synced Discord token", "error", code)
+					}
+				})
+			}
+			slog.Info("Synchronized stored Discord credentials with server")
+			return
+		}
 	}()
 }
 
@@ -617,12 +720,18 @@ func (s *DiscordService) Logout() {
 	creds, hasCreds := s.loadCredentials()
 
 	s.signInMu.Lock()
+	wasSigningIn := s.signingIn
 	s.authGen++
+	s.signInGen++
 	logoutGen := s.authGen
+	s.signingIn = false
 	s.loggedIn = false
 	s.provisional = false
 	s.clientReady = false
 	s.cachedUserID = 0
+	if wasSigningIn {
+		s.markReadyLocked()
+	}
 	broker := s.broker
 	var logoutCbs []func()
 	if len(s.logoutCallbacks) > 0 {
@@ -632,6 +741,10 @@ func (s *DiscordService) Logout() {
 		}
 	}
 	s.signInMu.Unlock()
+
+	if wasSigningIn && s.client != nil {
+		s.client.AbortAuthorize()
+	}
 
 	if s.voice != nil {
 		s.voice.EndAllCalls()

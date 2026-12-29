@@ -1467,12 +1467,29 @@ func (s *Service) UpdateVoice(ctx context.Context, accountID, clientVersion, _ s
 					reloaded.Voice.Lobby.LastSyncedAt = time.Time{}
 				}
 				for accID, m := range reloaded.Members {
+					uid := resolved[accID]
+					inDiscordLobby := uid != "" && joinedSet[uid]
 					if !s.isGuestVoiceAllowed(ctx, reloaded, accID, m.ClientVersion) {
+						if inDiscordLobby {
+							dCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discordOpTimeout)
+							rmErr := s.discord.RemoveLobbyMember(dCtx, createdLobby.ID, uid)
+							cancel()
+							if rmErr != nil && !errors.Is(rmErr, discordapi.ErrNotFound) {
+								slog.WarnContext(ctx, "Failed to remove policy-denied member from newly created Discord lobby; retaining joined status", "room_id", reloaded.ID, "lobby_id", createdLobby.ID, "account_id", accID, "error", rmErr)
+								m.DiscordUserID = uid
+								m.VoiceStatus = rest.MemberVoiceStatusJoined
+								m.VoiceError = ""
+								m.VoiceRetryAfter = time.Time{}
+								m.VoiceAttempts = 0
+								reloaded.Members[accID] = m
+								continue
+							}
+						}
 						m.VoiceStatus = rest.MemberVoiceStatusNone
 						m.VoiceError = ""
 						m.VoiceRetryAfter = time.Time{}
 						m.VoiceAttempts = 0
-					} else if uid := resolved[accID]; uid != "" && joinedSet[uid] {
+					} else if inDiscordLobby {
 						m.DiscordUserID = uid
 						m.VoiceStatus = rest.MemberVoiceStatusJoined
 						m.VoiceError = ""

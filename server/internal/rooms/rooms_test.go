@@ -30,6 +30,7 @@ type fakeDiscordLobbies struct {
 	createFn       func(req discordapi.CreateLobbyRequest) (*discordapi.Lobby, error)
 	updateFn       func(lobbyID string, req discordapi.UpdateLobbyRequest) (*discordapi.Lobby, error)
 	addMemberFn    func(lobbyID, userID string) (*discordapi.LobbyMember, error)
+	removeMemberFn func(lobbyID, userID string) error
 	deleteFn       func(lobbyID string) error
 	createErr      error
 }
@@ -94,8 +95,12 @@ func (f *fakeDiscordLobbies) AddLobbyMember(_ context.Context, lobbyID, userID s
 
 func (f *fakeDiscordLobbies) RemoveLobbyMember(_ context.Context, lobbyID, userID string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	fn := f.removeMemberFn
 	f.removedMembers = append(f.removedMembers, lobbyID+":"+userID)
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(lobbyID, userID)
+	}
 	return nil
 }
 
@@ -903,4 +908,72 @@ func TestService_ReviewRegressions(t *testing.T) {
 	got3, err := svc3.GetRoom(ctx, "h1", s3.Room.RoomID)
 	require.NoError(t, err)
 	assert.Equal(t, "updated", got3.Room.Voice.Config["mode"])
+
+	// New #3: If guest policy flips to deny during POST /lobbies for an initial member:
+	// (a) removal succeeds -> member is removed from Discord and marked none.
+	// (b) removal fails -> member retains VoiceStatus=joined so subsequent LeaveRoom removes them.
+	for _, failRemove := range []bool{false, true} {
+		inCreatePol := make(chan struct{})
+		releasePol := make(chan struct{})
+		removeCalls := 0
+		dcPol := &fakeDiscordLobbies{
+			nextLobbyID: "700009",
+			createFn: func(req discordapi.CreateLobbyRequest) (*discordapi.Lobby, error) {
+				close(inCreatePol)
+				<-releasePol
+				return &discordapi.Lobby{ID: "700009", Metadata: req.Metadata}, nil
+			},
+			removeMemberFn: func(lobbyID, userID string) error {
+				removeCalls++
+				if failRemove && removeCalls == 1 {
+					return &discordapi.APIError{StatusCode: 500, Message: "temp failure"}
+				}
+				return nil
+			},
+		}
+		pol := newFakeVoicePolicy(10)
+		pol.hostAllowed["h1"] = true
+		pol.guestAllowed = true
+		svcPol, err := NewService(ServiceOptions{
+			Valkey:      vk,
+			Discord:     dcPol,
+			Identity:    identity,
+			VoicePolicy: pol,
+			Now:         func() time.Time { return now },
+		})
+		require.NoError(t, err)
+
+		sp, err := svcPol.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{ClientID: 1, HostClientID: 1})
+		require.NoError(t, err)
+		_, err = svcPol.JoinRoom(ctx, "g1", "v2.1.0", "198.51.100.2", sp.Room.RoomID, rest.RoomJoinRequest{ClientID: 2, HostClientID: 1})
+		require.NoError(t, err)
+
+		donePol := make(chan *rest.RoomSnapshotResponse, 1)
+		go func() {
+			res, uErr := svcPol.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", sp.Room.RoomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+			if uErr == nil {
+				donePol <- res
+			}
+		}()
+		<-inCreatePol
+		pol.guestAllowed = false
+		close(releasePol)
+
+		resPol := <-donePol
+		var g1Status string
+		for _, m := range resPol.Room.Members {
+			if m.AccountID == "g1" {
+				g1Status = m.VoiceStatus
+			}
+		}
+		assert.Equal(t, 1, removeCalls)
+		if !failRemove {
+			assert.Equal(t, rest.MemberVoiceStatusNone, g1Status)
+		} else {
+			assert.Equal(t, rest.MemberVoiceStatusJoined, g1Status)
+			require.NoError(t, svcPol.LeaveRoom(ctx, "g1", sp.Room.RoomID))
+			assert.Equal(t, 2, removeCalls, "LeaveRoom must retry RemoveLobbyMember when initial removal failed")
+		}
+		svcPol.Close()
+	}
 }
