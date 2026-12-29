@@ -20,6 +20,25 @@ const (
 	RoomEventMemberLeft   = "room.member_left"
 	RoomEventHostChanged  = "room.host_changed"
 	RoomEventClosed       = "room.closed"
+
+	VoiceLobbyStatusNone     = "none"
+	VoiceLobbyStatusCreating = "creating"
+	VoiceLobbyStatusActive   = "active"
+	VoiceLobbyStatusFailed   = "failed"
+	VoiceLobbyStatusDeleting = "deleting"
+
+	MemberVoiceStatusNone    = "none"
+	MemberVoiceStatusPending = "pending"
+	MemberVoiceStatusJoined  = "joined"
+	MemberVoiceStatusFailed  = "failed"
+
+	VoiceLobbyErrorNotConfigured      = "discord_not_configured"
+	VoiceLobbyErrorUnauthorized       = "discord_unauthorized"
+	VoiceLobbyErrorBadRequest         = "discord_bad_request"
+	VoiceLobbyErrorIdentityUnresolved = "discord_identity_unresolved"
+	VoiceLobbyErrorRateLimited        = "discord_rate_limited"
+	VoiceLobbyErrorLobbyNotFound      = "discord_lobby_not_found"
+	VoiceLobbyErrorUpstream           = "discord_upstream_error"
 )
 
 type RoomMemberView struct {
@@ -27,17 +46,30 @@ type RoomMemberView struct {
 	DiscordUserID string    `json:"discord_user_id,omitempty"`
 	ClientID      int       `json:"client_id"`
 	Role          string    `json:"role"`
-	InVoice       bool      `json:"in_voice"`
+	VoiceStatus   string    `json:"voice_status"`
+	VoiceError    string    `json:"voice_error,omitempty"`
 	Attested      bool      `json:"attested"`
 	JoinedAt      time.Time `json:"joined_at"`
 	LastSeenAt    time.Time `json:"last_seen_at"`
 }
 
+type RoomVoiceLobbyView struct {
+	ID             string    `json:"id,omitempty"`
+	Status         string    `json:"status"`
+	AttemptCount   int       `json:"attempt_count,omitempty"`
+	ErrorCode      string    `json:"error_code,omitempty"`
+	ErrorPermanent bool      `json:"error_permanent,omitempty"`
+	RetryAfter     time.Time `json:"retry_after,omitzero"`
+	CreatedAt      time.Time `json:"created_at,omitzero"`
+	UpdatedAt      time.Time `json:"updated_at,omitzero"`
+	LastSyncedAt   time.Time `json:"last_synced_at,omitzero"`
+}
+
 type RoomVoiceView struct {
-	Enabled        bool              `json:"enabled"`
-	Entitled       bool              `json:"entitled"`
-	DiscordLobbyID string            `json:"discord_lobby_id,omitempty"`
-	Config         map[string]string `json:"config,omitempty"`
+	Enabled  bool                `json:"enabled"`
+	Entitled bool                `json:"entitled"`
+	Lobby    *RoomVoiceLobbyView `json:"lobby,omitempty"`
+	Config   map[string]string   `json:"config,omitempty"`
 }
 
 type RoomShareView struct {

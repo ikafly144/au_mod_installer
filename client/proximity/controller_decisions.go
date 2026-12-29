@@ -216,6 +216,11 @@ func (c *Controller) applyHostRoomVoiceLocked(roomKey string, isHost, enabled bo
 		c.callFailCount = 0
 		c.lastError = ""
 		c.lastRoomVCSyncErr = false
+		c.roomVCSyncFailCount = 0
+		c.roomVCSyncNextAttemptAt = time.Time{}
+		c.roomLobbyErrorCode = ""
+		c.roomLobbyErrorPermanent = false
+		c.roomLobbyRetryAfter = time.Time{}
 		c.missingSnapSince = time.Time{}
 		c.lobbyWaitStartedAt = time.Time{}
 		return false, oldRoomID, cancelSSE

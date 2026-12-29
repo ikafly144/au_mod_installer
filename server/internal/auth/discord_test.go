@@ -60,8 +60,12 @@ func (f *fakeDiscordClient) GetCurrentUser(ctx context.Context, bearerAccessToke
 	return nil, errors.New("unexpected GetCurrentUser")
 }
 
-func (f *fakeDiscordClient) CreateOrUpdateLobby(context.Context, discordapi.CreateOrUpdateLobbyRequest) (*discordapi.Lobby, error) {
-	return nil, errors.New("unexpected CreateOrUpdateLobby")
+func (f *fakeDiscordClient) CreateLobby(context.Context, discordapi.CreateLobbyRequest) (*discordapi.Lobby, error) {
+	return nil, errors.New("unexpected CreateLobby")
+}
+
+func (f *fakeDiscordClient) UpdateLobby(context.Context, string, discordapi.UpdateLobbyRequest) (*discordapi.Lobby, error) {
+	return nil, errors.New("unexpected UpdateLobby")
 }
 
 func (f *fakeDiscordClient) AddLobbyMember(context.Context, string, string, map[string]string, int) (*discordapi.LobbyMember, error) {

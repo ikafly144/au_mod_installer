@@ -13,22 +13,31 @@ import (
 )
 
 const (
-	roomKeyPrefix      = "v3:room:"
-	roomKeyIndexPrefix = "v3:room_key:"
-	roomShareSuffix    = ":aupack"
-	roomEventsPrefix   = "v3:room_events:"
-	activeIndexKey     = "v3:rooms:active_index"
+	roomKeyPrefix           = "v3:room:"
+	roomKeyIndexPrefix      = "v3:room_key:"
+	roomShareSuffix         = ":aupack"
+	roomEventsPrefix        = "v3:room_events:"
+	activeIndexKey          = "v3:rooms:active_index"
+	pendingDeleteLobbiesKey = "v3:lobbies:pending_delete"
+	pendingDeleteMetaPrefix = "v3:lobby_delete:"
 )
+
+type pendingDeleteLobbyMeta struct {
+	Attempts  int       `json:"attempts"`
+	LastError string    `json:"last_error,omitempty"`
+	CreatedAt time.Time `json:"created_at,omitzero"`
+}
 
 type store struct {
 	vk valkey.Store
 }
 
-func roomRedisKey(roomID string) string      { return roomKeyPrefix + roomID }
-func roomIndexKey(roomKey string) string     { return roomKeyIndexPrefix + roomKey }
-func roomShareKey(roomID string) string      { return roomKeyPrefix + roomID + roomShareSuffix }
-func roomEventChannel(roomID string) string  { return roomEventsPrefix + roomID }
-func vcCapacityRoomKey(roomID string) string { return "v3:" + roomID }
+func roomRedisKey(roomID string) string          { return roomKeyPrefix + roomID }
+func roomIndexKey(roomKey string) string         { return roomKeyIndexPrefix + roomKey }
+func roomShareKey(roomID string) string          { return roomKeyPrefix + roomID + roomShareSuffix }
+func roomEventChannel(roomID string) string      { return roomEventsPrefix + roomID }
+func vcCapacityRoomKey(roomID string) string     { return "v3:" + roomID }
+func pendingDeleteMetaKey(lobbyID string) string { return pendingDeleteMetaPrefix + lobbyID }
 
 func (st *store) saveRoom(ctx context.Context, room *Room, ttl time.Duration, memberTimeout time.Duration) error {
 	raw, err := json.Marshal(room)
@@ -137,4 +146,38 @@ func (st *store) publishEvent(ctx context.Context, roomID string, ev rest.RoomEv
 
 func (st *store) subscribeEvents(ctx context.Context, roomID string) (<-chan valkey.PubSubMessage, func(), error) {
 	return st.vk.Subscribe(ctx, roomEventChannel(roomID))
+}
+
+func (st *store) enqueuePendingDeleteLobby(ctx context.Context, lobbyID string, meta pendingDeleteLobbyMeta, nextRetryAt time.Time) error {
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return fmt.Errorf("marshal pending delete lobby meta: %w", err)
+	}
+	if err := st.vk.Set(ctx, pendingDeleteMetaKey(lobbyID), string(raw), DefaultPendingDeleteTTL); err != nil {
+		return fmt.Errorf("save pending delete lobby meta: %w", err)
+	}
+	return st.vk.ZAdd(ctx, pendingDeleteLobbiesKey, lobbyID, nextRetryAt.Unix())
+}
+
+func (st *store) listDuePendingDeleteLobbies(ctx context.Context, maxScoreUnix int64) ([]string, error) {
+	return st.vk.ZRangeByScore(ctx, pendingDeleteLobbiesKey, 0, maxScoreUnix)
+}
+
+func (st *store) getPendingDeleteLobbyMeta(ctx context.Context, lobbyID string) (pendingDeleteLobbyMeta, bool, error) {
+	raw, hit, err := st.vk.Get(ctx, pendingDeleteMetaKey(lobbyID))
+	if err != nil || !hit {
+		return pendingDeleteLobbyMeta{}, hit, err
+	}
+	var meta pendingDeleteLobbyMeta
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return pendingDeleteLobbyMeta{}, false, fmt.Errorf("decode pending delete lobby meta %s: %w", lobbyID, err)
+	}
+	return meta, true, nil
+}
+
+func (st *store) removePendingDeleteLobby(ctx context.Context, lobbyID string) error {
+	if err := st.vk.ZRem(ctx, pendingDeleteLobbiesKey, lobbyID); err != nil {
+		return err
+	}
+	return st.vk.Del(ctx, pendingDeleteMetaKey(lobbyID))
 }

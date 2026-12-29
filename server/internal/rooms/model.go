@@ -12,14 +12,18 @@ import (
 )
 
 const (
-	DefaultRoomTTL           = 10 * time.Minute
-	DefaultMemberTimeout     = 90 * time.Second
-	DefaultShareTTL          = 30 * time.Minute
-	DefaultReaperInterval    = 15 * time.Second
-	MaxRoomMembers           = 32
-	MaxShareAupackBytes      = 10 << 20 // 10 MiB
-	RoomSSEKeepaliveInterval = 25 * time.Second
-	RoomSSEWriteTimeout      = 10 * time.Second
+	DefaultRoomTTL            = 10 * time.Minute
+	DefaultMemberTimeout      = 90 * time.Second
+	DefaultShareTTL           = 30 * time.Minute
+	DefaultReaperInterval     = 15 * time.Second
+	DefaultLobbyCreatingLease = 20 * time.Second
+	DefaultPendingDeleteTTL   = 24 * time.Hour
+	MaxPendingDeleteAttempts  = 10
+	MaxInitialLobbyMembers    = 25
+	MaxRoomMembers            = 32
+	MaxShareAupackBytes       = 10 << 20 // 10 MiB
+	RoomSSEKeepaliveInterval  = 25 * time.Second
+	RoomSSEWriteTimeout       = 10 * time.Second
 )
 
 var (
@@ -55,23 +59,42 @@ type DiscordIdentityResolver interface {
 }
 
 type RoomMember struct {
-	AccountID     string    `json:"account_id"`
-	DiscordUserID string    `json:"discord_user_id,omitempty"`
-	ClientID      int       `json:"client_id"`
-	HostClientID  int       `json:"host_client_id,omitempty"`
-	Role          string    `json:"role"`
-	InVoice       bool      `json:"in_voice"`
-	Attested      bool      `json:"attested"`
-	JoinedAt      time.Time `json:"joined_at"`
-	LastSeenAt    time.Time `json:"last_seen_at"`
+	AccountID       string    `json:"account_id"`
+	DiscordUserID   string    `json:"discord_user_id,omitempty"`
+	ClientID        int       `json:"client_id"`
+	HostClientID    int       `json:"host_client_id,omitempty"`
+	Role            string    `json:"role"`
+	VoiceStatus     string    `json:"voice_status,omitempty"`
+	VoiceError      string    `json:"voice_error,omitempty"`
+	VoiceRetryAfter time.Time `json:"voice_retry_after,omitzero"`
+	VoiceAttempts   int       `json:"voice_attempts,omitempty"`
+	Attested        bool      `json:"attested"`
+	JoinedAt        time.Time `json:"joined_at"`
+	LastSeenAt      time.Time `json:"last_seen_at"`
+}
+
+type RoomVoiceLobby struct {
+	ID                 string    `json:"id,omitempty"`
+	Status             string    `json:"status,omitempty"`
+	Generation         uint64    `json:"generation,omitempty"`
+	CreatingLeaseUntil time.Time `json:"creating_lease_until,omitzero"`
+	AttemptCount       int       `json:"attempt_count,omitempty"`
+	RecreatedOn404     bool      `json:"recreated_on_404,omitempty"`
+	ErrorCode          string    `json:"error_code,omitempty"`
+	ErrorMessage       string    `json:"error_message,omitempty"`
+	ErrorPermanent     bool      `json:"error_permanent,omitempty"`
+	RetryAfter         time.Time `json:"retry_after,omitzero"`
+	CreatedAt          time.Time `json:"created_at,omitzero"`
+	UpdatedAt          time.Time `json:"updated_at,omitzero"`
+	LastSyncedAt       time.Time `json:"last_synced_at,omitzero"`
 }
 
 type RoomVoice struct {
-	Enabled            bool              `json:"enabled"`
-	Entitled           bool              `json:"entitled"`
-	DiscordLobbyID     string            `json:"discord_lobby_id,omitempty"`
-	DiscordLobbySecret string            `json:"discord_lobby_secret,omitempty"`
-	Config             map[string]string `json:"config,omitempty"`
+	DesiredEnabled bool              `json:"desired_enabled,omitempty"`
+	Enabled        bool              `json:"enabled"`
+	Entitled       bool              `json:"entitled"`
+	Lobby          RoomVoiceLobby    `json:"lobby,omitzero"`
+	Config         map[string]string `json:"config,omitempty"`
 }
 
 type RoomShare struct {
@@ -156,15 +179,34 @@ func (r *Room) toView(now time.Time, includePrivate bool) rest.RoomView {
 	}
 	if includePrivate {
 		view.RoomKey = r.RoomKey
-		view.Voice.DiscordLobbyID = r.Voice.DiscordLobbyID
+		status := r.Voice.Lobby.Status
+		if status == "" {
+			status = rest.VoiceLobbyStatusNone
+		}
+		view.Voice.Lobby = &rest.RoomVoiceLobbyView{
+			ID:             r.Voice.Lobby.ID,
+			Status:         status,
+			AttemptCount:   r.Voice.Lobby.AttemptCount,
+			ErrorCode:      r.Voice.Lobby.ErrorCode,
+			ErrorPermanent: r.Voice.Lobby.ErrorPermanent,
+			RetryAfter:     r.Voice.Lobby.RetryAfter,
+			CreatedAt:      r.Voice.Lobby.CreatedAt,
+			UpdatedAt:      r.Voice.Lobby.UpdatedAt,
+			LastSyncedAt:   r.Voice.Lobby.LastSyncedAt,
+		}
 		members := make([]rest.RoomMemberView, 0, len(r.Members))
 		for _, m := range r.Members {
+			vs := m.VoiceStatus
+			if vs == "" {
+				vs = rest.MemberVoiceStatusNone
+			}
 			members = append(members, rest.RoomMemberView{
 				AccountID:     m.AccountID,
 				DiscordUserID: m.DiscordUserID,
 				ClientID:      m.ClientID,
 				Role:          m.Role,
-				InVoice:       m.InVoice,
+				VoiceStatus:   vs,
+				VoiceError:    m.VoiceError,
 				Attested:      m.Attested,
 				JoinedAt:      m.JoinedAt,
 				LastSeenAt:    m.LastSeenAt,
@@ -197,10 +239,22 @@ func (r *Room) snapshotFor(accountID string, now time.Time, includePrivate bool)
 
 func (r *Room) nextCheckScore(memberTimeout time.Duration) int64 {
 	earliest := r.ExpiresAt
+	if r.Voice.Lobby.Status == rest.VoiceLobbyStatusCreating && !r.Voice.Lobby.CreatingLeaseUntil.IsZero() && r.Voice.Lobby.CreatingLeaseUntil.Before(earliest) {
+		earliest = r.Voice.Lobby.CreatingLeaseUntil
+	}
 	for _, m := range r.Members {
 		due := m.LastSeenAt.Add(memberTimeout)
 		if due.Before(earliest) {
 			earliest = due
+		}
+		if r.Voice.Enabled && r.Voice.Lobby.Status == rest.VoiceLobbyStatusActive {
+			if m.VoiceStatus == rest.MemberVoiceStatusPending {
+				if !m.LastSeenAt.IsZero() && m.LastSeenAt.Before(earliest) {
+					earliest = m.LastSeenAt
+				}
+			} else if m.VoiceStatus == rest.MemberVoiceStatusFailed && !m.VoiceRetryAfter.IsZero() && m.VoiceRetryAfter.Before(earliest) {
+				earliest = m.VoiceRetryAfter
+			}
 		}
 	}
 	return earliest.Unix()

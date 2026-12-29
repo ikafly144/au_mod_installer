@@ -103,6 +103,13 @@ type Controller struct {
 	roomVCSyncSeq              uint64
 	lastRoomVCSyncAttemptAt    time.Time
 	lastRoomVCSyncErr          bool
+	roomLobbyStatus            string
+	roomLobbyErrorCode         string
+	roomLobbyErrorPermanent    bool
+	roomLobbyRetryAfter        time.Time
+	roomSelfVoiceStatus        string
+	roomVCSyncFailCount        int
+	roomVCSyncNextAttemptAt    time.Time
 	roomCallEpochFloor         uint64
 	roomVoiceGen               uint64
 	onRoomVoiceJoinDone        func()
@@ -391,6 +398,13 @@ func (c *Controller) detachRoomSessionLocked() (oldRoomID string, cancelSSE cont
 	c.roomVCSyncSeq++
 	c.lastRoomVCSyncAttemptAt = time.Time{}
 	c.lastRoomVCSyncErr = false
+	c.roomLobbyStatus = ""
+	c.roomLobbyErrorCode = ""
+	c.roomLobbyErrorPermanent = false
+	c.roomLobbyRetryAfter = time.Time{}
+	c.roomSelfVoiceStatus = ""
+	c.roomVCSyncFailCount = 0
+	c.roomVCSyncNextAttemptAt = time.Time{}
 	c.lobbyWaitStartedAt = time.Time{}
 	return oldRoomID, cancelSSE
 }

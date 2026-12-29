@@ -70,6 +70,13 @@ func isRoomGoneError(err error) bool {
 	return errors.Is(err, ErrRoomNotFound) || errors.Is(err, ErrRoomClosed) || errors.Is(err, ErrRoomVoiceUnauthorized)
 }
 
+func voiceSyncRetryBackoff(failCount int) time.Duration {
+	if failCount <= 1 {
+		return 5 * time.Second
+	}
+	return min(5*time.Second<<min(failCount-1, 4), 60*time.Second)
+}
+
 func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen uint64, roomID string, confirmedIntentGen uint64) (shouldLeave, changed, wake bool) {
 	if c.roomStateGen != gen || (c.roomID != "" && c.roomID != roomID) {
 		return false, false, false
@@ -85,6 +92,13 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 		c.roomSessionVersion = 0
 		c.roomSessionAuthorizedHost = false
 		c.roomSessionServerEnabled = false
+		c.roomLobbyStatus = ""
+		c.roomLobbyErrorCode = ""
+		c.roomLobbyErrorPermanent = false
+		c.roomLobbyRetryAfter = time.Time{}
+		c.roomSelfVoiceStatus = ""
+		c.roomVCSyncFailCount = 0
+		c.roomVCSyncNextAttemptAt = time.Time{}
 		c.roomSSEConnected = false
 		c.roomSessionNextAttemptAt = time.Time{}
 		if c.roomSSECancel != nil {
@@ -106,6 +120,16 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 	c.roomSessionEffectiveHost = state.EffectiveHostID
 	c.roomSessionAuthorizedHost = state.IsAuthorizedHost
 	c.roomSessionServerEnabled = state.Enabled
+	prevLobbyStatus := c.roomLobbyStatus
+	prevLobbyErr := c.roomLobbyErrorCode
+	c.roomLobbyStatus = state.LobbyStatus
+	c.roomLobbyErrorCode = state.LobbyErrorCode
+	c.roomLobbyErrorPermanent = state.LobbyErrorPermanent
+	c.roomLobbyRetryAfter = state.LobbyRetryAfter
+	c.roomSelfVoiceStatus = state.SelfVoiceStatus
+	if prevLobbyStatus != state.LobbyStatus || prevLobbyErr != state.LobbyErrorCode {
+		changed = true
+	}
 	prevLobbyID := c.roomDiscordLobbyID
 	c.roomDiscordLobbyID = state.DiscordLobbyID
 	if state.VoiceConfig != nil {
@@ -121,6 +145,42 @@ func (c *Controller) applyServerRoomVoiceStateLocked(state RoomVoiceState, gen u
 	if prevLobbyID != state.DiscordLobbyID && state.DiscordLobbyID != 0 {
 		c.lobbyWaitStartedAt = time.Time{}
 		wake = true
+	}
+
+	if state.LobbyStatus == "active" && state.Enabled {
+		c.roomVCSyncFailCount = 0
+		c.roomVCSyncNextAttemptAt = time.Time{}
+	}
+
+	// Suppress duplicate POST /lobbies requests while server reports creating.
+	if state.LobbyStatus == "creating" && c.pendingHostVCIntent != nil && *c.pendingHostVCIntent {
+		return shouldLeave, changed, false
+	}
+
+	// Handle structured server lobby failure: stop auto-retry on permanent errors, honor retry_after on transient errors.
+	if state.LobbyStatus == "failed" {
+		if state.LobbyErrorCode != "" {
+			c.lastError = state.LobbyErrorCode
+			c.lastRoomVCSyncErr = true
+		}
+		if state.LobbyErrorPermanent {
+			if c.pendingHostVCIntent != nil && *c.pendingHostVCIntent {
+				c.pendingHostVCIntent = nil
+				c.pendingHostVCRequestedAt = time.Time{}
+				c.roomVCEnabled = false
+				c.userOptedIn = false
+				shouldLeave = c.activeLobbyID != 0
+			}
+			return shouldLeave, true, false
+		}
+		c.roomVCSyncFailCount++
+		now := time.Now()
+		nextAt := state.LobbyRetryAfter
+		if nextAt.IsZero() || !nextAt.After(now) {
+			nextAt = now.Add(voiceSyncRetryBackoff(c.roomVCSyncFailCount))
+		}
+		c.roomVCSyncNextAttemptAt = nextAt
+		return shouldLeave, true, false
 	}
 
 	if c.pendingHostVCIntent != nil {
@@ -555,6 +615,8 @@ func (c *Controller) updateRoomVoiceAsync(roomID string, enabled *bool, voiceCon
 					wake = true
 				}
 			default:
+				c.roomVCSyncFailCount++
+				c.roomVCSyncNextAttemptAt = time.Now().Add(voiceSyncRetryBackoff(c.roomVCSyncFailCount))
 				c.lastError = err.Error()
 				c.lastRoomVCSyncErr = true
 				if hostCfgGen != 0 && c.pendingHostCfg != nil {

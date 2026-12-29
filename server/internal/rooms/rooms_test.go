@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -20,10 +21,16 @@ import (
 type fakeDiscordLobbies struct {
 	mu             sync.Mutex
 	nextLobbyID    string
-	createdSecrets []string
+	createCalls    int
+	updateCalls    int
+	lastUpdateMeta map[string]string
 	addedMembers   []string
 	removedMembers []string
 	deletedLobbies []string
+	createFn       func(req discordapi.CreateLobbyRequest) (*discordapi.Lobby, error)
+	updateFn       func(lobbyID string, req discordapi.UpdateLobbyRequest) (*discordapi.Lobby, error)
+	addMemberFn    func(lobbyID, userID string) (*discordapi.LobbyMember, error)
+	deleteFn       func(lobbyID string) error
 	createErr      error
 }
 
@@ -43,24 +50,45 @@ func (f *fakeDiscordLobbies) GetCurrentUser(context.Context, string) (*discordap
 	return nil, errors.New("unused")
 }
 
-func (f *fakeDiscordLobbies) CreateOrUpdateLobby(_ context.Context, req discordapi.CreateOrUpdateLobbyRequest) (*discordapi.Lobby, error) {
+func (f *fakeDiscordLobbies) CreateLobby(_ context.Context, req discordapi.CreateLobbyRequest) (*discordapi.Lobby, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.createErr != nil {
-		return nil, f.createErr
-	}
-	f.createdSecrets = append(f.createdSecrets, req.Secret)
+	f.createCalls++
+	fn := f.createFn
+	createErr := f.createErr
 	id := f.nextLobbyID
 	if id == "" {
-		id = "999000111"
+		id = fmt.Sprintf("999000%03d", f.createCalls)
 	}
-	return &discordapi.Lobby{ID: id, Secret: req.Secret, Metadata: req.Metadata, Members: req.Members}, nil
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	if createErr != nil {
+		return nil, createErr
+	}
+	return &discordapi.Lobby{ID: id, Metadata: req.Metadata, Members: req.Members}, nil
+}
+
+func (f *fakeDiscordLobbies) UpdateLobby(_ context.Context, lobbyID string, req discordapi.UpdateLobbyRequest) (*discordapi.Lobby, error) {
+	f.mu.Lock()
+	f.updateCalls++
+	f.lastUpdateMeta = cloneStringMap(req.Metadata)
+	fn := f.updateFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(lobbyID, req)
+	}
+	return &discordapi.Lobby{ID: lobbyID, Metadata: req.Metadata}, nil
 }
 
 func (f *fakeDiscordLobbies) AddLobbyMember(_ context.Context, lobbyID, userID string, _ map[string]string, _ int) (*discordapi.LobbyMember, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	fn := f.addMemberFn
 	f.addedMembers = append(f.addedMembers, lobbyID+":"+userID)
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(lobbyID, userID)
+	}
 	return &discordapi.LobbyMember{ID: userID}, nil
 }
 
@@ -73,8 +101,12 @@ func (f *fakeDiscordLobbies) RemoveLobbyMember(_ context.Context, lobbyID, userI
 
 func (f *fakeDiscordLobbies) DeleteLobby(_ context.Context, lobbyID string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	fn := f.deleteFn
 	f.deletedLobbies = append(f.deletedLobbies, lobbyID)
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(lobbyID)
+	}
 	return nil
 }
 
@@ -209,22 +241,43 @@ func TestService_RoomLifecycleVoiceAndSecretIsolation(t *testing.T) {
 	defer unsub()
 	assert.Equal(t, roomID, initSnap.Room.RoomID)
 
-	// Authorized host enables VC -> Discord Lobby created, secret NEVER leaked in view/SSE.
+	// Authorized host enables VC -> Discord Lobby created via POST /lobbies with active status.
 	vcSnap, err := svc.UpdateVoice(ctx, "host-1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{
 		Enabled: &enabled,
 		Config:  map[string]string{"mode": "spatial"},
 	})
 	require.NoError(t, err)
 	assert.True(t, vcSnap.Room.Voice.Enabled)
-	assert.Equal(t, "777000111", vcSnap.Room.Voice.DiscordLobbyID)
+	require.NotNil(t, vcSnap.Room.Voice.Lobby)
+	assert.Equal(t, rest.VoiceLobbyStatusActive, vcSnap.Room.Voice.Lobby.Status)
+	assert.Equal(t, "777000111", vcSnap.Room.Voice.Lobby.ID)
+	assert.False(t, vcSnap.Room.Voice.Lobby.CreatedAt.IsZero())
+	assert.False(t, vcSnap.Room.Voice.Lobby.LastSyncedAt.IsZero())
+	assert.Equal(t, 1, dc.createCalls)
 	rawView, err := json.Marshal(vcSnap.Room)
 	require.NoError(t, err)
-	require.Len(t, dc.createdSecrets, 1)
-	assert.NotContains(t, string(rawView), dc.createdSecrets[0])
+	assert.NotContains(t, string(rawView), "secret")
+
+	// Consume creating event then active event.
+	evCreating := <-evCh
+	assert.Equal(t, rest.RoomEventVoiceUpdated, evCreating.Type)
+	require.NotNil(t, evCreating.Room.Voice.Lobby)
+	assert.Equal(t, rest.VoiceLobbyStatusCreating, evCreating.Room.Voice.Lobby.Status)
 
 	ev := <-evCh
 	assert.Equal(t, rest.RoomEventVoiceUpdated, ev.Type)
-	assert.Equal(t, "777000111", ev.Room.Voice.DiscordLobbyID)
+	require.NotNil(t, ev.Room.Voice.Lobby)
+	assert.Equal(t, rest.VoiceLobbyStatusActive, ev.Room.Voice.Lobby.Status)
+	assert.Equal(t, "777000111", ev.Room.Voice.Lobby.ID)
+
+	// Config update while active calls PATCH /lobbies/{id}, NOT POST /lobbies.
+	_, err = svc.UpdateVoice(ctx, "host-1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{
+		Config: map[string]string{"mode": "mono"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, dc.createCalls)
+	assert.Equal(t, 1, dc.updateCalls)
+	assert.Equal(t, "mono", dc.lastUpdateMeta["mode"])
 
 	// Global VC capacity=1 rejects second room.
 	policy.hostAllowed["host-2"] = true
@@ -243,14 +296,14 @@ func TestService_RoomLifecycleVoiceAndSecretIsolation(t *testing.T) {
 	assert.False(t, guestSnap.IsAuthorizedHost)
 	assert.Contains(t, dc.addedMembers, "777000111:100000000000000002")
 
-	// Upload share .aupack and verify download + public read.
+	// Upload share .aupack and verify download + public read hides lobby info.
 	share, err := svc.PutShare(ctx, "host-1", "198.51.100.1", roomID, []byte("pack-bytes"), rest.RoomVisibilityPublic, nil)
 	require.NoError(t, err)
 	assert.True(t, share.ExpiresAt.After(now))
 	pubSnap, err := svc.GetRoom(ctx, "stranger", roomID)
 	require.NoError(t, err)
 	assert.Empty(t, pubSnap.Room.Members)
-	assert.Empty(t, pubSnap.Room.Voice.DiscordLobbyID)
+	assert.Nil(t, pubSnap.Room.Voice.Lobby)
 	dl, err := svc.GetJoinDownload(ctx, roomID)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("pack-bytes"), dl.Aupack)
@@ -448,7 +501,8 @@ func TestService_GuestCreatedRoomHostHandoverHeartbeatAndShareTTL(t *testing.T) 
 	require.NoError(t, err)
 	assert.NotContains(t, dc.addedMembers, "555000333:300000000000000002")
 
-	// Once guest-1 identity resolves, guest heartbeat retries AddLobbyMember and sets InVoice=true.
+	// Once guest-1 identity resolves and retry backoff elapses, guest heartbeat retries AddLobbyMember and sets VoiceStatus=joined.
+	now = now.Add(6 * time.Second)
 	identity["guest-1"] = "300000000000000002"
 	guestHB, err := svc.Heartbeat(ctx, "guest-1", "v2.1.0", "198.51.100.1", roomID, rest.RoomHeartbeatRequest{
 		ClientID:     2,
@@ -456,11 +510,236 @@ func TestService_GuestCreatedRoomHostHandoverHeartbeatAndShareTTL(t *testing.T) 
 	})
 	require.NoError(t, err)
 	assert.Contains(t, dc.addedMembers, "555000333:300000000000000002")
-	var guestInVoice bool
+	var guestVoiceStatus string
 	for _, m := range guestHB.Room.Members {
 		if m.AccountID == "guest-1" {
-			guestInVoice = m.InVoice
+			guestVoiceStatus = m.VoiceStatus
 		}
 	}
-	assert.True(t, guestInVoice)
+	assert.Equal(t, rest.MemberVoiceStatusJoined, guestVoiceStatus)
+}
+
+func TestService_LobbyFailureCooldownRateLimitAndPermanent(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 3, 0, 0, 0, time.UTC)
+	vk := valkey.NewMemoryStore()
+	vk.SetClock(func() time.Time { return now })
+	defer vk.Close()
+
+	dc := &fakeDiscordLobbies{
+		createErr: &discordapi.APIError{StatusCode: 403, Code: 50001, Message: "Missing Access"},
+	}
+	policy := newFakeVoicePolicy(2)
+	policy.hostAllowed["h1"] = true
+	identity := fakeIdentity{"h1": "400000000000000001"}
+
+	svc, err := NewService(ServiceOptions{
+		Valkey:      vk,
+		Discord:     dc,
+		Identity:    identity,
+		VoicePolicy: policy,
+		Now:         func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer svc.Close()
+
+	snap, err := svc.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	roomID := snap.Room.RoomID
+
+	enabled := true
+	// Permanent 403 returns snapshot with Lobby.Status=failed, releases VC slot, and blocks rapid retry.
+	failSnap, err := svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+	require.NoError(t, err)
+	assert.False(t, failSnap.Room.Voice.Enabled)
+	require.NotNil(t, failSnap.Room.Voice.Lobby)
+	assert.Equal(t, rest.VoiceLobbyStatusFailed, failSnap.Room.Voice.Lobby.Status)
+	assert.Equal(t, rest.VoiceLobbyErrorUnauthorized, failSnap.Room.Voice.Lobby.ErrorCode)
+	assert.True(t, failSnap.Room.Voice.Lobby.ErrorPermanent)
+	assert.Empty(t, policy.activeSlots)
+	assert.Equal(t, 1, dc.createCalls)
+
+	// Retry inside cooldown does NOT hit Discord again.
+	coolSnap, err := svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+	require.NoError(t, err)
+	assert.Equal(t, rest.VoiceLobbyStatusFailed, coolSnap.Room.Voice.Lobby.Status)
+	assert.Equal(t, 1, dc.createCalls)
+
+	// Advance past cooldown; Discord now returns 429 with RetryAfter=12s.
+	now = now.Add(11 * time.Second)
+	dc.createErr = &discordapi.APIError{StatusCode: 429, Message: "Rate limited", RetryAfter: 12}
+	rlSnap, err := svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+	require.NoError(t, err)
+	assert.Equal(t, rest.VoiceLobbyStatusFailed, rlSnap.Room.Voice.Lobby.Status)
+	assert.Equal(t, rest.VoiceLobbyErrorRateLimited, rlSnap.Room.Voice.Lobby.ErrorCode)
+	assert.False(t, rlSnap.Room.Voice.Lobby.ErrorPermanent)
+	assert.Equal(t, now.Add(12*time.Second), rlSnap.Room.Voice.Lobby.RetryAfter)
+	assert.Equal(t, 2, dc.createCalls)
+
+	// Retry after 10s still blocked; after 13s succeeds!
+	now = now.Add(10 * time.Second)
+	_, err = svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+	require.NoError(t, err)
+	assert.Equal(t, 2, dc.createCalls)
+
+	now = now.Add(3 * time.Second)
+	dc.createErr = nil
+	dc.nextLobbyID = "123456789"
+	okSnap, err := svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+	require.NoError(t, err)
+	assert.True(t, okSnap.Room.Voice.Enabled)
+	assert.Equal(t, rest.VoiceLobbyStatusActive, okSnap.Room.Voice.Lobby.Status)
+	assert.Equal(t, "123456789", okSnap.Room.Voice.Lobby.ID)
+	assert.Equal(t, 3, dc.createCalls)
+}
+
+func TestService_CreatingConcurrencyAndCancelAutoDelete(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 3, 10, 0, 0, time.UTC)
+	vk := valkey.NewMemoryStore()
+	vk.SetClock(func() time.Time { return now })
+	defer vk.Close()
+
+	enteredCreate := make(chan struct{}, 1)
+	releaseCreate := make(chan struct{})
+	dc := &fakeDiscordLobbies{
+		createFn: func(req discordapi.CreateLobbyRequest) (*discordapi.Lobby, error) {
+			enteredCreate <- struct{}{}
+			<-releaseCreate
+			return &discordapi.Lobby{ID: "555999000", Metadata: req.Metadata, Members: req.Members}, nil
+		},
+	}
+	policy := newFakeVoicePolicy(2)
+	policy.hostAllowed["h1"] = true
+	identity := fakeIdentity{"h1": "500000000000000001"}
+
+	svc, err := NewService(ServiceOptions{
+		Valkey:      vk,
+		Discord:     dc,
+		Identity:    identity,
+		VoicePolicy: policy,
+		Now:         func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer svc.Close()
+
+	snap, err := svc.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	roomID := snap.Room.RoomID
+
+	enabled := true
+	disabled := false
+	done := make(chan *rest.RoomSnapshotResponse, 1)
+	go func() {
+		rs, uErr := svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+		require.NoError(t, uErr)
+		done <- rs
+	}()
+
+	<-enteredCreate
+
+	// Second enable while creating returns creating snapshot without calling POST /lobbies again.
+	midSnap, err := svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+	require.NoError(t, err)
+	assert.Equal(t, rest.VoiceLobbyStatusCreating, midSnap.Room.Voice.Lobby.Status)
+	assert.Equal(t, 1, dc.createCalls)
+
+	// Host disables VC mid-create -> completion must auto-delete the newly created lobby.
+	offSnap, err := svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &disabled})
+	require.NoError(t, err)
+	assert.Equal(t, rest.VoiceLobbyStatusNone, offSnap.Room.Voice.Lobby.Status)
+
+	close(releaseCreate)
+	finalSnap := <-done
+	assert.False(t, finalSnap.Room.Voice.Enabled)
+	assert.Equal(t, rest.VoiceLobbyStatusNone, finalSnap.Room.Voice.Lobby.Status)
+	assert.Contains(t, dc.deletedLobbies, "555999000")
+	assert.Empty(t, policy.activeSlots)
+}
+
+func TestService_PendingDeleteRetryAnd404SelfHealAndStalledLease(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 3, 20, 0, 0, time.UTC)
+	vk := valkey.NewMemoryStore()
+	vk.SetClock(func() time.Time { return now })
+	defer vk.Close()
+
+	deleteAttempts := 0
+	dc := &fakeDiscordLobbies{
+		nextLobbyID: "111000111",
+		deleteFn: func(lobbyID string) error {
+			deleteAttempts++
+			if deleteAttempts == 1 {
+				return &discordapi.APIError{StatusCode: 500, Message: "boom"}
+			}
+			return nil
+		},
+		updateFn: func(lobbyID string, req discordapi.UpdateLobbyRequest) (*discordapi.Lobby, error) {
+			if lobbyID == "111000111" {
+				return nil, &discordapi.APIError{StatusCode: 404, Message: "Unknown Lobby"}
+			}
+			return &discordapi.Lobby{ID: lobbyID, Metadata: req.Metadata}, nil
+		},
+	}
+	policy := newFakeVoicePolicy(5)
+	policy.hostAllowed["h1"] = true
+	identity := fakeIdentity{"h1": "600000000000000001"}
+
+	svc, err := NewService(ServiceOptions{
+		Valkey:      vk,
+		Discord:     dc,
+		Identity:    identity,
+		VoicePolicy: policy,
+		Now:         func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer svc.Close()
+
+	snap, err := svc.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	roomID := snap.Room.RoomID
+
+	enabled := true
+	_, err = svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{Enabled: &enabled})
+	require.NoError(t, err)
+
+	// 404 on UpdateLobby triggers 1-shot recreate to a new lobby ID.
+	dc.nextLobbyID = "222000222"
+	healed, err := svc.UpdateVoice(ctx, "h1", "v2.1.0", "198.51.100.1", roomID, rest.RoomVoiceUpdateRequest{
+		Config: map[string]string{"mode": "stereo"},
+	})
+	require.NoError(t, err)
+	assert.True(t, healed.Room.Voice.Enabled)
+	assert.Equal(t, rest.VoiceLobbyStatusActive, healed.Room.Voice.Lobby.Status)
+	assert.Equal(t, "222000222", healed.Room.Voice.Lobby.ID)
+	assert.Equal(t, 2, dc.createCalls)
+
+	// Close room -> first DeleteLobby fails (500) and gets queued into pending_delete; reaper retries and succeeds.
+	require.NoError(t, svc.CloseRoom(ctx, "h1", roomID))
+	assert.Equal(t, 1, deleteAttempts)
+
+	now = now.Add(20 * time.Second)
+	require.NoError(t, svc.ReapOnce(ctx))
+	assert.Equal(t, 2, deleteAttempts)
+
+	// Stalled creating lease expires in ReapOnce.
+	snap2, err := svc.CreateOrJoinRoom(ctx, "h1", "v2.1.0", "198.51.100.1", rest.RoomCreateRequest{ClientID: 1, HostClientID: 1})
+	require.NoError(t, err)
+	room2, hit, err := svc.store.loadRoom(ctx, snap2.Room.RoomID)
+	require.NoError(t, err)
+	require.True(t, hit)
+	room2.Voice.DesiredEnabled = true
+	room2.Voice.Lobby = RoomVoiceLobby{
+		Status:             rest.VoiceLobbyStatusCreating,
+		Generation:         1,
+		CreatingLeaseUntil: now.Add(5 * time.Second),
+	}
+	require.NoError(t, svc.store.saveRoom(ctx, room2, svc.roomTTL, svc.memberTimeout))
+
+	now = now.Add(6 * time.Second)
+	require.NoError(t, svc.ReapOnce(ctx))
+	recovered, err := svc.GetRoom(ctx, "h1", snap2.Room.RoomID)
+	require.NoError(t, err)
+	assert.Equal(t, rest.VoiceLobbyStatusFailed, recovered.Room.Voice.Lobby.Status)
+	assert.Equal(t, rest.VoiceLobbyErrorUpstream, recovered.Room.Voice.Lobby.ErrorCode)
 }

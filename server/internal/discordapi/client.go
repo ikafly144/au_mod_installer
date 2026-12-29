@@ -261,19 +261,32 @@ func (c *HTTPClient) GetCurrentUser(ctx context.Context, bearerAccessToken strin
 	return &out, nil
 }
 
-func (c *HTTPClient) CreateOrUpdateLobby(ctx context.Context, req CreateOrUpdateLobbyRequest) (*Lobby, error) {
+func (c *HTTPClient) CreateLobby(ctx context.Context, req CreateLobbyRequest) (*Lobby, error) {
 	if !c.HasBotCredentials() {
 		return nil, ErrNotConfigured
 	}
-	if strings.TrimSpace(req.Secret) == "" {
-		return nil, fmt.Errorf("%w: lobby secret is required", ErrBadRequest)
-	}
 	var out Lobby
-	if err := c.doJSON(ctx, http.MethodPut, "/lobbies", "Bot "+c.botToken, req, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/lobbies", "Bot "+c.botToken, req, &out); err != nil {
 		return nil, err
 	}
 	if out.ID == "" {
 		return nil, fmt.Errorf("%w: missing lobby id", ErrUpstream)
+	}
+	return &out, nil
+}
+
+func (c *HTTPClient) UpdateLobby(ctx context.Context, lobbyID string, req UpdateLobbyRequest) (*Lobby, error) {
+	if !c.HasBotCredentials() {
+		return nil, ErrNotConfigured
+	}
+	lobbyID = strings.TrimSpace(lobbyID)
+	if lobbyID == "" {
+		return nil, fmt.Errorf("%w: lobby_id is required", ErrBadRequest)
+	}
+	path := fmt.Sprintf("/lobbies/%s", url.PathEscape(lobbyID))
+	var out Lobby
+	if err := c.doJSON(ctx, http.MethodPatch, path, "Bot "+c.botToken, req, &out); err != nil {
+		return nil, err
 	}
 	return &out, nil
 }

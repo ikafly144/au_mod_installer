@@ -37,24 +37,30 @@ type RoomVoiceMember struct {
 	DiscordUserID uint64
 	ClientID      int
 	Role          string
-	InVoice       bool
+	VoiceStatus   string
+	VoiceError    string
 }
 
 // RoomVoiceState represents server-authoritative room state and Bot-managed VC lobby info from API v3.
 type RoomVoiceState struct {
-	RoomID           string
-	RoomKey          string
-	State            string
-	Enabled          bool
-	Entitled         bool
-	DiscordLobbyID   uint64
-	VoiceConfig      map[string]string
-	HostAccountID    string
-	EffectiveHostID  int
-	IsAuthorizedHost bool
-	Version          uint64
-	Members          []RoomVoiceMember
-	ExpiresAt        time.Time
+	RoomID              string
+	RoomKey             string
+	State               string
+	Enabled             bool
+	Entitled            bool
+	DiscordLobbyID      uint64
+	LobbyStatus         string
+	LobbyErrorCode      string
+	LobbyErrorPermanent bool
+	LobbyRetryAfter     time.Time
+	SelfVoiceStatus     string
+	VoiceConfig         map[string]string
+	HostAccountID       string
+	EffectiveHostID     int
+	IsAuthorizedHost    bool
+	Version             uint64
+	Members             []RoomVoiceMember
+	ExpiresAt           time.Time
 }
 
 // RoomVoiceBackend abstracts server-authoritative room signaling and SSE events (API v3).
@@ -152,47 +158,52 @@ type DiagnosticMemberView struct {
 
 // DiagnosticSnapshot is a point-in-time diagnostic view emitted by Controller.
 type DiagnosticSnapshot struct {
-	GeneratedAt              time.Time
-	RoomID                   string
-	RoomKey                  string
-	ServerDiscordLobbyID     uint64
-	RoomVCEnabled            bool
-	RoomVoiceSessionActive   bool
-	RoomVoiceSSEConnected    bool
-	RoomVoiceEffectiveHostID int
-	RoomVoiceAuthorizedHost  bool
-	RoomVoiceVersion         uint64
-	UserOptedIn              bool
-	StereoEnabled            bool
-	DiscordLoggedIn          bool
-	DiscordClientReady       bool
-	LocalDiscordUID          uint64
-	ActiveLobbyID            uint64
-	SDKActiveLobbyIDs        []uint64
-	LobbySecretKey           string
-	LobbyMetadata            map[string]string
-	HostVerified             bool
-	IsHost                   bool
-	RateLimited              bool
-	RateLimitUntil           time.Time
-	LastError                string
-	NoAudioInput             bool
-	IPCConnected             bool
-	IPCStale                 bool
-	LastSnapshotAgeMs        int64
-	InGameRoom               bool
-	LobbyCode                string
-	MatchMakerEndpoint       string
-	ServerEndpoint           string
-	Phase                    GamePhase
-	MapID                    int
-	HostClientID             int
-	LocalClientID            int
-	LocalPlayerID            int
-	PlayerCount              int
-	UnlinkedPlayers          []PlayerState
-	Voice                    VoiceDiagnostics
-	Members                  []DiagnosticMemberView
+	GeneratedAt               time.Time
+	RoomID                    string
+	RoomKey                   string
+	ServerDiscordLobbyID      uint64
+	ServerLobbyStatus         string
+	ServerLobbyErrorCode      string
+	ServerLobbyErrorPermanent bool
+	ServerLobbyRetryAfter     time.Time
+	SelfVoiceStatus           string
+	RoomVCEnabled             bool
+	RoomVoiceSessionActive    bool
+	RoomVoiceSSEConnected     bool
+	RoomVoiceEffectiveHostID  int
+	RoomVoiceAuthorizedHost   bool
+	RoomVoiceVersion          uint64
+	UserOptedIn               bool
+	StereoEnabled             bool
+	DiscordLoggedIn           bool
+	DiscordClientReady        bool
+	LocalDiscordUID           uint64
+	ActiveLobbyID             uint64
+	SDKActiveLobbyIDs         []uint64
+	LobbySecretKey            string
+	LobbyMetadata             map[string]string
+	HostVerified              bool
+	IsHost                    bool
+	RateLimited               bool
+	RateLimitUntil            time.Time
+	LastError                 string
+	NoAudioInput              bool
+	IPCConnected              bool
+	IPCStale                  bool
+	LastSnapshotAgeMs         int64
+	InGameRoom                bool
+	LobbyCode                 string
+	MatchMakerEndpoint        string
+	ServerEndpoint            string
+	Phase                     GamePhase
+	MapID                     int
+	HostClientID              int
+	LocalClientID             int
+	LocalPlayerID             int
+	PlayerCount               int
+	UnlinkedPlayers           []PlayerState
+	Voice                     VoiceDiagnostics
+	Members                   []DiagnosticMemberView
 }
 
 // LobbyBackend abstracts Bot-managed Discord Lobby observation so proximity.Controller can be unit-tested without the SDK.

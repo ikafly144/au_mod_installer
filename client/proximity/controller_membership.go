@@ -153,8 +153,11 @@ func (c *Controller) reconcileMembership(now time.Time, force bool) {
 					needHeartbeat = true
 				}
 				if c.pendingHostVCIntent != nil && isHost && c.roomSessionAuthorizedHost && !c.roomVCSyncInFlight {
-					if force || c.lastRoomVCSyncAttemptAt.IsZero() || now.Sub(c.lastRoomVCSyncAttemptAt) >= roomVCSyncRetryInterval {
-						v := *c.pendingHostVCIntent
+					wantEnable := *c.pendingHostVCIntent
+					blockedByCreating := wantEnable && c.roomLobbyStatus == "creating"
+					backoffElapsed := !wantEnable || c.roomVCSyncNextAttemptAt.IsZero() || !now.Before(c.roomVCSyncNextAttemptAt)
+					if !blockedByCreating && backoffElapsed && (force || c.lastRoomVCSyncAttemptAt.IsZero() || now.Sub(c.lastRoomVCSyncAttemptAt) >= roomVCSyncRetryInterval) {
+						v := wantEnable
 						voiceUpdateEnabled = &v
 						voiceUpdateIntentGen = c.pendingHostVCGen
 						if v {

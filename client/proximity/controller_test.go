@@ -557,8 +557,8 @@ func TestController_GuestReceivesAuthoritativeVoiceConfigAndMembers(t *testing.T
 		DiscordLobbyID: 888002,
 		VoiceConfig:    hostMeta,
 		Members: []RoomVoiceMember{
-			{AccountID: "h", DiscordUserID: 100, ClientID: 1, Role: "host", InVoice: true},
-			{AccountID: "g", DiscordUserID: 200, ClientID: 2, Role: "member", InVoice: true},
+			{AccountID: "h", DiscordUserID: 100, ClientID: 1, Role: "host", VoiceStatus: "joined"},
+			{AccountID: "g", DiscordUserID: 200, ClientID: 2, Role: "member", VoiceStatus: "joined"},
 		},
 		EffectiveHostID: 1,
 		Version:         2,
@@ -956,4 +956,112 @@ func TestController_PresetGuestDecisionDeclinedSuppressesAutoJoin(t *testing.T) 
 	voice.mu.Lock()
 	assert.Zero(t, voice.startCalls)
 	voice.mu.Unlock()
+}
+
+func TestController_LobbyLifecycleCreatingPermanentAndRetryAfter(t *testing.T) {
+	lobby := newMockLobbyBackend(100)
+	voice := &mockVoiceBackend{}
+	rv := newMockRoomVoiceBackend("room-lc-1", true)
+
+	ctrl := NewController(lobby, voice)
+	defer ctrl.Close()
+	ctrl.SetRoomVoiceBackend(rv)
+	ctrl.SetHostVCFlagAllowed(true)
+
+	snap := sampleGameSnap("LIFE", 1, 1, PhaseLobby, []PlayerState{{ClientID: 1, PlayerID: 0, Name: "Host", IsLocal: true}})
+	roomKey := ComputeRoomVoiceKey(snap.MatchMakerIP, snap.MatchMakerPort, snap.ServerIP, snap.ServerPort, snap.LobbyCode)
+	ctrl.OnGameSnapshot(snap)
+
+	require.Eventually(t, func() bool {
+		rv.mu.Lock()
+		defer rv.mu.Unlock()
+		return rv.sseSubCalls >= 1
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 1. creating status suppresses duplicate UpdateRoomVoice requests even on forced reconcile.
+	ctrl.mu.Lock()
+	vTrue := true
+	ctrl.pendingHostVCIntent = &vTrue
+	ctrl.pendingHostVCGen++
+	ctrl.pendingHostVCRequestedAt = time.Now()
+	ctrl.roomVCEnabled = true
+	ctrl.userOptedIn = true
+	ctrl.mu.Unlock()
+
+	rv.pushEvent(RoomVoiceState{
+		RoomID:           "room-lc-1",
+		RoomKey:          roomKey,
+		State:            "lobby",
+		Enabled:          false,
+		LobbyStatus:      "creating",
+		IsAuthorizedHost: true,
+		Version:          2,
+	})
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyStatus == "creating"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	beforeCalls := func() int {
+		rv.mu.Lock()
+		defer rv.mu.Unlock()
+		return rv.updateCalls
+	}()
+	ctrl.reconcileMembership(time.Now(), true)
+	time.Sleep(100 * time.Millisecond)
+	rv.mu.Lock()
+	afterCreatingCalls := rv.updateCalls
+	rv.mu.Unlock()
+	assert.Equal(t, beforeCalls, afterCreatingCalls, "must not resend UpdateRoomVoice while creating")
+
+	// 2. Permanent failure stops auto-retry and rolls back roomVCEnabled.
+	rv.pushEvent(RoomVoiceState{
+		RoomID:              "room-lc-1",
+		RoomKey:             roomKey,
+		State:               "lobby",
+		Enabled:             false,
+		LobbyStatus:         "failed",
+		LobbyErrorCode:      "discord_unauthorized",
+		LobbyErrorPermanent: true,
+		IsAuthorizedHost:    true,
+		Version:             3,
+	})
+	require.Eventually(t, func() bool {
+		vs := ctrl.SnapshotViewState()
+		return vs.LobbyStatus == "failed" && vs.LobbyErrorPermanent && !vs.RoomVCEnabled && vs.LastError == "discord_unauthorized"
+	}, 2*time.Second, 20*time.Millisecond)
+	diag := ctrl.SnapshotDiagnostics()
+	assert.Equal(t, "failed", diag.ServerLobbyStatus)
+	assert.Equal(t, "discord_unauthorized", diag.ServerLobbyErrorCode)
+	assert.True(t, diag.ServerLobbyErrorPermanent)
+
+	// 3. Transient failure honors RetryAfter and blocks forced reconcile until RetryAfter elapses.
+	ctrl.mu.Lock()
+	ctrl.pendingHostVCIntent = &vTrue
+	ctrl.pendingHostVCGen++
+	ctrl.pendingHostVCRequestedAt = time.Now()
+	ctrl.roomVCEnabled = true
+	ctrl.mu.Unlock()
+
+	retryAt := time.Now().Add(30 * time.Second)
+	rv.pushEvent(RoomVoiceState{
+		RoomID:              "room-lc-1",
+		RoomKey:             roomKey,
+		State:               "lobby",
+		Enabled:             false,
+		LobbyStatus:         "failed",
+		LobbyErrorCode:      "discord_rate_limited",
+		LobbyErrorPermanent: false,
+		LobbyRetryAfter:     retryAt,
+		IsAuthorizedHost:    true,
+		Version:             4,
+	})
+	require.Eventually(t, func() bool {
+		return ctrl.SnapshotViewState().LobbyErrorCode == "discord_rate_limited"
+	}, 2*time.Second, 20*time.Millisecond)
+	ctrl.reconcileMembership(time.Now(), true)
+	time.Sleep(100 * time.Millisecond)
+	rv.mu.Lock()
+	afterTransientCalls := rv.updateCalls
+	rv.mu.Unlock()
+	assert.Equal(t, beforeCalls, afterTransientCalls, "must honor LobbyRetryAfter before retrying")
 }

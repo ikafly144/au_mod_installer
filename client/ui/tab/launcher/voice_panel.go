@@ -674,6 +674,9 @@ func (vp *voicePanel) render(vs proximity.ViewState) {
 		} else {
 			statusText = phaseLabel
 		}
+	case vs.LobbyStatus == "creating":
+		dotColor = voiceStatusConnectingColor
+		statusText = lang.LocalizeKey("voice.status.creating_lobby", "Proximity VC: Creating lobby...")
 	case vs.Joining || vs.CallStatus == proximity.CallStatusJoining || vs.CallStatus == proximity.CallStatusConnecting || vs.CallStatus == proximity.CallStatusReconnecting:
 		dotColor = voiceStatusConnectingColor
 		statusText = lang.LocalizeKey("voice.status.connecting", "Proximity VC: Connecting...")
@@ -1685,6 +1688,16 @@ func (vp *voicePanel) showRoomConfigDialog() {
 func localizeVoiceError(raw string) string {
 	lower := strings.ToLower(strings.TrimSpace(raw))
 	switch {
+	case lower == "discord_unauthorized":
+		return lang.LocalizeKey("voice.error.discord_unauthorized", "Discord bot permissions prevented creating a voice lobby. Please check server configuration.")
+	case lower == "discord_not_configured":
+		return lang.LocalizeKey("voice.error.discord_not_configured", "Discord bot integration is not configured on the server.")
+	case lower == "discord_rate_limited":
+		return lang.LocalizeKey("voice.error.discord_rate_limited", "Discord rate limit reached. Retrying automatically shortly.")
+	case lower == "discord_lobby_not_found":
+		return lang.LocalizeKey("voice.error.discord_lobby_not_found", "Discord lobby was not found. Please try reconnecting.")
+	case lower == "discord_upstream_error" || lower == "discord_bad_request" || lower == "discord_identity_unresolved":
+		return lang.LocalizeKey("voice.error.discord_upstream", "Failed to communicate with Discord. Please try again later.")
 	case strings.Contains(lower, "timed out") || strings.Contains(lower, "timeout"):
 		return lang.LocalizeKey("voice.error.timeout", "Voice connection timed out. Please retry.")
 	case strings.Contains(lower, "host authority"):

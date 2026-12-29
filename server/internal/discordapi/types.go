@@ -122,18 +122,25 @@ type LinkedChannel struct {
 // Lobby represents a Discord Social SDK Lobby managed via Bot Token endpoints.
 type Lobby struct {
 	ID            string            `json:"id"`
-	Secret        string            `json:"secret,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
 	Members       []LobbyMember     `json:"members,omitempty"`
 	LinkedChannel *LinkedChannel    `json:"linked_channel,omitempty"`
 }
 
-// CreateOrUpdateLobbyRequest holds parameters for PUT /lobbies.
-type CreateOrUpdateLobbyRequest struct {
-	Secret             string            `json:"secret"`
+// CreateLobbyRequest holds parameters for POST /lobbies (Bot Token).
+type CreateLobbyRequest struct {
 	Metadata           map[string]string `json:"metadata,omitempty"`
 	Members            []LobbyMember     `json:"members,omitempty"`
 	IdleTimeoutSeconds int               `json:"idle_timeout_seconds,omitempty"`
+	Flags              int               `json:"flags,omitempty"`
+}
+
+// UpdateLobbyRequest holds parameters for PATCH /lobbies/{lobby_id} (Bot Token).
+type UpdateLobbyRequest struct {
+	Metadata           map[string]string `json:"metadata,omitempty"`
+	Members            []LobbyMember     `json:"members,omitempty"`
+	IdleTimeoutSeconds int               `json:"idle_timeout_seconds,omitempty"`
+	Flags              *int              `json:"flags,omitempty"`
 }
 
 // Client defines the Discord REST API v10 operations used by server domain services.
@@ -143,7 +150,8 @@ type Client interface {
 	RefreshOAuthToken(ctx context.Context, refreshToken string) (*OAuthTokenResponse, error)
 	RevokeOAuthToken(ctx context.Context, token string) error
 	GetCurrentUser(ctx context.Context, bearerAccessToken string) (*User, error)
-	CreateOrUpdateLobby(ctx context.Context, req CreateOrUpdateLobbyRequest) (*Lobby, error)
+	CreateLobby(ctx context.Context, req CreateLobbyRequest) (*Lobby, error)
+	UpdateLobby(ctx context.Context, lobbyID string, req UpdateLobbyRequest) (*Lobby, error)
 	AddLobbyMember(ctx context.Context, lobbyID, userID string, metadata map[string]string, flags int) (*LobbyMember, error)
 	RemoveLobbyMember(ctx context.Context, lobbyID, userID string) error
 	DeleteLobby(ctx context.Context, lobbyID string) error

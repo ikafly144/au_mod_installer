@@ -113,7 +113,7 @@ func TestClientImpl_RoomsV3_AllEndpointsAndRefresh(t *testing.T) {
 			require.NotNil(t, req.Enabled)
 			assert.True(t, *req.Enabled)
 			require.NoError(t, json.MarshalWrite(w, restcommon.RoomSnapshotResponse{
-				Room: restcommon.RoomView{RoomID: "r-1", Version: 6, Voice: restcommon.RoomVoiceView{Enabled: true, DiscordLobbyID: "123456"}},
+				Room: restcommon.RoomView{RoomID: "r-1", Version: 6, Voice: restcommon.RoomVoiceView{Enabled: true, Lobby: &restcommon.RoomVoiceLobbyView{ID: "123456", Status: restcommon.VoiceLobbyStatusActive}}},
 			}))
 		case http.MethodPut + " /rooms/r-1/share":
 			assert.Equal(t, "Bearer jwt-2", r.Header.Get("Authorization"))
@@ -178,7 +178,8 @@ func TestClientImpl_RoomsV3_AllEndpointsAndRefresh(t *testing.T) {
 	en := true
 	vc, err := c.UpdateRoomVoice(ctx, "r-1", restcommon.RoomVoiceUpdateRequest{Enabled: &en})
 	require.NoError(t, err)
-	assert.Equal(t, "123456", vc.Room.Voice.DiscordLobbyID)
+	require.NotNil(t, vc.Room.Voice.Lobby)
+	assert.Equal(t, "123456", vc.Room.Voice.Lobby.ID)
 
 	sh, err := c.PutRoomShare(ctx, "r-1", []byte("pack-bytes"), restcommon.RoomVisibilityPublic, &restcommon.RoomInfo{
 		LobbyCode:  "ABCD",
@@ -271,7 +272,7 @@ func TestClientImpl_RoomsV3_SSEAndRefreshAndTimeout(t *testing.T) {
 			flusher := w.(http.Flusher)
 			_, _ = w.Write([]byte(": ping\n\nevent: snapshot\ndata: {\"room\":{\"room_id\":\"r-1\",\"version\":1},\"self_role\":\"host\",\"is_authorized_host\":true}\n\n"))
 			flusher.Flush()
-			_, _ = w.Write([]byte("event: room.voice_updated\ndata: {\"type\":\"room.voice_updated\",\"room\":{\"room_id\":\"r-1\",\"version\":2,\"voice\":{\"enabled\":true,\"discord_lobby_id\":\"987654\"}}}\n\n"))
+			_, _ = w.Write([]byte("event: room.voice_updated\ndata: {\"type\":\"room.voice_updated\",\"room\":{\"room_id\":\"r-1\",\"version\":2,\"voice\":{\"enabled\":true,\"lobby\":{\"id\":\"987654\",\"status\":\"active\"}}}}\n\n"))
 			flusher.Flush()
 			select {
 			case <-release:
@@ -300,7 +301,8 @@ func TestClientImpl_RoomsV3_SSEAndRefreshAndTimeout(t *testing.T) {
 	assert.True(t, snaps[0].IsAuthorizedHost)
 	require.Len(t, events, 1)
 	assert.Equal(t, restcommon.RoomEventVoiceUpdated, events[0].Type)
-	assert.Equal(t, "987654", events[0].Room.Voice.DiscordLobbyID)
+	require.NotNil(t, events[0].Room.Voice.Lobby)
+	assert.Equal(t, "987654", events[0].Room.Voice.Lobby.ID)
 }
 
 func TestClientImpl_RoomsV3_RejectsInsecureHTTPAndRedirects(t *testing.T) {

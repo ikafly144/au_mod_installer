@@ -331,6 +331,10 @@ func (c *Controller) SnapshotViewState() ViewState {
 	roomDetectedAt := c.roomDetectedAt
 	lobbyID := c.activeLobbyID
 	serverLobbyID := c.roomDiscordLobbyID
+	lobbyStatus := c.roomLobbyStatus
+	lobbyErrCode := c.roomLobbyErrorCode
+	lobbyErrPermanent := c.roomLobbyErrorPermanent
+	lobbyRetryAfter := c.roomLobbyRetryAfter
 	callStartedLobbyID := c.callStartedLobbyID
 	manualDisconnected := c.manualDisconnected
 	isHost := c.isLocalHost
@@ -373,6 +377,10 @@ func (c *Controller) SnapshotViewState() ViewState {
 		RateLimited:             !rateLimitUntil.IsZero() && now.Before(rateLimitUntil),
 		RateLimitUntil:          rateLimitUntil,
 		LastError:               lastErr,
+		LobbyStatus:             lobbyStatus,
+		LobbyErrorCode:          lobbyErrCode,
+		LobbyErrorPermanent:     lobbyErrPermanent,
+		LobbyRetryAfter:         lobbyRetryAfter,
 		NoAudioInput:            noAudioInput,
 		PTTActive:               pttActive,
 		Phase:                   PhaseMenu,
@@ -696,6 +704,11 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 	roomID := c.roomID
 	roomKey := c.roomKey
 	serverLobbyID := c.roomDiscordLobbyID
+	serverLobbyStatus := c.roomLobbyStatus
+	serverLobbyErrCode := c.roomLobbyErrorCode
+	serverLobbyErrPerm := c.roomLobbyErrorPermanent
+	serverLobbyRetryAfter := c.roomLobbyRetryAfter
+	selfVoiceStatus := c.roomSelfVoiceStatus
 	roomVCEnabled := c.roomVCEnabled
 	roomSessionActive := c.roomID != ""
 	roomSSEConnected := c.roomSSEConnected
@@ -721,30 +734,35 @@ func (c *Controller) SnapshotDiagnostics() DiagnosticSnapshot {
 	c.mu.Unlock()
 
 	ds := DiagnosticSnapshot{
-		GeneratedAt:              now,
-		RoomID:                   roomID,
-		RoomKey:                  roomKey,
-		ServerDiscordLobbyID:     serverLobbyID,
-		RoomVCEnabled:            roomVCEnabled,
-		RoomVoiceSessionActive:   roomSessionActive,
-		RoomVoiceSSEConnected:    roomSSEConnected,
-		RoomVoiceEffectiveHostID: roomEffectiveHostID,
-		RoomVoiceAuthorizedHost:  roomAuthorizedHost,
-		RoomVoiceVersion:         roomVersion,
-		UserOptedIn:              userOptedIn,
-		StereoEnabled:            stereoEnabled,
-		ActiveLobbyID:            lobbyID,
-		HostVerified:             hostVerified,
-		IsHost:                   isHost,
-		RateLimited:              !rateLimitUntil.IsZero() && now.Before(rateLimitUntil),
-		RateLimitUntil:           rateLimitUntil,
-		LastError:                lastErr,
-		NoAudioInput:             noAudioInput,
-		IPCConnected:             ipcConnected,
-		IPCStale:                 ipcConnected && snap != nil && now.Sub(snapAt) > ipcStaleThreshold,
-		Phase:                    PhaseMenu,
-		MapID:                    -1,
-		LocalPlayerID:            -1,
+		GeneratedAt:               now,
+		RoomID:                    roomID,
+		RoomKey:                   roomKey,
+		ServerDiscordLobbyID:      serverLobbyID,
+		ServerLobbyStatus:         serverLobbyStatus,
+		ServerLobbyErrorCode:      serverLobbyErrCode,
+		ServerLobbyErrorPermanent: serverLobbyErrPerm,
+		ServerLobbyRetryAfter:     serverLobbyRetryAfter,
+		SelfVoiceStatus:           selfVoiceStatus,
+		RoomVCEnabled:             roomVCEnabled,
+		RoomVoiceSessionActive:    roomSessionActive,
+		RoomVoiceSSEConnected:     roomSSEConnected,
+		RoomVoiceEffectiveHostID:  roomEffectiveHostID,
+		RoomVoiceAuthorizedHost:   roomAuthorizedHost,
+		RoomVoiceVersion:          roomVersion,
+		UserOptedIn:               userOptedIn,
+		StereoEnabled:             stereoEnabled,
+		ActiveLobbyID:             lobbyID,
+		HostVerified:              hostVerified,
+		IsHost:                    isHost,
+		RateLimited:               !rateLimitUntil.IsZero() && now.Before(rateLimitUntil),
+		RateLimitUntil:            rateLimitUntil,
+		LastError:                 lastErr,
+		NoAudioInput:              noAudioInput,
+		IPCConnected:              ipcConnected,
+		IPCStale:                  ipcConnected && snap != nil && now.Sub(snapAt) > ipcStaleThreshold,
+		Phase:                     PhaseMenu,
+		MapID:                     -1,
+		LocalPlayerID:             -1,
 		Voice: VoiceDiagnostics{
 			PTTActive: pttActive,
 		},
