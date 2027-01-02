@@ -576,7 +576,7 @@ func (d *d2dDriver) Run() {
 
 	if a := fyne.CurrentApp(); a != nil {
 		a.Settings().AddListener(func(s fyne.Settings) {
-			d.DoFromGoroutine(func() {
+			apply := func() {
 				driverkit.ResetThemeCaches()
 				d.clearTextCaches()
 				for _, fw := range d.AllWindows() {
@@ -592,7 +592,12 @@ func (d *d2dDriver) Run() {
 						w.canvas.SetDirty()
 					}
 				})
-			}, false)
+			}
+			if driverkit.IsMainGoroutine() {
+				apply()
+			} else {
+				d.DoFromGoroutine(apply, false)
+			}
 		})
 		driverkit.TriggerStarted(a)
 		driverkit.TriggerEnteredForeground(a)

@@ -302,24 +302,25 @@ func (w *d2dWindow) SetFullScreen(full bool) {
 }
 
 func (w *d2dWindow) Resize(size fyne.Size) {
-	w.canvas.Resize(size)
 	w.runOnMain(func() {
 		if w.hwnd == 0 {
+			w.canvas.Resize(size)
+			return
+		}
+		if w.fullScreen || isWindowZoomed(w.hwnd) || isWindowIconic(w.hwnd) {
 			return
 		}
 		scale := w.canvas.Scale()
-		cw := int32(math.Round(float64(size.Width * scale)))
-		ch := int32(math.Round(float64(size.Height * scale)))
-		if cw < 1 {
-			cw = 1
-		}
-		if ch < 1 {
-			ch = 1
-		}
+		cw, ch := ComputeRescaledClientSize(size, w.canvas.MinSize(), scale)
 		style, _, _ := procGetWindowLongPtrW.Call(w.hwnd, gwlStyle)
 		exStyle := uintptr(wsExAppWindow | wsExNoRedirectionBitmap)
 		ww, wh := adjustWindowSizeForClient(style, exStyle, cw, ch, uint32(w.dpi))
+		oldPhysW, oldPhysH := w.physW, w.physH
 		_, _, _ = procSetWindowPos.Call(w.hwnd, 0, 0, 0, uintptr(ww), uintptr(wh), swpNoMove|swpNoZOrder|swpNoActivate)
+		if w.physW == oldPhysW && w.physH == oldPhysH {
+			logicalSize := fyne.NewSize(float32(w.physW)/scale, float32(w.physH)/scale)
+			w.canvas.Resize(logicalSize)
+		}
 	})
 }
 
@@ -1184,7 +1185,7 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			w.physW = newW
 			w.physH = newH
 			w.dpi = getWindowDPI(w.hwnd)
-			w.canvas.scale = w.computedScale()
+			scale := w.canvas.Scale()
 			if w.surf != nil {
 				if err := w.surf.Resize(newW, newH, w.effectiveDPI()); err != nil {
 					if errors.Is(err, native.ErrDeviceLost) && w.drv != nil {
@@ -1196,9 +1197,9 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			}
 			if w.paint != nil {
 				w.paint.SetOutputSize(int(newW), int(newH))
-				w.paint.SetFrameBufferScale(w.canvas.scale)
+				w.paint.SetFrameBufferScale(scale)
 			}
-			logicalSize := fyne.NewSize(float32(newW)/w.canvas.scale, float32(newH)/w.canvas.scale)
+			logicalSize := fyne.NewSize(float32(newW)/scale, float32(newH)/scale)
 			w.canvas.Resize(logicalSize)
 			if w.tsfDoc != nil && w.imeTarget != nil {
 				w.tsfDoc.NotifyLayout()

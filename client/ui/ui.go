@@ -5,6 +5,7 @@ package ui
 import (
 	"context"
 	"log/slog"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -32,6 +33,37 @@ import (
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/widget"
 )
+
+type resizeAwareStackLayout struct {
+	lastSize fyne.Size
+	onLayout func(fyne.Size)
+}
+
+func (l *resizeAwareStackLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	var minSize fyne.Size
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		minSize = minSize.Max(obj.MinSize())
+	}
+	return minSize
+}
+
+func (l *resizeAwareStackLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	pos := fyne.NewPos(0, 0)
+	for _, obj := range objects {
+		if obj == nil {
+			continue
+		}
+		obj.Move(pos)
+		obj.Resize(size)
+	}
+	if l.onLayout != nil && size != l.lastSize {
+		l.lastSize = size
+		l.onLayout(size)
+	}
+}
 
 type Config struct {
 	stateOptions []uicommon.Option
@@ -72,17 +104,19 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	state.SharedArchive = sharedArchive
 
 	var (
-		initOnce             sync.Once
-		textDropCleanup      func()
-		launcherTabInst      *launcher.Launcher
-		dropOverlayInst      *dropOverlay
-		friendsSidebar       *sidebar.FriendsSidebar
-		topBar               *topbar.TopBar
-		settingsInst         *settings.Settings
-		settingsContent      fyne.CanvasObject
-		settingsModalOpen    bool
-		activeSettingsModal  *uicommon.ClosableDialog
-		settingsListenerOnce sync.Once
+		initOnce                sync.Once
+		textDropCleanup         func()
+		launcherTabInst         *launcher.Launcher
+		dropOverlayInst         *dropOverlay
+		friendsSidebar          *sidebar.FriendsSidebar
+		topBar                  *topbar.TopBar
+		settingsInst            *settings.Settings
+		settingsContent         fyne.CanvasObject
+		settingsModalOpen       bool
+		activeSettingsModal     *uicommon.ClosableDialog
+		settingsListenerOnce    sync.Once
+		pendingDisplayScale     float32
+		lastSettingsModalTarget fyne.Size
 	)
 
 	// Set fallback handlers for IPC before stateInits (which starts the IPC listener)
@@ -188,6 +222,18 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			mainContentStack.Refresh()
 		}
 
+		syncSettingsModalSize := func() {
+			if activeSettingsModal == nil || w.Canvas() == nil {
+				return
+			}
+			target := uicommon.SettingsModalSize(w.Canvas().Size())
+			if target == lastSettingsModalTarget {
+				return
+			}
+			lastSettingsModalTarget = target
+			activeSettingsModal.Resize(target)
+		}
+
 		openSettingsModal := func() {
 			if settingsModalOpen {
 				return
@@ -195,19 +241,39 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			if settingsInst == nil {
 				settingsInst = settings.NewSettings(state)
 				settingsInst.SetOnDisplayScaleApplied(func(scale float32) {
-					uicommon.ApplyScaledMainWindowSize(w, scale)
-					fyne.Do(func() {
-						if activeSettingsModal != nil {
-							activeSettingsModal.Resize(uicommon.SettingsModalSize(uicommon.ScaledMainWindowSize(scale)))
-						}
-					})
+					cur := fyne.CurrentApp().Settings().Scale()
+					if cur <= 0 {
+						cur = 1
+					}
+					if math.Abs(float64(cur-scale)) < 0.001 {
+						pendingDisplayScale = 0
+						uicommon.ApplyScaledMainWindowSize(w, scale)
+						fyne.Do(func() {
+							lastSettingsModalTarget = fyne.Size{}
+							syncSettingsModalSize()
+						})
+						return
+					}
+					pendingDisplayScale = scale
 				})
 				settingsListenerOnce.Do(func() {
-					fyne.CurrentApp().Settings().AddListener(func(fyne.Settings) {
+					fyne.CurrentApp().Settings().AddListener(func(s fyne.Settings) {
+						appliedScale := s.Scale()
+						if appliedScale <= 0 {
+							appliedScale = 1
+						}
 						fyne.Do(func() {
-							if activeSettingsModal != nil && w.Canvas() != nil {
-								activeSettingsModal.Resize(uicommon.SettingsModalSize(w.Canvas().Size()))
+							if pendingDisplayScale > 0 && math.Abs(float64(appliedScale-pendingDisplayScale)) < 0.001 {
+								pendingDisplayScale = 0
+								uicommon.ApplyScaledMainWindowSize(w, appliedScale)
+								fyne.Do(func() {
+									lastSettingsModalTarget = fyne.Size{}
+									syncSettingsModalSize()
+								})
+								return
 							}
+							lastSettingsModalTarget = fyne.Size{}
+							syncSettingsModalSize()
 						})
 					})
 				})
@@ -230,11 +296,11 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			d.SetOnClosed(func() {
 				settingsModalOpen = false
 				activeSettingsModal = nil
+				lastSettingsModalTarget = fyne.Size{}
 				state.StopVoiceTests()
 			})
-			if w.Canvas() != nil {
-				d.Resize(uicommon.SettingsModalSize(w.Canvas().Size()))
-			}
+			lastSettingsModalTarget = fyne.Size{}
+			syncSettingsModalSize()
 			d.Show()
 		}
 
@@ -249,7 +315,11 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		minSizeSpacer := canvas.NewRectangle(color.Transparent)
 		minSizeSpacer.SetMinSize(fyne.NewSize(uicommon.MinWindowWidth, uicommon.MinWindowHeight))
 		layoutRoot := container.NewBorder(topBar.Object(), nil, nil, friendsSidebar.Object(), mainContentStack)
-		w.SetContent(container.NewStack(minSizeSpacer, layoutRoot))
+		w.SetContent(container.New(&resizeAwareStackLayout{
+			onLayout: func(fyne.Size) {
+				syncSettingsModalSize()
+			},
+		}, minSizeSpacer, layoutRoot))
 		w.SetFixedSize(false)
 
 		dropOverlayInst = newDropOverlay(w)
