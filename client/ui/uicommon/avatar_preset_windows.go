@@ -84,9 +84,7 @@ func NewPresetAvatarWidget(preset string, status string, avatarSize, statusSize 
 	visor := canvas.NewRectangle(color.NRGBA{R: 149, G: 202, B: 220, A: 235})
 	visor.CornerRadius = avatarSize * 0.14
 
-	statusDot := canvas.NewCircle(PresenceStatusColor(status))
-	statusDot.StrokeColor = theme.Color(theme.ColorNameBackground)
-	statusDot.StrokeWidth = 2
+	statusDot := uitheme.NewStatusDot(PresenceStatusColor(status), theme.ColorNameBackground, 2)
 
 	return container.New(&presetAvatarLayout{
 		avatarSize: avatarSize,

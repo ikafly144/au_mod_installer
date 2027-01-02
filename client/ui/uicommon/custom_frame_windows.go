@@ -57,10 +57,12 @@ func (s *State) EnableNativeCustomWindowFrame() (func(), error) {
 				darkMode = true
 			}
 			_ = ext.SetBackdrop(win32ext.BackdropMica, darkMode)
+			bgColor := theme.Color(theme.ColorNameBackground)
+			borderColor := OpaqueColorOver(theme.Color(theme.ColorNameInputBorder), bgColor)
 			_ = ext.SetWindowColors(
-				theme.Color(theme.ColorNameBackground),
+				bgColor,
 				theme.Color(theme.ColorNameForeground),
-				color.Transparent,
+				borderColor,
 			)
 		}
 		applyExt()

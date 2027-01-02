@@ -67,16 +67,18 @@ func (y *YouBar) showProfileEditDialog() {
 	nameEntry.SetText(currentName)
 
 	// Avatar preset grid (6 columns x 3 rows = 18 official colors)
-	borders := make(map[string]*canvas.Rectangle, len(commonrest.ValidAvatarPresets))
+	borders := make(map[string]*uitheme.ThemedRect, len(commonrest.ValidAvatarPresets))
 	swatchGrid := container.NewGridWithColumns(6)
 	for _, preset := range commonrest.ValidAvatarPresets {
 		p := preset
-		border := canvas.NewRectangle(color.Transparent)
+		border := uitheme.NewThemedRect("")
 		border.CornerRadius = uitheme.IconCornerRadius + 2
 		border.StrokeWidth = 2
 		if p == selectedPreset {
-			border.StrokeColor = theme.Color(theme.ColorNamePrimary)
+			border.StrokeName = theme.ColorNamePrimary
+			border.StrokeColor = nil
 		} else {
+			border.StrokeName = ""
 			border.StrokeColor = color.Transparent
 		}
 		borders[p] = border
@@ -88,12 +90,14 @@ func (y *YouBar) showProfileEditDialog() {
 		cell := container.NewStack(border, container.NewPadded(swatch))
 		tap := uicommon.NewTappableContainer(cell, func() {
 			if prev, ok := borders[selectedPreset]; ok {
+				prev.StrokeName = ""
 				prev.StrokeColor = color.Transparent
 				prev.Refresh()
 			}
 			selectedPreset = p
 			if cur, ok := borders[selectedPreset]; ok {
-				cur.StrokeColor = theme.Color(theme.ColorNamePrimary)
+				cur.StrokeName = theme.ColorNamePrimary
+				cur.StrokeColor = nil
 				cur.Refresh()
 			}
 			updatePreview()

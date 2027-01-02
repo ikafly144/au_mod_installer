@@ -4,7 +4,6 @@ package sidebar
 
 import (
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/theme"
@@ -92,9 +91,8 @@ func (s *FriendsSidebar) buildPendingCard(snap invites.PendingInvite) fyne.Canva
 	})
 	rejectBtn.Importance = widget.LowImportance
 
-	bg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	bg.CornerRadius = theme.InputRadiusSize()
-	bg.StrokeColor = theme.Color(theme.ColorNamePrimary)
+	bg := uitheme.NewThemedInputRadiusRect(theme.ColorNameInputBackground)
+	bg.StrokeName = theme.ColorNamePrimary
 	bg.StrokeWidth = 1
 
 	var icon fyne.CanvasObject

@@ -45,6 +45,7 @@ const (
 	wmMove            = 0x0003
 	wmSize            = 0x0005
 	wmActivate        = 0x0006
+	waInactive        = 0
 	wmSetFocus        = 0x0007
 	wmKillFocus       = 0x0008
 	wmPaint           = 0x000F

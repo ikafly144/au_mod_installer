@@ -1,6 +1,8 @@
 package uicommon
 
 import (
+	"image/color"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 )
@@ -15,6 +17,34 @@ const (
 	preferenceMainWindowWidth  = "ui.main_window_width"
 	preferenceMainWindowHeight = "ui.main_window_height"
 )
+
+// OpaqueColorOver composites fg over bg and returns an opaque RGB color suitable for Win32 COLORREF.
+// If fg is nil, opaque bg is returned; if bg is nil, black is used as the backdrop.
+func OpaqueColorOver(fg, bg color.Color) color.NRGBA {
+	var br, bgc, bb uint32
+	if bg != nil {
+		br, bgc, bb, _ = bg.RGBA()
+	}
+	if fg == nil {
+		return color.NRGBA{
+			R: uint8(br >> 8),
+			G: uint8(bgc >> 8),
+			B: uint8(bb >> 8),
+			A: 255,
+		}
+	}
+	fr, fgC, fb, fa := fg.RGBA()
+	invA := 0xFFFF - fa
+	r := fr + (br*invA+0x7FFF)/0xFFFF
+	g := fgC + (bgc*invA+0x7FFF)/0xFFFF
+	b := fb + (bb*invA+0x7FFF)/0xFFFF
+	return color.NRGBA{
+		R: uint8(min(r>>8, 255)),
+		G: uint8(min(g>>8, 255)),
+		B: uint8(min(b>>8, 255)),
+		A: 255,
+	}
+}
 
 func ScaledMainWindowSize(scale float32) fyne.Size {
 	if scale <= 0 {

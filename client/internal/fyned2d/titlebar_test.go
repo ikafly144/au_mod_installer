@@ -4,6 +4,7 @@ import (
 	"image/color"
 	"testing"
 
+	"fyne.io/fyne/v2"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -177,4 +178,22 @@ func TestComputeCaptionPalette(t *testing.T) {
 	assert.InDelta(t, 0.14, darkPressMax.MaxFill.A, 0.005)
 	assert.Equal(t, float32(1), darkPressMax.RestoreMask.A)
 	assert.Greater(t, darkPressMax.RestoreMask.R, float32(0x1E)/255.0)
+}
+
+func TestComputeModalContentArea(t *testing.T) {
+	pos, sz := ComputeModalContentArea(fyne.NewSize(880, 720), true, false, 55)
+	assert.Equal(t, fyne.NewPos(0, 55), pos)
+	assert.Equal(t, fyne.NewSize(880, 665), sz)
+
+	pos, sz = ComputeModalContentArea(fyne.NewSize(880, 720), false, false, 55)
+	assert.Equal(t, fyne.Position{}, pos)
+	assert.Equal(t, fyne.NewSize(880, 720), sz)
+
+	pos, sz = ComputeModalContentArea(fyne.NewSize(880, 720), true, true, 55)
+	assert.Equal(t, fyne.Position{}, pos)
+	assert.Equal(t, fyne.NewSize(880, 720), sz)
+
+	pos, sz = ComputeModalContentArea(fyne.NewSize(880, 40), true, false, 55)
+	assert.Equal(t, fyne.NewPos(0, 39), pos)
+	assert.Equal(t, fyne.NewSize(880, 1), sz)
 }

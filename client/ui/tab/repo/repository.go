@@ -169,8 +169,7 @@ func (r *Repository) updateModList(filter string) {
 
 		thumb := r.newModThumbnailCanvas(mod.ID, repositoryThumbSize, uitheme.IconCornerRadius)
 		r.ensureThumbnailLoaded(mod.ID)
-		thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-		thumbBg.CornerRadius = uitheme.IconCornerRadius
+		thumbBg := uitheme.NewThemedSurfaceRect(theme.ColorNameInputBackground, uitheme.IconCornerRadius)
 		thumbArea := container.NewStack(thumbBg, container.NewCenter(thumb))
 
 		titleLabel := widget.NewLabelWithStyle(mod.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -217,10 +216,7 @@ func (r *Repository) updateModList(filter string) {
 		})
 
 		// Add some padding/background similar to a Card
-		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
-		bg.StrokeWidth = 1
-		bg.CornerRadius = theme.InputRadiusSize()
+		bg := uitheme.NewThemedCardBg()
 
 		item := container.NewStack(bg, container.NewPadded(card))
 
@@ -260,8 +256,7 @@ func (r *Repository) showModDetails(mod *modmgr.Mod) {
 	// Header Info
 	img := r.newModThumbnailCanvas(mod.ID, repositoryDetailSize, uitheme.IconCornerRadius)
 	r.ensureThumbnailLoaded(mod.ID)
-	imgBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	imgBg.CornerRadius = uitheme.IconCornerRadius
+	imgBg := uitheme.NewThemedSurfaceRect(theme.ColorNameInputBackground, uitheme.IconCornerRadius)
 	imgArea := container.NewCenter(container.NewStack(imgBg, container.NewCenter(img)))
 
 	titleLabel := widget.NewLabelWithStyle(mod.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})

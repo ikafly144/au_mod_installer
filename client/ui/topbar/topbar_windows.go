@@ -13,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
 )
 
 // TabID identifies a primary workspace view in the launcher top bar.
@@ -27,7 +28,7 @@ const (
 type tabButton struct {
 	id        TabID
 	btn       *widget.Button
-	indicator *canvas.Rectangle
+	indicator *uitheme.ThemedRect
 	view      fyne.CanvasObject
 }
 
@@ -84,7 +85,7 @@ func NewTopBarWithOptions(state *uicommon.State, avatars *uicommon.DiscordAvatar
 		})
 		btn.Importance = widget.LowImportance
 
-		ind := canvas.NewRectangle(color.Transparent)
+		ind := uitheme.NewThemedRect("")
 		ind.SetMinSize(fyne.NewSize(0, 3))
 
 		view := container.NewBorder(nil, ind, nil, nil, btn)
@@ -179,9 +180,11 @@ func (tb *TopBar) updateTabStyles() {
 	for _, t := range tb.tabs {
 		if t.id == tb.active {
 			t.btn.Importance = widget.HighImportance
-			t.indicator.FillColor = theme.Color(theme.ColorNamePrimary)
+			t.indicator.FillName = theme.ColorNamePrimary
+			t.indicator.FillColor = nil
 		} else {
 			t.btn.Importance = widget.LowImportance
+			t.indicator.FillName = ""
 			t.indicator.FillColor = color.Transparent
 		}
 		t.btn.Refresh()

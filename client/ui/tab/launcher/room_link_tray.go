@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/theme"
@@ -35,10 +34,8 @@ func (l *Launcher) setupRoomLinkUI() {
 	l.unpublishRoomButton.Disable()
 	l.unpublishRoomButton.Hide()
 	l.shareRoomButton.Hide()
-	panelBackground := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	panelBackground.CornerRadius = theme.InputRadiusSize()
-	linkBackground := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-	linkBackground.CornerRadius = theme.InputRadiusSize()
+	panelBackground := uitheme.NewThemedInputRadiusRect(theme.ColorNameInputBackground)
+	linkBackground := uitheme.NewThemedInputRadiusRect(theme.ColorNameBackground)
 	l.roomLinkContainer = container.NewBorder(
 		nil, nil, nil,
 		l.unpublishRoomButton,
@@ -209,18 +206,23 @@ func (l *Launcher) newRunningProfileBadge() *fyne.Container {
 	return container.NewWithoutLayout(badge)
 }
 
-func (l *Launcher) applyProfileBorderStyle(bg *canvas.Rectangle, profileID uuid.UUID) {
-	bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
+func (l *Launcher) applyProfileBorderStyle(bg *uitheme.ThemedRect, profileID uuid.UUID) {
+	bg.StrokeName = theme.ColorNameInputBorder
+	bg.StrokeColor = nil
 	bg.StrokeWidth = 1
 	if l.state.Core.IsProfileRunning(profileID) {
+		bg.StrokeName = ""
 		bg.StrokeColor = launcherRunningProfileStrokeColor
 		bg.StrokeWidth = 2
+		bg.Refresh()
 		return
 	}
 	if profileID == l.selectedProfileID {
-		bg.StrokeColor = theme.Color(theme.ColorNamePrimary)
+		bg.StrokeName = theme.ColorNamePrimary
+		bg.StrokeColor = nil
 		bg.StrokeWidth = 2
 	}
+	bg.Refresh()
 }
 
 func (l *Launcher) refreshRoomLinkUI(info *core.IPCLobbyInfo, running bool) {

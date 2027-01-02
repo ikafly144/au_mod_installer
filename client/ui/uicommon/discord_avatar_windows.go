@@ -269,8 +269,7 @@ func (c *DiscordAvatarCache) ensureLoadedURL(userID uint64, safeURL string, onLo
 
 // NewDiscordAvatarWidget builds a square Discord avatar with a bottom-right status indicator dot.
 func NewDiscordAvatarWidget(cache *DiscordAvatarCache, userID uint64, avatarURL string, status discord.PresenceStatus, avatarSize, statusSize float32) fyne.CanvasObject {
-	avatarBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	avatarBg.CornerRadius = uitheme.IconCornerRadius
+	avatarBg := uitheme.NewThemedSurfaceRect(theme.ColorNameInputBackground, uitheme.IconCornerRadius)
 	avatarBg.SetMinSize(fyne.NewSquareSize(avatarSize))
 
 	avatar := canvas.NewImageFromImage(placeholderAvatarImage(int(avatarSize)))
@@ -278,9 +277,7 @@ func NewDiscordAvatarWidget(cache *DiscordAvatarCache, userID uint64, avatarURL 
 	avatar.SetMinSize(fyne.NewSquareSize(avatarSize))
 	avatar.FillMode = canvas.ImageFillContain
 
-	statusDot := canvas.NewCircle(DiscordStatusColor(status))
-	statusDot.StrokeColor = theme.Color(theme.ColorNameBackground)
-	statusDot.StrokeWidth = 2
+	statusDot := uitheme.NewStatusDot(DiscordStatusColor(status), theme.ColorNameBackground, 2)
 
 	if cache != nil && userID != 0 {
 		cache.RefreshCanvas(avatar, userID, int(avatarSize))

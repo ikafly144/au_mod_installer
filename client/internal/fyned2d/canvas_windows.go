@@ -141,6 +141,14 @@ func (c *d2dCanvas) InteractiveArea() (fyne.Position, fyne.Size) {
 	return fyne.Position{}, c.Size()
 }
 
+func (c *d2dCanvas) ModalContentArea() (fyne.Position, fyne.Size) {
+	if c.win != nil && c.win.customTitleBar.Enabled && !c.win.fullScreen {
+		barH, _ := c.win.titleBarMetrics()
+		return ComputeModalContentArea(c.size, true, false, barH)
+	}
+	return fyne.Position{}, c.size
+}
+
 func (c *d2dCanvas) PixelCoordinateForPosition(pos fyne.Position) (int, int) {
 	s := c.Scale()
 	return int(math.Round(float64(pos.X * s))), int(math.Round(float64(pos.Y * s)))

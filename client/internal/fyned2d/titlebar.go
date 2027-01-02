@@ -4,6 +4,8 @@ import (
 	"image/color"
 	"math"
 
+	"fyne.io/fyne/v2"
+
 	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/native"
 )
 
@@ -157,4 +159,15 @@ func ComputeCaptionPalette(bg color.Color, focused bool, hovered, pressed TitleB
 
 	pal.RestoreMask = blendOver(pal.MaxFill, base)
 	return pal
+}
+
+// ComputeModalContentArea returns the region available to modal dialog content.
+// When an integrated custom title bar is enabled outside fullscreen, modals are
+// confined below barH so the title bar and caption buttons remain unobstructed.
+func ComputeModalContentArea(canvasSize fyne.Size, customTitleBarEnabled, fullScreen bool, barH float32) (fyne.Position, fyne.Size) {
+	if customTitleBarEnabled && !fullScreen && canvasSize.Height > 0 {
+		top := min(max(barH, float32(0)), max(canvasSize.Height-1, float32(0)))
+		return fyne.NewPos(0, top), fyne.NewSize(canvasSize.Width, canvasSize.Height-top)
+	}
+	return fyne.Position{}, canvasSize
 }

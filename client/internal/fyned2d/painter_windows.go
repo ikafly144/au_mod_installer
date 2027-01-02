@@ -796,7 +796,7 @@ func (p *d2dPainter) DrawCustomCaptionButtons() {
 
 	pal := ComputeCaptionPalette(
 		theme.Color(theme.ColorNameBackground),
-		w.hasWinFocus,
+		w.isActive,
 		w.hoveredCaption,
 		w.pressedCaption,
 	)

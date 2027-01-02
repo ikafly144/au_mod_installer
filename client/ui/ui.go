@@ -227,7 +227,11 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			if activeSettingsModal == nil || w.Canvas() == nil {
 				return
 			}
-			target := uicommon.SettingsModalSize(w.Canvas().Size())
+			avail := w.Canvas().Size()
+			if _, hasWin32Ext := w.(win32ext.Win32Window); hasWin32Ext && !w.FullScreen() && topBar != nil {
+				avail.Height = max(avail.Height-topBar.TitleBarHeight(), float32(1))
+			}
+			target := uicommon.SettingsModalSize(avail)
 			if target == lastSettingsModalTarget {
 				return
 			}

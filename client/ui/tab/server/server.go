@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
@@ -24,6 +23,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
 	"github.com/ikafly144/au_mod_installer/v2/pkg/unityrichtext"
 )
 
@@ -141,9 +141,9 @@ func NewServerTab(state *uicommon.State) *ServerTab {
 			spacing:     theme.Padding(),
 		}, iconHolder, body, actions)
 
-		bg := canvas.NewRectangle(color.Transparent)
-		bg.CornerRadius = theme.InputRadiusSize()
-		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
+		bg := uitheme.NewThemedRect("")
+		bg.CornerRadiusSizeName = theme.SizeNameInputRadius
+		bg.StrokeName = theme.ColorNameInputBorder
 		bg.StrokeWidth = 1
 		return container.NewStack(
 			bg,
@@ -159,13 +159,15 @@ func NewServerTab(state *uicommon.State) *ServerTab {
 			}
 			rowStack := obj.(*fyne.Container)
 			s.trackVisibleRow(id, rowStack)
-			bg := rowStack.Objects[0].(*canvas.Rectangle)
+			bg := rowStack.Objects[0].(*uitheme.ThemedRect)
 			if s.draggingIndex == id {
-				bg.FillColor = theme.Color(theme.ColorNameSelection)
-				bg.StrokeColor = theme.Color(theme.ColorNamePrimary)
+				bg.FillName = theme.ColorNameSelection
+				bg.FillColor = nil
+				bg.StrokeName = theme.ColorNamePrimary
 			} else {
+				bg.FillName = ""
 				bg.FillColor = color.Transparent
-				bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
+				bg.StrokeName = theme.ColorNameInputBorder
 			}
 			bg.Refresh()
 			row := rowStack.Objects[1].(*fyne.Container).Objects[0].(*fyne.Container)

@@ -66,6 +66,7 @@ type d2dWindow struct {
 
 	tsfDoc          *native.TSFDoc
 	hasWinFocus     bool
+	isActive        bool
 	imeTarget       driverkit.IMEEditable
 	imeTargetObj    fyne.CanvasObject
 	imeLastText     string
@@ -290,6 +291,7 @@ func newD2DWindow(drv *d2dDriver, title string) *d2dWindow {
 		title:         title,
 		dpi:           96.0,
 		currentCursor: desktop.DefaultCursor,
+		isActive:      true,
 	}
 	w.canvas = newD2DCanvas(w)
 	w.canvas.OnFocus = func(fyne.Focusable) { w.syncIMEFocus() }
@@ -1495,8 +1497,23 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			dipPos := fyne.NewPos(float32(pt.x)/scale, float32(pt.y)/scale)
 			isInteractive := false
 			if dipPos.Y >= 0 && dipPos.Y < barH {
-				if w.canvas.Overlays().Top() != nil {
-					isInteractive = true
+				if topOverlay := w.canvas.Overlays().Top(); topOverlay != nil {
+					if mo, ok := topOverlay.(interface{ IsModal() bool }); ok && mo.IsModal() {
+						// Defensive check: if any interactive modal child intrudes into y < barH, yield to client.
+						if obj, _, _ := driverkit.FindObjectAtPositionMatching(dipPos, func(o fyne.CanvasObject) bool {
+							return o != topOverlay && isInteractiveTitleBarObj(o)
+						}, topOverlay); obj != nil {
+							isInteractive = true
+						} else if w.customTitleBar.IsInteractive != nil && w.customTitleBar.IsInteractive(dipPos) {
+							isInteractive = true
+						} else if obj, _, _ := driverkit.FindObjectAtPositionMatching(dipPos, isInteractiveTitleBarObj, nil, w.canvas.Content()); obj != nil {
+							// TopBar tabs / account / settings stay HTCLIENT so the modal scrim blocks them cleanly.
+							isInteractive = true
+						}
+					} else {
+						// Non-modal popup (dropdown/context menu/YouBar popup) or raw overlay: keep HTCLIENT.
+						isInteractive = true
+					}
 				} else if w.customTitleBar.IsInteractive != nil && w.customTitleBar.IsInteractive(dipPos) {
 					isInteractive = true
 				} else if obj, _ := w.findAt(dipPos, isInteractiveTitleBarObj); obj != nil {
@@ -1589,8 +1606,12 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			return 0
 		}
 	case wmActivate:
-		if w.customTitleBar.Enabled && w.canvas != nil {
-			w.canvas.SetDirty()
+		active := lowWordInt16(wParam) != waInactive
+		if w.isActive != active {
+			w.isActive = active
+			if w.customTitleBar.Enabled && w.canvas != nil {
+				w.canvas.SetDirty()
+			}
 		}
 	case wmSetFocus:
 		w.hasWinFocus = true

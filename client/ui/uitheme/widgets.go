@@ -299,3 +299,231 @@ func (r *secondaryLabelRenderer) Objects() []fyne.CanvasObject {
 }
 
 func (r *secondaryLabelRenderer) Destroy() {}
+
+// ThemedRect renders a rectangle whose fill, stroke, and corner radius are
+// re-evaluated from the active theme on every Refresh.
+// When FillColor or StrokeColor is non-nil it takes precedence over FillName or StrokeName.
+// When CornerRadiusSizeName is non-empty it takes precedence over CornerRadius.
+type ThemedRect struct {
+	widget.BaseWidget
+	FillName             fyne.ThemeColorName
+	FillColor            color.Color
+	StrokeName           fyne.ThemeColorName
+	StrokeColor          color.Color
+	StrokeWidth          float32
+	CornerRadius         float32
+	CornerRadiusSizeName fyne.ThemeSizeName
+	CornerRadiusScale    float32
+	MinSizeOverride      fyne.Size
+}
+
+var _ fyne.Widget = (*ThemedRect)(nil)
+
+// NewThemedRect creates a theme-reactive rectangle filled with fillName.
+func NewThemedRect(fillName fyne.ThemeColorName) *ThemedRect {
+	r := &ThemedRect{FillName: fillName}
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+// NewThemedCardBg creates a theme-reactive card background matching standard list/grid cards.
+func NewThemedCardBg() *ThemedRect {
+	r := &ThemedRect{
+		FillName:             theme.ColorNameBackground,
+		StrokeName:           theme.ColorNameInputBorder,
+		StrokeWidth:          1,
+		CornerRadiusSizeName: theme.SizeNameInputRadius,
+	}
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+// NewThemedSurfaceRect creates a theme-reactive rounded surface rectangle with a fixed corner radius.
+func NewThemedSurfaceRect(fillName fyne.ThemeColorName, cornerRadius float32) *ThemedRect {
+	r := &ThemedRect{
+		FillName:     fillName,
+		CornerRadius: cornerRadius,
+	}
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+// NewThemedInputRadiusRect creates a theme-reactive rectangle using theme.SizeNameInputRadius.
+func NewThemedInputRadiusRect(fillName fyne.ThemeColorName) *ThemedRect {
+	r := &ThemedRect{
+		FillName:             fillName,
+		CornerRadiusSizeName: theme.SizeNameInputRadius,
+	}
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+// SetMinSize overrides the minimum size reported by the rectangle.
+func (r *ThemedRect) SetMinSize(size fyne.Size) {
+	r.MinSizeOverride = size
+}
+
+func (r *ThemedRect) MinSize() fyne.Size {
+	r.ExtendBaseWidget(r)
+	return r.BaseWidget.MinSize()
+}
+
+func (r *ThemedRect) resolveFill() color.Color {
+	if r.FillColor != nil {
+		return r.FillColor
+	}
+	if r.FillName != "" {
+		return theme.Color(r.FillName)
+	}
+	return color.Transparent
+}
+
+func (r *ThemedRect) resolveStroke() color.Color {
+	if r.StrokeColor != nil {
+		return r.StrokeColor
+	}
+	if r.StrokeName != "" {
+		return theme.Color(r.StrokeName)
+	}
+	return color.Transparent
+}
+
+func (r *ThemedRect) resolveCornerRadius() float32 {
+	if r.CornerRadiusSizeName != "" {
+		scale := r.CornerRadiusScale
+		if scale <= 0 {
+			scale = 1
+		}
+		return theme.Size(r.CornerRadiusSizeName) * scale
+	}
+	return r.CornerRadius
+}
+
+func (r *ThemedRect) CreateRenderer() fyne.WidgetRenderer {
+	r.ExtendBaseWidget(r)
+	rect := canvas.NewRectangle(r.resolveFill())
+	rect.StrokeColor = r.resolveStroke()
+	rect.StrokeWidth = r.StrokeWidth
+	rect.CornerRadius = r.resolveCornerRadius()
+	return &themedRectRenderer{w: r, rect: rect}
+}
+
+type themedRectRenderer struct {
+	w    *ThemedRect
+	rect *canvas.Rectangle
+}
+
+func (r *themedRectRenderer) Layout(size fyne.Size) {
+	r.rect.Move(fyne.NewPos(0, 0))
+	r.rect.Resize(size)
+}
+
+func (r *themedRectRenderer) MinSize() fyne.Size {
+	return r.w.MinSizeOverride
+}
+
+func (r *themedRectRenderer) Refresh() {
+	r.rect.FillColor = r.w.resolveFill()
+	r.rect.StrokeColor = r.w.resolveStroke()
+	r.rect.StrokeWidth = r.w.StrokeWidth
+	r.rect.CornerRadius = r.w.resolveCornerRadius()
+	r.rect.Refresh()
+}
+
+func (r *themedRectRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.rect}
+}
+
+func (r *themedRectRenderer) Destroy() {}
+
+// ThemedCircle renders a circle whose fill and stroke are re-evaluated from the
+// active theme on every Refresh.
+// When FillColor or StrokeColor is non-nil it takes precedence over FillName or StrokeName.
+type ThemedCircle struct {
+	widget.BaseWidget
+	FillName        fyne.ThemeColorName
+	FillColor       color.Color
+	StrokeName      fyne.ThemeColorName
+	StrokeColor     color.Color
+	StrokeWidth     float32
+	MinSizeOverride fyne.Size
+}
+
+var _ fyne.Widget = (*ThemedCircle)(nil)
+
+// NewStatusDot creates a circular status indicator with a fixed fill color and
+// a theme-reactive outline stroke.
+func NewStatusDot(fillColor color.Color, strokeName fyne.ThemeColorName, strokeWidth float32) *ThemedCircle {
+	c := &ThemedCircle{
+		FillColor:   fillColor,
+		StrokeName:  strokeName,
+		StrokeWidth: strokeWidth,
+	}
+	c.ExtendBaseWidget(c)
+	return c
+}
+
+// SetMinSize overrides the minimum size reported by the circle.
+func (c *ThemedCircle) SetMinSize(size fyne.Size) {
+	c.MinSizeOverride = size
+}
+
+func (c *ThemedCircle) MinSize() fyne.Size {
+	c.ExtendBaseWidget(c)
+	return c.BaseWidget.MinSize()
+}
+
+func (c *ThemedCircle) resolveFill() color.Color {
+	if c.FillColor != nil {
+		return c.FillColor
+	}
+	if c.FillName != "" {
+		return theme.Color(c.FillName)
+	}
+	return color.Transparent
+}
+
+func (c *ThemedCircle) resolveStroke() color.Color {
+	if c.StrokeColor != nil {
+		return c.StrokeColor
+	}
+	if c.StrokeName != "" {
+		return theme.Color(c.StrokeName)
+	}
+	return color.Transparent
+}
+
+func (c *ThemedCircle) CreateRenderer() fyne.WidgetRenderer {
+	c.ExtendBaseWidget(c)
+	circle := canvas.NewCircle(c.resolveFill())
+	circle.StrokeColor = c.resolveStroke()
+	circle.StrokeWidth = c.StrokeWidth
+	return &themedCircleRenderer{w: c, circle: circle}
+}
+
+type themedCircleRenderer struct {
+	w      *ThemedCircle
+	circle *canvas.Circle
+}
+
+func (r *themedCircleRenderer) Layout(size fyne.Size) {
+	r.circle.Move(fyne.NewPos(0, 0))
+	r.circle.Resize(size)
+}
+
+func (r *themedCircleRenderer) MinSize() fyne.Size {
+	return r.w.MinSizeOverride
+}
+
+func (r *themedCircleRenderer) Refresh() {
+	r.circle.FillColor = r.w.resolveFill()
+	r.circle.StrokeColor = r.w.resolveStroke()
+	r.circle.StrokeWidth = r.w.StrokeWidth
+	r.circle.Refresh()
+}
+
+func (r *themedCircleRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.circle}
+}
+
+func (r *themedCircleRenderer) Destroy() {}

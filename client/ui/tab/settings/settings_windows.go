@@ -383,8 +383,7 @@ func (s *Settings) Content() (fyne.CanvasObject, error) {
 	s.startAccountPolling()
 	entry := widget.NewLabelWithData(s.state.SelectedGamePath)
 	entry.Selectable = true
-	pathBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	pathBg.CornerRadius = theme.InputRadiusSize()
+	pathBg := uitheme.NewThemedInputRadiusRect(theme.ColorNameInputBackground)
 	selectedPath := container.NewHScroll(
 		container.NewStack(
 			pathBg,

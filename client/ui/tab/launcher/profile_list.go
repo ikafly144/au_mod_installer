@@ -35,8 +35,7 @@ func (l *Launcher) setupProfileList() {
 		},
 		func() fyne.CanvasObject {
 			img := l.newProfileIconCanvas(profile.Profile{}, launcherListThumbMinSize, uitheme.IconCornerRadius)
-			imgBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-			imgBg.CornerRadius = uitheme.IconCornerRadius
+			imgBg := uitheme.NewThemedSurfaceRect(theme.ColorNameInputBackground, uitheme.IconCornerRadius)
 			runningBadge := l.newRunningProfileBadge()
 			runningBadge.Hide()
 			imgArea := container.NewStack(imgBg, img, runningBadge)
@@ -67,10 +66,7 @@ func (l *Launcher) setupProfileList() {
 			)
 			tappable := uicommon.NewTappableContainerWithSecondary(content, nil, nil)
 
-			bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-			bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
-			bg.StrokeWidth = 1
-			bg.CornerRadius = theme.InputRadiusSize()
+			bg := uitheme.NewThemedCardBg()
 
 			return container.NewStack(bg, container.NewPadded(tappable))
 		},
@@ -80,7 +76,7 @@ func (l *Launcher) setupProfileList() {
 			}
 			prof := l.profiles[id]
 			root := item.(*fyne.Container)
-			bg := root.Objects[0].(*canvas.Rectangle)
+			bg := root.Objects[0].(*uitheme.ThemedRect)
 			tappable := root.Objects[1].(*fyne.Container).Objects[0].(*uicommon.TappableContainer)
 			content := tappable.Content.(*fyne.Container)
 
@@ -352,8 +348,7 @@ func (l *Launcher) refreshProfileGrid() {
 			runningBadge.Hide()
 		}
 
-		iconAreaBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-		iconAreaBg.CornerRadius = uitheme.IconCornerRadius
+		iconAreaBg := uitheme.NewThemedSurfaceRect(theme.ColorNameInputBackground, uitheme.IconCornerRadius)
 		iconAreaBg.Resize(fyne.NewSquareSize(launcherGridIconAreaSize))
 		iconAreaBg.SetMinSize(fyne.NewSquareSize(launcherGridIconAreaSize))
 		img.Move(fyne.NewPos(launcherGridIconInset, launcherGridIconInset))
@@ -386,8 +381,7 @@ func (l *Launcher) refreshProfileGrid() {
 			l.showProfileMenuAt(ev.AbsolutePosition, p)
 		})
 
-		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.CornerRadius = theme.InputRadiusSize()
+		bg := uitheme.NewThemedCardBg()
 		l.applyProfileBorderStyle(bg, p.ID)
 
 		items = append(items, container.NewStack(bg, container.NewPadded(tappable)))

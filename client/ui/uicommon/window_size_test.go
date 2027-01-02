@@ -1,6 +1,7 @@
 package uicommon
 
 import (
+	"image/color"
 	"testing"
 
 	"fyne.io/fyne/v2"
@@ -82,6 +83,38 @@ func TestSettingsModalSize(t *testing.T) {
 	tiny := SettingsModalSize(fyne.NewSize(400, 300))
 	assert.InDelta(t, 376, tiny.Width, 0.1)
 	assert.InDelta(t, 276, tiny.Height, 0.1)
+
+	belowTitle := SettingsModalSize(fyne.NewSize(880, 665))
+	assert.InDelta(t, 792, belowTitle.Width, 0.1)
+	assert.InDelta(t, 598.5, belowTitle.Height, 0.1)
+
+	shortBelowTitle := SettingsModalSize(fyne.NewSize(880, 545))
+	assert.InDelta(t, 792, shortBelowTitle.Width, 0.1)
+	assert.InDelta(t, 490.5, shortBelowTitle.Height, 0.1)
+}
+
+func TestOpaqueColorOver(t *testing.T) {
+	lightBg := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+	darkBg := color.NRGBA{R: 0x20, G: 0x20, B: 0x24, A: 0xFF}
+
+	opaqueFg := color.NRGBA{R: 0xD0, G: 0xD0, B: 0xD4, A: 0xFF}
+	assert.Equal(t, opaqueFg, OpaqueColorOver(opaqueFg, lightBg))
+
+	semiFg := color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0x80}
+	gotLight := OpaqueColorOver(semiFg, lightBg)
+	assert.Equal(t, uint8(255), gotLight.A)
+	assert.InDelta(t, 127, gotLight.R, 1)
+	assert.InDelta(t, 127, gotLight.G, 1)
+	assert.InDelta(t, 127, gotLight.B, 1)
+
+	gotDark := OpaqueColorOver(semiFg, darkBg)
+	assert.Equal(t, uint8(255), gotDark.A)
+	assert.InDelta(t, 16, gotDark.R, 1)
+	assert.InDelta(t, 16, gotDark.G, 1)
+	assert.InDelta(t, 18, gotDark.B, 1)
+
+	assert.Equal(t, darkBg, OpaqueColorOver(nil, darkBg))
+	assert.Equal(t, color.NRGBA{R: 0, G: 0, B: 0, A: 255}, OpaqueColorOver(nil, nil))
 }
 
 func TestClampPopupPosition(t *testing.T) {
