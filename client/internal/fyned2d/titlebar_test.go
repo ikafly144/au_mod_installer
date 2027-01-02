@@ -5,7 +5,11 @@ import (
 	"testing"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/widget"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestHitTestTitleBar(t *testing.T) {
@@ -196,4 +200,66 @@ func TestComputeModalContentArea(t *testing.T) {
 	pos, sz = ComputeModalContentArea(fyne.NewSize(880, 40), true, false, 55)
 	assert.Equal(t, fyne.NewPos(0, 39), pos)
 	assert.Equal(t, fyne.NewSize(880, 1), sz)
+}
+
+func TestIsTitleBarPointInteractive_WithRealOverlays(t *testing.T) {
+	w := test.NewTempWindow(t, nil)
+	w.SetPadded(false)
+
+	tabBtn := widget.NewButton("Launcher", func() {})
+	tabBtn.Move(fyne.NewPos(0, 0))
+	tabBtn.Resize(fyne.NewSize(120, 55))
+
+	settingsBtn := widget.NewButton("Settings", func() {})
+	settingsBtn.Move(fyne.NewPos(680, 0))
+	settingsBtn.Resize(fyne.NewSize(60, 55))
+
+	topBarContent := container.NewWithoutLayout(tabBtn, settingsBtn)
+	w.SetContent(topBarContent)
+	w.Resize(fyne.NewSize(880, 720))
+
+	// Show a real modal popup positioned below barH (55).
+	modal := widget.NewModalPopUp(widget.NewLabel("Settings"), w.Canvas())
+	modal.Resize(fyne.NewSize(792, 598))
+	modal.Show()
+	modal.Move(fyne.NewPos(44, 88))
+
+	topOverlay := w.Canvas().Overlays().Top()
+	require.NotNil(t, topOverlay)
+	mo, ok := topOverlay.(interface{ IsModal() bool })
+	require.True(t, ok, "top overlay must expose IsModal() from the updated Fyne fork")
+	assert.True(t, mo.IsModal())
+
+	// Empty title bar space remains draggable HTCAPTION.
+	emptyPos := fyne.NewPos(300, 20)
+	assert.False(t, IsTitleBarPointInteractive(emptyPos, topOverlay, w.Canvas().Content(), nil))
+	assert.Equal(t, TitleBarHitCaption, HitTestTitleBar(300, 20, 880, 96, 1, false, 55, 46, false))
+
+	// TopBar interactive buttons stay HTCLIENT so the modal scrim blocks them cleanly.
+	tabPos := fyne.NewPos(40, 20)
+	assert.True(t, IsTitleBarPointInteractive(tabPos, topOverlay, w.Canvas().Content(), nil))
+	assert.Equal(t, TitleBarHitClient, HitTestTitleBar(40, 20, 880, 96, 1, false, 55, 46, true))
+
+	settingsPos := fyne.NewPos(700, 20)
+	assert.True(t, IsTitleBarPointInteractive(settingsPos, topOverlay, w.Canvas().Content(), nil))
+	assert.Equal(t, TitleBarHitClient, HitTestTitleBar(700, 20, 880, 96, 1, false, 55, 46, true))
+
+	// Caption buttons still take precedence.
+	assert.Equal(t, TitleBarHitClose, HitTestTitleBar(860, 20, 880, 96, 1, false, 55, 46, true))
+
+	// Defensive check: if a modal child intrudes into y < 55, yield to HTCLIENT.
+	modal.Move(fyne.NewPos(200, 10))
+	assert.True(t, IsTitleBarPointInteractive(emptyPos, topOverlay, w.Canvas().Content(), nil))
+
+	// Non-modal popup keeps empty title bar space HTCLIENT so outside clicks dismiss it.
+	modal.Hide()
+	popup := widget.NewPopUp(widget.NewLabel("Menu"), w.Canvas())
+	popup.Show()
+
+	nonModalOverlay := w.Canvas().Overlays().Top()
+	require.NotNil(t, nonModalOverlay)
+	nmo, ok := nonModalOverlay.(interface{ IsModal() bool })
+	require.True(t, ok)
+	assert.False(t, nmo.IsModal())
+	assert.True(t, IsTitleBarPointInteractive(emptyPos, nonModalOverlay, w.Canvas().Content(), nil))
 }

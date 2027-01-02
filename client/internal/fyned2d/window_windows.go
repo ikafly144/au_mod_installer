@@ -277,14 +277,6 @@ func isCaptionHit(hit TitleBarHit) bool {
 	return hit == TitleBarHitMinButton || hit == TitleBarHitMaxButton || hit == TitleBarHitClose
 }
 
-func isInteractiveTitleBarObj(o fyne.CanvasObject) bool {
-	switch o.(type) {
-	case fyne.Tappable, fyne.SecondaryTappable, fyne.DoubleTappable, fyne.Focusable, desktop.Mouseable, fyne.Draggable:
-		return true
-	}
-	return false
-}
-
 func newD2DWindow(drv *d2dDriver, title string) *d2dWindow {
 	w := &d2dWindow{
 		drv:           drv,
@@ -1497,28 +1489,12 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			dipPos := fyne.NewPos(float32(pt.x)/scale, float32(pt.y)/scale)
 			isInteractive := false
 			if dipPos.Y >= 0 && dipPos.Y < barH {
-				if topOverlay := w.canvas.Overlays().Top(); topOverlay != nil {
-					if mo, ok := topOverlay.(interface{ IsModal() bool }); ok && mo.IsModal() {
-						// Defensive check: if any interactive modal child intrudes into y < barH, yield to client.
-						if obj, _, _ := driverkit.FindObjectAtPositionMatching(dipPos, func(o fyne.CanvasObject) bool {
-							return o != topOverlay && isInteractiveTitleBarObj(o)
-						}, topOverlay); obj != nil {
-							isInteractive = true
-						} else if w.customTitleBar.IsInteractive != nil && w.customTitleBar.IsInteractive(dipPos) {
-							isInteractive = true
-						} else if obj, _, _ := driverkit.FindObjectAtPositionMatching(dipPos, isInteractiveTitleBarObj, nil, w.canvas.Content()); obj != nil {
-							// TopBar tabs / account / settings stay HTCLIENT so the modal scrim blocks them cleanly.
-							isInteractive = true
-						}
-					} else {
-						// Non-modal popup (dropdown/context menu/YouBar popup) or raw overlay: keep HTCLIENT.
-						isInteractive = true
-					}
-				} else if w.customTitleBar.IsInteractive != nil && w.customTitleBar.IsInteractive(dipPos) {
-					isInteractive = true
-				} else if obj, _ := w.findAt(dipPos, isInteractiveTitleBarObj); obj != nil {
-					isInteractive = true
-				}
+				isInteractive = IsTitleBarPointInteractive(
+					dipPos,
+					w.canvas.Overlays().Top(),
+					w.canvas.Content(),
+					w.customTitleBar.IsInteractive,
+				)
 			}
 			hit := HitTestTitleBar(pt.x, pt.y, winW, w.dpi, scale, isWindowZoomed(w.hwnd), barH, btnW, isInteractive)
 			return titleBarHitToWin32(hit)

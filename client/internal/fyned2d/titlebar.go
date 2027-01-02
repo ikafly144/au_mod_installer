@@ -5,6 +5,8 @@ import (
 	"math"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/driver/driverkit"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/native"
 )
@@ -170,4 +172,47 @@ func ComputeModalContentArea(canvasSize fyne.Size, customTitleBarEnabled, fullSc
 		return fyne.NewPos(0, top), fyne.NewSize(canvasSize.Width, canvasSize.Height-top)
 	}
 	return fyne.Position{}, canvasSize
+}
+
+func isInteractiveTitleBarObj(o fyne.CanvasObject) bool {
+	switch o.(type) {
+	case fyne.Tappable, fyne.SecondaryTappable, fyne.DoubleTappable, fyne.Focusable, desktop.Mouseable, fyne.Draggable:
+		return true
+	}
+	return false
+}
+
+// IsTitleBarPointInteractive reports whether dipPos inside the title bar strip
+// should remain HTCLIENT instead of draggable HTCAPTION, accounting for modal
+// overlays (which keep empty title bar space draggable while blocking TopBar controls)
+// and non-modal popups (which keep HTCLIENT so outside clicks dismiss them).
+func IsTitleBarPointInteractive(
+	dipPos fyne.Position,
+	topOverlay, content fyne.CanvasObject,
+	customInteractive func(fyne.Position) bool,
+) bool {
+	if topOverlay != nil {
+		if mo, ok := topOverlay.(interface{ IsModal() bool }); ok && mo.IsModal() {
+			if obj, _, _ := driverkit.FindObjectAtPositionMatching(dipPos, func(o fyne.CanvasObject) bool {
+				return o != topOverlay && isInteractiveTitleBarObj(o)
+			}, topOverlay); obj != nil {
+				return true
+			}
+			if customInteractive != nil && customInteractive(dipPos) {
+				return true
+			}
+			if obj, _, _ := driverkit.FindObjectAtPositionMatching(dipPos, isInteractiveTitleBarObj, nil, content); obj != nil {
+				return true
+			}
+			return false
+		}
+		return true
+	}
+	if customInteractive != nil && customInteractive(dipPos) {
+		return true
+	}
+	if obj, _, _ := driverkit.FindObjectAtPositionMatching(dipPos, isInteractiveTitleBarObj, nil, content); obj != nil {
+		return true
+	}
+	return false
 }
