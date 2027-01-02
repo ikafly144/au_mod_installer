@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/lang"
 	"github.com/Microsoft/go-winio"
 	sdk "github.com/ikafly144/discord_social_sdk"
@@ -128,7 +127,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 		proximitySim bool
 	)
 
-	a := app.New()
+	a := newFyneApp()
 	a.Settings().SetTheme(uitheme.NewAppTheme(a.Settings().Theme()))
 
 	social := sdk.NewClient()

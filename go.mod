@@ -127,3 +127,5 @@ ignore (
 	dist/
 	static/
 )
+
+replace fyne.io/fyne/v2 => github.com/ikafly144/fyne/v2 v2.8.6-0.20270102013653-427376e7e978
