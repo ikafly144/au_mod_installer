@@ -339,7 +339,11 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		w.SetContent(container.New(&resizeAwareStackLayout{
 			onLayout: func(size fyne.Size) {
 				if windowInitialized && size.Width > 0 && size.Height > 0 && uicommon.IsMainWindowNormal(w) {
-					lastNormalWindowSize = size
+					if c := w.Canvas(); c != nil {
+						if cs := c.Size(); cs.Width > 0 && cs.Height > 0 {
+							lastNormalWindowSize = cs
+						}
+					}
 				}
 				syncSettingsModalSize()
 			},

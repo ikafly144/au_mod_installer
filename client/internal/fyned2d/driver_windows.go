@@ -52,9 +52,7 @@ type d2dDriver struct {
 	textMu                sync.Mutex
 	textCache             *LRUCache[TextLayoutKey, *native.TextLayout]
 	fontCache             *LRUCache[string, *native.Font]
-	lastRecoverAttempt    time.Time
-	recovering            bool
-	needsRecovery         bool
+	recovery              deviceRecoveryState
 	shaderRenderErrLogged bool
 
 	quitOnce sync.Once
@@ -204,7 +202,7 @@ func (d *d2dDriver) drainTasks() {
 func (d *d2dDriver) tickAndPaint() {
 	d.drainTasks()
 	d.animation.TickAnimations()
-	if d.needsRecovery {
+	if d.recovery.needsRecovery {
 		d.retryPendingRecovery()
 	}
 	anyRefreshed := false
@@ -425,9 +423,9 @@ func (d *d2dDriver) clipboardOwnerHWND() uintptr {
 	return d.msgHwnd
 }
 
-func (d *d2dDriver) recreateWindowSurface(w *d2dWindow) bool {
+func (d *d2dDriver) recreateWindowSurface(w *d2dWindow) error {
 	if d.dev == nil || w == nil || w.closed || w.hwnd == 0 {
-		return true
+		return nil
 	}
 	w.dpi = getWindowDPI(w.hwnd)
 	var cr winRect
@@ -439,7 +437,7 @@ func (d *d2dDriver) recreateWindowSurface(w *d2dWindow) bool {
 	surf, surfErr := d.dev.NewSurface(w.hwnd, w.physW, w.physH, w.effectiveDPI())
 	if surfErr != nil {
 		fyne.LogError("fyned2d: failed to recreate surface after device lost", surfErr)
-		return false
+		return surfErr
 	}
 	w.surf = surf
 	if w.paint == nil {
@@ -453,58 +451,42 @@ func (d *d2dDriver) recreateWindowSurface(w *d2dWindow) bool {
 	logicalSize := fyne.NewSize(float32(w.physW)/w.canvas.scale, float32(w.physH)/w.canvas.scale)
 	w.canvas.Resize(logicalSize)
 	w.canvas.SetDirty()
-	return true
+	return nil
 }
 
 func (d *d2dDriver) retryPendingRecovery() {
-	if d.dev == nil {
+	if d.recovery.shouldFullRecover(d.dev != nil) {
 		d.recoverDeviceLost()
 		return
 	}
-	if d.recovering {
+	if !d.recovery.beginSurfaceRetry(time.Now(), deviceLostRetryBackoff) {
 		return
 	}
-	now := time.Now()
-	if !d.lastRecoverAttempt.IsZero() && now.Sub(d.lastRecoverAttempt) < deviceLostRetryBackoff {
-		return
-	}
-	d.recovering = true
-	d.lastRecoverAttempt = now
-	defer func() {
-		d.recovering = false
-	}()
+	defer d.recovery.endAttempt()
 
 	allOK := true
+	sawDeviceLost := false
 	for _, fw := range d.windows {
 		w := fw.(*d2dWindow)
 		if w.closed || w.hwnd == 0 || w.surf != nil {
 			continue
 		}
-		if !d.recreateWindowSurface(w) {
+		if err := d.recreateWindowSurface(w); err != nil {
 			allOK = false
+			if errors.Is(err, native.ErrDeviceLost) {
+				sawDeviceLost = true
+				break
+			}
 		}
 	}
-	if allOK {
-		d.needsRecovery = false
-		d.lastRecoverAttempt = time.Time{}
-	} else {
-		d.needsRecovery = true
-	}
+	d.recovery.finishSurfaces(allOK, sawDeviceLost)
 }
 
 func (d *d2dDriver) recoverDeviceLost() bool {
-	if d.recovering {
+	if !d.recovery.beginFullRecover(time.Now(), deviceLostRetryBackoff) {
 		return false
 	}
-	now := time.Now()
-	if !d.lastRecoverAttempt.IsZero() && now.Sub(d.lastRecoverAttempt) < deviceLostRetryBackoff {
-		return false
-	}
-	d.recovering = true
-	d.lastRecoverAttempt = now
-	defer func() {
-		d.recovering = false
-	}()
+	defer d.recovery.endAttempt()
 
 	for _, fw := range d.windows {
 		w := fw.(*d2dWindow)
@@ -525,7 +507,7 @@ func (d *d2dDriver) recoverDeviceLost() bool {
 
 	dev, err := native.NewDevice()
 	if err != nil {
-		d.needsRecovery = true
+		d.recovery.finishDeviceFailure()
 		fyne.LogError("fyned2d: device recovery failed", err)
 		return false
 	}
@@ -533,22 +515,22 @@ func (d *d2dDriver) recoverDeviceLost() bool {
 	d.initBuiltinShaders()
 
 	allOK := true
+	sawDeviceLost := false
 	for _, fw := range d.windows {
 		w := fw.(*d2dWindow)
 		if w.closed || w.hwnd == 0 {
 			continue
 		}
-		if !d.recreateWindowSurface(w) {
+		if err := d.recreateWindowSurface(w); err != nil {
 			allOK = false
+			if errors.Is(err, native.ErrDeviceLost) {
+				sawDeviceLost = true
+				break
+			}
 		}
 	}
-	if !allOK {
-		d.needsRecovery = true
-		return false
-	}
-	d.needsRecovery = false
-	d.lastRecoverAttempt = time.Time{}
-	return true
+	d.recovery.finishSurfaces(allOK, sawDeviceLost)
+	return allOK
 }
 
 func (d *d2dDriver) RenderedTextSize(text string, fontSize float32, style fyne.TextStyle, source fyne.Resource) (fyne.Size, float32) {

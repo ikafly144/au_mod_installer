@@ -1305,6 +1305,9 @@ func (w *d2dWindow) syncIMEFocus() {
 	if nextTarget != w.imeTarget {
 		if w.tsfDoc != nil && w.tsfDoc.IsComposing() {
 			w.tsfDoc.TerminateComposition()
+			if w.closed {
+				return
+			}
 		}
 		if w.imeTarget != nil {
 			w.imeTarget.CancelIMEPreedit()
@@ -1400,8 +1403,17 @@ func (w *d2dWindow) OnTSFCommit(replaceStartUTF16, replaceEndUTF16 int, insertUT
 	if w.closed || w.imeTarget != target || w.canvas == nil {
 		return
 	}
-	w.imeLastText, w.imeLastSelStart, w.imeLastSelEnd = target.IMEState()
+	w.imeLastText = ""
+	w.imeLastSelStart = -1
+	w.imeLastSelEnd = -1
 	w.canvas.SetDirty()
+	if w.drv != nil && w.drv.tasks != nil && w.drv.tasks.IsRunning() {
+		w.drv.DoFromGoroutine(func() {
+			if !w.closed && w.imeTarget == target {
+				w.syncIMETextFromEntry()
+			}
+		}, false)
+	}
 }
 
 func (w *d2dWindow) OnTSFCancel() {

@@ -999,7 +999,9 @@ int32_t f2d_surface_draw_backdrop_blur(
     }
 
     if (hadClip) {
+        surf->d2dContext->SetUnitMode(prevUnit);
         surf->d2dContext->PushAxisAlignedClip(&surf->clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        surf->d2dContext->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
     }
 
     surf->d2dContext->DrawImage(

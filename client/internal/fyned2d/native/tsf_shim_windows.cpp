@@ -1239,19 +1239,25 @@ void f2d_tsf_doc_terminate_composition(F2DTSFDoc *doc) {
     if (doc == nullptr || doc->store == nullptr || !doc->store->isComposing()) {
         return;
     }
-    if (doc->context != nullptr) {
+    F2DTextStore *store = doc->store;
+    store->AddRef();
+    ITfContext *context = doc->context;
+    if (context != nullptr) {
+        context->AddRef();
         ITfContextOwnerCompositionServices *compSvc = nullptr;
-        if (SUCCEEDED(doc->context->QueryInterface(
+        if (SUCCEEDED(context->QueryInterface(
                 IID_ITfContextOwnerCompositionServices,
                 reinterpret_cast<void **>(&compSvc))) &&
             compSvc != nullptr) {
             compSvc->TerminateComposition(nullptr);
             compSvc->Release();
         }
+        context->Release();
     }
-    if (doc->store->isComposing() && !doc->store->isLocked()) {
-        doc->store->forceCancelComposition();
+    if (store->isComposing() && !store->isLocked()) {
+        store->forceCancelComposition();
     }
+    store->Release();
 }
 
 int32_t f2d_tsf_doc_is_composing(F2DTSFDoc *doc) {
