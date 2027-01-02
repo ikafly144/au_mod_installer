@@ -174,11 +174,14 @@ try {
         $env:PATH = "$globalTools;$env:PATH"
     }
 
+    $global:LASTEXITCODE = 0
     $wixReady = $false
     $wixCmd = Get-Command wix -ErrorAction SilentlyContinue
     if ($wixCmd) {
-        $wixVer = (& wix --version 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $wixVer -and $wixVer.Trim().StartsWith("7.")) {
+        $wixVerLines = @(& wix --version 2>$null)
+        $wixExit = $LASTEXITCODE
+        $wixVer = if ($wixVerLines.Count -gt 0) { [string]$wixVerLines[0] } else { "" }
+        if ($wixExit -eq 0 -and $wixVer.Trim().StartsWith("7.")) {
             $wixReady = $true
             Write-Host "Using pre-installed WiX ($($wixVer.Trim()))"
         }
