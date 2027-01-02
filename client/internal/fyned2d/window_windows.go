@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -60,11 +61,21 @@ type d2dWindow struct {
 	lastDragPos     fyne.Position
 	lastMousePos    fyne.Position
 	suppressChar    bool
+
+	tsfDoc          *native.TSFDoc
+	hasWinFocus     bool
+	imeTarget       driverkit.IMEEditable
+	imeTargetObj    fyne.CanvasObject
+	imeLastText     string
+	imeLastSelStart int
+	imeLastSelEnd   int
+	imeTSFFocused   bool
 }
 
 var (
 	_ fyne.Window         = (*d2dWindow)(nil)
 	_ driver.NativeWindow = (*d2dWindow)(nil)
+	_ native.TSFHandler   = (*d2dWindow)(nil)
 )
 
 func newD2DWindow(drv *d2dDriver, title string) *d2dWindow {
@@ -75,6 +86,8 @@ func newD2DWindow(drv *d2dDriver, title string) *d2dWindow {
 		currentCursor: desktop.DefaultCursor,
 	}
 	w.canvas = newD2DCanvas(w)
+	w.canvas.OnFocus = func(fyne.Focusable) { w.syncIMEFocus() }
+	w.canvas.OnUnfocus = func() { w.syncIMEFocus() }
 
 	titlePtr, _ := syscall.UTF16PtrFromString(title)
 	clsPtr, _ := syscall.UTF16PtrFromString(windowClassName)
@@ -98,6 +111,15 @@ func newD2DWindow(drv *d2dDriver, title string) *d2dWindow {
 	w.hwnd = hwnd
 	drv.windowsByHWND[hwnd] = w
 	_, _, _ = procDragAcceptFiles.Call(hwnd, 1)
+
+	if drv.tsfMgr != nil {
+		tsfDoc, tsfErr := drv.tsfMgr.NewDocument(hwnd, w)
+		if tsfErr != nil {
+			fyne.LogError("fyned2d: failed to create TSF document", tsfErr)
+		} else {
+			w.tsfDoc = tsfDoc
+		}
+	}
 
 	w.dpi = getWindowDPI(hwnd)
 	w.canvas.scale = w.computedScale()
@@ -401,6 +423,15 @@ func (w *d2dWindow) Close() {
 		hwnd := w.hwnd
 		w.hwnd = 0
 
+		if w.tsfDoc != nil {
+			w.tsfDoc.TerminateComposition()
+			w.tsfDoc.Close()
+			w.tsfDoc = nil
+		}
+		w.imeTarget = nil
+		w.imeTargetObj = nil
+		w.imeTSFFocused = false
+
 		if w.paint != nil {
 			w.paint.DestroyAll()
 			w.paint = nil
@@ -650,6 +681,10 @@ func (w *d2dWindow) handleMouseDown(pos fyne.Position, btn desktop.MouseButton) 
 	w.dragging = nil
 	w.mousePressedObj = nil
 
+	if w.tsfDoc != nil && w.tsfDoc.IsComposing() {
+		w.tsfDoc.TerminateComposition()
+	}
+
 	co, rel := w.findClickTarget(pos, false)
 	if m, ok := co.(desktop.Mouseable); ok {
 		m.MouseDown(&desktop.MouseEvent{
@@ -665,6 +700,8 @@ func (w *d2dWindow) handleMouseDown(pos fyne.Position, btn desktop.MouseButton) 
 	} else if _, altTap := co.(fyne.SecondaryTappable); altTap {
 		w.mousePressedObj = co
 	}
+	w.syncIMEFocus()
+	w.syncIMETextFromEntry()
 }
 
 func (w *d2dWindow) handleMouseUp(pos fyne.Position, btn desktop.MouseButton) {
@@ -705,10 +742,14 @@ func (w *d2dWindow) handleMouseUp(pos fyne.Position, btn desktop.MouseButton) {
 
 	if wasDragging {
 		dragged.DragEnd()
+		w.syncIMEFocus()
+		w.syncIMETextFromEntry()
 		return
 	}
 
 	if co == nil || co != pressedObj {
+		w.syncIMEFocus()
+		w.syncIMETextFromEntry()
 		return
 	}
 
@@ -735,6 +776,8 @@ func (w *d2dWindow) handleMouseUp(pos fyne.Position, btn desktop.MouseButton) {
 			}
 		}
 	}
+	w.syncIMEFocus()
+	w.syncIMETextFromEntry()
 }
 
 func (w *d2dWindow) handleDoubleClick(pos fyne.Position) {
@@ -768,8 +811,10 @@ func (w *d2dWindow) capturesTab(mod fyne.KeyModifier) bool {
 	switch mod {
 	case 0:
 		w.canvas.FocusNext()
+		w.syncIMEFocus()
 	case fyne.KeyModifierShift:
 		w.canvas.FocusPrevious()
+		w.syncIMEFocus()
 	}
 	return false
 }
@@ -798,6 +843,14 @@ func (w *d2dWindow) triggersShortcut(keyName fyne.KeyName, mod fyne.KeyModifier)
 }
 
 func (w *d2dWindow) handleKeyDown(vk, lParam uintptr) {
+	if vk == vkProcessKey || w.isIMEComposing() {
+		w.suppressChar = true
+		return
+	}
+	defer func() {
+		w.syncIMEFocus()
+		w.syncIMETextFromEntry()
+	}()
 	w.suppressChar = false
 	mod := w.currentModifiers()
 	w.drv.currentKeyModifiers = mod
@@ -857,6 +910,9 @@ func (w *d2dWindow) handleKeyUp(vk, lParam uintptr) {
 }
 
 func (w *d2dWindow) handleChar(r rune) {
+	if w.isIMEComposing() {
+		return
+	}
 	if w.suppressChar {
 		w.suppressChar = false
 		return
@@ -869,6 +925,155 @@ func (w *d2dWindow) handleChar(r rune) {
 	} else if fn := w.canvas.OnTypedRune(); fn != nil {
 		fn(r)
 	}
+	w.syncIMETextFromEntry()
+}
+
+func (w *d2dWindow) isIMEComposing() bool {
+	return w.tsfDoc != nil && w.tsfDoc.IsComposing()
+}
+
+func (w *d2dWindow) syncIMEFocus() {
+	var nextTarget driverkit.IMEEditable
+	var nextObj fyne.CanvasObject
+	if focused := w.canvas.Focused(); focused != nil {
+		if ed, ok := focused.(driverkit.IMEEditable); ok && ed.IMEEnabled() {
+			nextTarget = ed
+			nextObj, _ = focused.(fyne.CanvasObject)
+		}
+	}
+	if nextTarget != w.imeTarget {
+		if w.tsfDoc != nil && w.tsfDoc.IsComposing() {
+			w.tsfDoc.TerminateComposition()
+		}
+		if w.imeTarget != nil {
+			w.imeTarget.CancelIMEPreedit()
+		}
+		w.imeTarget = nextTarget
+		w.imeTargetObj = nextObj
+		w.imeLastText = ""
+		w.imeLastSelStart = -1
+		w.imeLastSelEnd = -1
+	}
+	wantFocus := w.imeTarget != nil && w.hasWinFocus
+	if w.tsfDoc != nil && wantFocus != w.imeTSFFocused {
+		w.imeTSFFocused = wantFocus
+		w.tsfDoc.SetFocus(wantFocus)
+	}
+	if w.imeTarget != nil {
+		w.syncIMETextFromEntry()
+	}
+}
+
+func (w *d2dWindow) syncIMETextFromEntry() {
+	if w.tsfDoc == nil || w.imeTarget == nil || w.tsfDoc.IsComposing() {
+		return
+	}
+	text, selStart, selEnd := w.imeTarget.IMEState()
+	if text == w.imeLastText && selStart == w.imeLastSelStart && selEnd == w.imeLastSelEnd {
+		return
+	}
+	w.imeLastText = text
+	w.imeLastSelStart = selStart
+	w.imeLastSelEnd = selEnd
+	u16 := EncodeUTF16(text)
+	s16 := RuneOffsetToUTF16(text, selStart)
+	e16 := RuneOffsetToUTF16(text, selEnd)
+	w.tsfDoc.SyncText(u16, s16, e16)
+}
+
+func (w *d2dWindow) clientOriginScreen() (int32, int32) {
+	if w.hwnd == 0 {
+		return 0, 0
+	}
+	var pt winPoint
+	_, _, _ = procClientToScreen.Call(w.hwnd, uintptr(unsafe.Pointer(&pt)))
+	return pt.x, pt.y
+}
+
+func (w *d2dWindow) OnTSFPreedit(replaceStartUTF16, replaceEndUTF16 int, preeditUTF16 []uint16, selStartUTF16, selEndUTF16 int) {
+	if w.imeTarget == nil {
+		return
+	}
+	committed, _, _ := w.imeTarget.IMEState()
+	rStart := UTF16OffsetToRune(committed, replaceStartUTF16)
+	rEnd := UTF16OffsetToRune(committed, replaceEndUTF16)
+	preedit := DecodeUTF16(preeditUTF16)
+	pSelStart := UTF16OffsetToRune(preedit, selStartUTF16)
+	pSelEnd := UTF16OffsetToRune(preedit, selEndUTF16)
+	w.imeTarget.SetIMEPreedit(rStart, rEnd, preedit, pSelStart, pSelEnd)
+	w.canvas.SetDirty()
+}
+
+func (w *d2dWindow) OnTSFCommit(replaceStartUTF16, replaceEndUTF16 int, insertUTF16 []uint16, _, selEndUTF16 int) {
+	if w.imeTarget == nil {
+		return
+	}
+	committed, _, _ := w.imeTarget.IMEState()
+	rStart := UTF16OffsetToRune(committed, replaceStartUTF16)
+	rEnd := UTF16OffsetToRune(committed, replaceEndUTF16)
+	insert := DecodeUTF16(insertUTF16)
+	oldRunes := []rune(committed)
+	if rStart < 0 {
+		rStart = 0
+	}
+	if rStart > len(oldRunes) {
+		rStart = len(oldRunes)
+	}
+	if rEnd < rStart {
+		rEnd = rStart
+	}
+	if rEnd > len(oldRunes) {
+		rEnd = len(oldRunes)
+	}
+	var b strings.Builder
+	b.WriteString(string(oldRunes[:rStart]))
+	b.WriteString(insert)
+	b.WriteString(string(oldRunes[rEnd:]))
+	cursorRune := UTF16OffsetToRune(b.String(), selEndUTF16)
+	w.imeTarget.CommitIMEText(rStart, rEnd, insert, cursorRune)
+	w.imeLastText, w.imeLastSelStart, w.imeLastSelEnd = w.imeTarget.IMEState()
+	w.canvas.SetDirty()
+}
+
+func (w *d2dWindow) OnTSFCancel() {
+	if w.imeTarget == nil {
+		return
+	}
+	w.imeTarget.CancelIMEPreedit()
+	w.canvas.SetDirty()
+}
+
+func (w *d2dWindow) OnTSFSelection(selStartUTF16, selEndUTF16 int) {
+	if w.imeTarget == nil {
+		return
+	}
+	committed, _, _ := w.imeTarget.IMEState()
+	rStart := UTF16OffsetToRune(committed, selStartUTF16)
+	rEnd := UTF16OffsetToRune(committed, selEndUTF16)
+	w.imeTarget.SetIMESelection(rStart, rEnd)
+	_, w.imeLastSelStart, w.imeLastSelEnd = w.imeTarget.IMEState()
+	w.canvas.SetDirty()
+}
+
+func (w *d2dWindow) GetTSFTextExt(startRune, endRune int) (int32, int32, int32, int32, bool) {
+	if w.imeTarget == nil || w.imeTargetObj == nil || w.hwnd == 0 {
+		return 0, 0, 0, 0, false
+	}
+	localPos, localSize := w.imeTarget.IMETextRect(startRune, endRune)
+	entryAbs := w.drv.AbsolutePositionForObject(w.imeTargetObj)
+	ox, oy := w.clientOriginScreen()
+	l, t, r, b := ComputeScreenRectDIPToPx(entryAbs, localPos, localSize, w.canvas.Scale(), ox, oy)
+	return l, t, r, b, true
+}
+
+func (w *d2dWindow) GetTSFScreenExt() (int32, int32, int32, int32, bool) {
+	if w.imeTargetObj == nil || w.hwnd == 0 {
+		return 0, 0, 0, 0, false
+	}
+	entryAbs := w.drv.AbsolutePositionForObject(w.imeTargetObj)
+	ox, oy := w.clientOriginScreen()
+	l, t, r, b := ComputeScreenRectDIPToPx(entryAbs, fyne.Position{}, w.imeTargetObj.Size(), w.canvas.Scale(), ox, oy)
+	return l, t, r, b, true
 }
 
 func (w *d2dWindow) handleDropFiles(hDrop uintptr) {
@@ -934,6 +1139,10 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			_, _, _ = procRtlMoveMemory.Call(lParam, uintptr(unsafe.Pointer(&mmi)), unsafe.Sizeof(mmi))
 			return 0
 		}
+	case wmMove:
+		if w.tsfDoc != nil && w.imeTarget != nil {
+			w.tsfDoc.NotifyLayout()
+		}
 	case wmSize:
 		newW := uint32(lowWordInt16(lParam))
 		newH := uint32(highWordInt16(lParam))
@@ -957,6 +1166,9 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			}
 			logicalSize := fyne.NewSize(float32(newW)/w.canvas.scale, float32(newH)/w.canvas.scale)
 			w.canvas.Resize(logicalSize)
+			if w.tsfDoc != nil && w.imeTarget != nil {
+				w.tsfDoc.NotifyLayout()
+			}
 			if w.visible {
 				w.renderFrame(0)
 			}
@@ -985,6 +1197,9 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 					}
 				}
 			}
+			if w.tsfDoc != nil && w.imeTarget != nil {
+				w.tsfDoc.NotifyLayout()
+			}
 			if w.visible {
 				w.renderFrame(0)
 			}
@@ -999,11 +1214,22 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 		_, _, _ = procEndPaint.Call(w.hwnd, uintptr(unsafe.Pointer(&ps)))
 		return 0
 	case wmSetFocus:
+		w.hasWinFocus = true
 		w.canvas.FocusGained()
+		w.syncIMEFocus()
 		return 0
 	case wmKillFocus:
+		if w.tsfDoc != nil && w.tsfDoc.IsComposing() {
+			w.tsfDoc.TerminateComposition()
+		}
+		w.hasWinFocus = false
 		w.canvas.FocusLost()
+		w.syncIMEFocus()
 		return 0
+	case wmIMESetContext:
+		lParam &^= iscShowUICompositionWindow
+		ret, _, _ := procDefWindowProcW.Call(w.hwnd, uintptr(message), wParam, lParam)
+		return ret
 	case wmMouseMove:
 		w.handleMouseMove(w.clientPxToDIP(lowWordInt16(lParam), highWordInt16(lParam)))
 		return 0

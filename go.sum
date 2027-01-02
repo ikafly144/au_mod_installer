@@ -115,6 +115,8 @@ github.com/ikafly144/discord_social_sdk v0.2.2 h1:ymgt++BhrfoN9aEdX9Jgbkr2eE5eaQ
 github.com/ikafly144/discord_social_sdk v0.2.2/go.mod h1:VJJspANOxHCIHYFbkxLXMXvR/sqkMh/l7T82YMu8h9k=
 github.com/ikafly144/fyne/v2 v2.8.6-0.20270102013653-427376e7e978 h1:jNK7PgR6jqa6dVynaGMmBCK3EHvaabShJ39ThBDhNlM=
 github.com/ikafly144/fyne/v2 v2.8.6-0.20270102013653-427376e7e978/go.mod h1:kmfyJRefPv3Eh4673sdOdPFPRTZygrWl/9lHmCWK/Rc=
+github.com/ikafly144/fyne/v2 v2.8.6-0.20270102024513-d52b8faaf08a h1:Fu5oXJJv6KTpshN3D8P28nw0D2XfmAfdH4l156QJCcQ=
+github.com/ikafly144/fyne/v2 v2.8.6-0.20270102024513-d52b8faaf08a/go.mod h1:kmfyJRefPv3Eh4673sdOdPFPRTZygrWl/9lHmCWK/Rc=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
 github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
 github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=

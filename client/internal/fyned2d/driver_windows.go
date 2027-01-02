@@ -36,6 +36,7 @@ const (
 type d2dDriver struct {
 	hInstance uintptr
 	dev       *native.Device
+	tsfMgr    *native.TSFManager
 	msgHwnd   uintptr
 
 	windows       []fyne.Window
@@ -107,6 +108,13 @@ func NewDriver() fyne.Driver {
 		fyne.LogError("fyned2d: failed to create Direct2D device", err)
 	} else {
 		d.dev = dev
+	}
+
+	tsfMgr, tsfErr := native.NewTSFManager()
+	if tsfErr != nil {
+		fyne.LogError("fyned2d: failed to initialize TSF manager", tsfErr)
+	} else {
+		d.tsfMgr = tsfMgr
 	}
 
 	d.registerClasses()
@@ -197,6 +205,7 @@ func (d *d2dDriver) tickAndPaint() {
 		if !w.visible || w.closed || w.canvas == nil {
 			continue
 		}
+		w.syncIMEFocus()
 		if w.canvas.CheckDirtyAndClear() {
 			w.renderFrame(1)
 			anyRefreshed = true
@@ -568,6 +577,10 @@ func (d *d2dDriver) Run() {
 	d.stopSystray()
 	for _, fw := range d.AllWindows() {
 		fw.Close()
+	}
+	if d.tsfMgr != nil {
+		d.tsfMgr.Close()
+		d.tsfMgr = nil
 	}
 	d.tasks.DrainAndStop()
 	if a := fyne.CurrentApp(); a != nil {

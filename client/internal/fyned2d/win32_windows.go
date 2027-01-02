@@ -42,6 +42,7 @@ const (
 
 	wmCreate        = 0x0001
 	wmDestroy       = 0x0002
+	wmMove          = 0x0003
 	wmSize          = 0x0005
 	wmSetFocus      = 0x0007
 	wmKillFocus     = 0x0008
@@ -69,9 +70,14 @@ const (
 	wmMouseWheel    = 0x020A
 	wmMouseHWheel   = 0x020E
 	wmDropFiles     = 0x0233
+	wmIMESetContext = 0x0281
 	wmMouseLeave    = 0x02A3
 	wmDPIChanged    = 0x02E0
 	wmAppRun        = 0x8001
+
+	vkProcessKey = 0xE5
+
+	iscShowUICompositionWindow = 0x80000000
 
 	htClient = 1
 
@@ -202,6 +208,7 @@ var (
 	procLoadCursorW                   = user32.NewProc("LoadCursorW")
 	procSetCursor                     = user32.NewProc("SetCursor")
 	procGetClientRect                 = user32.NewProc("GetClientRect")
+	procClientToScreen                = user32.NewProc("ClientToScreen")
 	procGetWindowRect                 = user32.NewProc("GetWindowRect")
 	procAdjustWindowRectExForDpi      = user32.NewProc("AdjustWindowRectExForDpi")
 	procAdjustWindowRectEx            = user32.NewProc("AdjustWindowRectEx")
