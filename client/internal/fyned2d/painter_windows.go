@@ -3,6 +3,7 @@
 package fyned2d
 
 import (
+	"errors"
 	"image"
 	"math"
 
@@ -117,26 +118,45 @@ func (p *d2dPainter) DestroyAll() {
 	}
 }
 
+func (p *d2dPainter) SetSurface(surf *native.Surface) {
+	p.DestroyAll()
+	p.surf = surf
+	p.clipActive = false
+}
+
 func (p *d2dPainter) Capture(c fyne.Canvas) image.Image {
 	if p.surf == nil || p.width <= 0 || p.height <= 0 {
 		return nil
 	}
-	if dc, ok := c.(*d2dCanvas); ok {
-		dc.paint(dc.Size())
-	}
-	if p.clipActive {
-		p.surf.PopClip()
-		p.clipActive = false
-	}
-	if err := p.surf.EndDrawOnly(); err != nil {
+	for attempt := range 2 {
+		if dc, ok := c.(*d2dCanvas); ok {
+			dc.FreeDirtyTextures()
+			dc.EnsureMinSize()
+			dc.paint(dc.Size())
+		}
+		if p.clipActive {
+			p.surf.PopClip()
+			p.clipActive = false
+		}
+		err := p.surf.EndDrawOnly()
+		var img image.Image
+		if err == nil {
+			img, err = p.surf.Capture(uint32(p.width), uint32(p.height))
+		}
+		if presErr := p.surf.Present(0); err == nil {
+			err = presErr
+		}
+		if err == nil {
+			return img
+		}
+		if attempt == 0 && errors.Is(err, native.ErrDeviceLost) && p.canvas != nil && p.canvas.win != nil && p.canvas.win.drv != nil {
+			if p.canvas.win.drv.recoverDeviceLost() && p.surf != nil {
+				continue
+			}
+		}
 		return nil
 	}
-	img, capErr := p.surf.Capture(uint32(p.width), uint32(p.height))
-	_ = p.surf.Present(0)
-	if capErr != nil {
-		return nil
-	}
-	return img
+	return nil
 }
 
 func (p *d2dPainter) Paint(obj fyne.CanvasObject, pos fyne.Position, frame fyne.Size, clip *driverkit.ClipItem) {
@@ -171,7 +191,7 @@ func (p *d2dPainter) Paint(obj fyne.CanvasObject, pos fyne.Position, frame fyne.
 	case *canvas.RadialGradient:
 		p.drawRadialGradient(o, pos, size)
 	case *canvas.Text:
-		p.drawText(o, pos, size, frame)
+		p.drawText(o, pos, size)
 	case *canvas.Image:
 		p.drawImage(o, pos, size)
 	case *canvas.Raster:
@@ -334,8 +354,12 @@ func (p *d2dPainter) drawRadialGradient(g *canvas.RadialGradient, pos fyne.Posit
 	_ = p.surf.DrawRadialGradient(x, y, w, h, cx, cy, 0, 0, rx, ry, native.ColorFromGo(g.StartColor), native.ColorFromGo(g.EndColor))
 }
 
-func (p *d2dPainter) drawText(t *canvas.Text, pos fyne.Position, size fyne.Size, frame fyne.Size) {
+func (p *d2dPainter) drawText(t *canvas.Text, pos fyne.Position, size fyne.Size) {
 	if t.Text == "" {
+		return
+	}
+	decorated := t.TextStyle.Underline || t.TextStyle.Strikethrough
+	if t.Text == " " && !decorated {
 		return
 	}
 	col := native.ColorFromGo(t.Color)
@@ -348,51 +372,10 @@ func (p *d2dPainter) drawText(t *canvas.Text, pos fyne.Position, size fyne.Size,
 		textSize = theme.TextSize()
 	}
 
-	fontFamily := "Segoe UI"
-	if t.TextStyle.Monospace {
-		fontFamily = "Consolas"
-	}
-
-	align := native.TextAlignLeading
-	switch t.Alignment {
-	case fyne.TextAlignCenter:
-		align = native.TextAlignCenter
-	case fyne.TextAlignTrailing:
-		align = native.TextAlignTrailing
-	}
-
-	maxW := size.Width
-	if align == native.TextAlignLeading {
-		if frameW := frame.Width - pos.X; frameW > maxW {
-			maxW = max(maxW, maxW*1.15+8)
-			if maxW > frameW {
-				maxW = frameW
-			}
-		}
-	}
-	if maxW < 1 {
-		maxW = 1
-	}
-	maxH := size.Height
-	if maxH < textSize*2 {
-		maxH = textSize * 2
-	}
-
 	p.surf.SetTextAntialiasMode(native.TextAAClearType)
-	_ = p.surf.DrawTextAligned(
-		t.Text,
-		fontFamily,
-		textSize,
-		t.TextStyle.Bold,
-		t.TextStyle.Italic,
-		true,
-		align,
-		pos.X,
-		pos.Y,
-		maxW,
-		maxH,
-		col,
-	)
+	if p.canvas != nil && p.canvas.win != nil && p.canvas.win.drv != nil {
+		p.canvas.win.drv.drawCachedText(p.surf, t.Text, textSize, t.TextStyle, t.FontSource, pos, size, t.Alignment, col)
+	}
 }
 
 func (p *d2dPainter) drawImage(img *canvas.Image, pos fyne.Position, size fyne.Size) {

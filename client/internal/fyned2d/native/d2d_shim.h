@@ -10,6 +10,8 @@ extern "C" {
 typedef struct F2DDevice F2DDevice;
 typedef struct F2DSurface F2DSurface;
 typedef struct F2DBitmap F2DBitmap;
+typedef struct F2DFont F2DFont;
+typedef struct F2DTextLayout F2DTextLayout;
 
 /* Result codes */
 enum {
@@ -75,6 +77,13 @@ int32_t f2d_bitmap_create(F2DSurface *surf, uint32_t width, uint32_t height, con
 void f2d_bitmap_destroy(F2DBitmap *bmp);
 int32_t f2d_draw_bitmap(F2DSurface *surf, F2DBitmap *bmp, float dst_x, float dst_y, float dst_w, float dst_h, float opacity, int32_t interp_mode, int32_t has_src, float src_x, float src_y, float src_w, float src_h);
 int32_t f2d_draw_bitmap_rounded(F2DSurface *surf, F2DBitmap *bmp, float dst_x, float dst_y, float dst_w, float dst_h, float corner_radius, float opacity, int32_t interp_mode, int32_t has_src, float src_x, float src_y, float src_w, float src_h);
+
+int32_t f2d_font_create_memory(F2DDevice *dev, const uint8_t *data, uint32_t data_len, F2DFont **out_font);
+void f2d_font_destroy(F2DFont *font);
+
+int32_t f2d_text_layout_create(F2DDevice *dev, const uint16_t *text, uint32_t text_len, const uint16_t *font_family, F2DFont *custom_font, float font_size, int32_t bold, int32_t italic, int32_t underline, int32_t strikethrough, float tab_stop, F2DTextLayout **out_layout, F2DTextMetrics *out_metrics);
+void f2d_text_layout_destroy(F2DTextLayout *layout);
+int32_t f2d_draw_text_layout(F2DSurface *surf, F2DTextLayout *layout, float x, float y, F2DColor color);
 
 int32_t f2d_measure_text(F2DDevice *dev, const uint16_t *text, uint32_t text_len, const uint16_t *font_family, float font_size, int32_t bold, int32_t italic, float max_width, F2DTextMetrics *out_metrics);
 int32_t f2d_draw_text(F2DSurface *surf, const uint16_t *text, uint32_t text_len, const uint16_t *font_family, float font_size, int32_t bold, int32_t italic, int32_t no_wrap, float x, float y, float max_width, float max_height, F2DColor color);

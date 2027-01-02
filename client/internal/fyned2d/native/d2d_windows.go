@@ -35,6 +35,43 @@ type Bitmap struct {
 	height uint32
 }
 
+// Font owns a DirectWrite in-memory font collection paired with system fallbacks.
+type Font struct {
+	ptr *C.F2DFont
+}
+
+// Close releases the underlying DirectWrite font collection.
+func (f *Font) Close() {
+	if f == nil || f.ptr == nil {
+		return
+	}
+	C.f2d_font_destroy(f.ptr)
+	f.ptr = nil
+}
+
+// TextLayout owns a cached DirectWrite IDWriteTextLayout and its measured metrics.
+type TextLayout struct {
+	ptr     *C.F2DTextLayout
+	metrics TextMetrics
+}
+
+// Metrics returns the measured DIP width, height, and baseline of the layout.
+func (tl *TextLayout) Metrics() TextMetrics {
+	if tl == nil {
+		return TextMetrics{}
+	}
+	return tl.metrics
+}
+
+// Close releases the underlying DirectWrite text layout.
+func (tl *TextLayout) Close() {
+	if tl == nil || tl.ptr == nil {
+		return
+	}
+	C.f2d_text_layout_destroy(tl.ptr)
+	tl.ptr = nil
+}
+
 // Width returns the bitmap width in pixels.
 func (b *Bitmap) Width() uint32 {
 	if b == nil {
@@ -113,6 +150,120 @@ func (d *Device) Close() {
 // IsWARP reports whether D3D11 fell back to the software WARP rasterizer.
 func (d *Device) IsWARP() bool {
 	return d != nil && d.isWarp
+}
+
+// NewFontFromMemory registers raw TTF/OTF font bytes with DirectWrite and returns
+// a font collection merged with Windows system fonts for CJK and emoji fallback.
+func (d *Device) NewFontFromMemory(data []byte) (*Font, error) {
+	if d == nil || d.ptr == nil {
+		return nil, errors.New("fyned2d: device is closed")
+	}
+	if len(data) == 0 {
+		return nil, errors.New("fyned2d: font data is empty")
+	}
+	var ptr *C.F2DFont
+	rc := C.f2d_font_create_memory(
+		d.ptr,
+		(*C.uint8_t)(unsafe.Pointer(&data[0])),
+		C.uint32_t(len(data)),
+		&ptr,
+	)
+	if err := checkResult("f2d_font_create_memory", rc); err != nil {
+		return nil, err
+	}
+	return &Font{ptr: ptr}, nil
+}
+
+// NewTextLayout creates a reusable single-line DirectWrite text layout and computes its metrics.
+func (d *Device) NewTextLayout(
+	text, fontFamily string,
+	customFont *Font,
+	fontSize float32,
+	bold, italic, underline, strikethrough bool,
+	tabStop float32,
+) (*TextLayout, error) {
+	if d == nil || d.ptr == nil {
+		return nil, errors.New("fyned2d: device is closed")
+	}
+
+	textU16, err := utf16Slice(text)
+	if err != nil {
+		return nil, err
+	}
+	famU16, err := utf16Slice(fontFamily)
+	if err != nil {
+		return nil, err
+	}
+
+	var textPtr *C.uint16_t
+	var textLen C.uint32_t
+	if len(textU16) > 1 {
+		textPtr = (*C.uint16_t)(unsafe.Pointer(&textU16[0]))
+		textLen = C.uint32_t(len(textU16) - 1)
+	}
+	var famPtr *C.uint16_t
+	if len(famU16) > 0 {
+		famPtr = (*C.uint16_t)(unsafe.Pointer(&famU16[0]))
+	}
+	var fontPtr *C.F2DFont
+	if customFont != nil {
+		fontPtr = customFont.ptr
+	}
+
+	var boldInt, italicInt, underlineInt, strikeInt C.int32_t
+	if bold {
+		boldInt = 1
+	}
+	if italic {
+		italicInt = 1
+	}
+	if underline {
+		underlineInt = 1
+	}
+	if strikethrough {
+		strikeInt = 1
+	}
+
+	var layoutPtr *C.F2DTextLayout
+	var metrics C.F2DTextMetrics
+	rc := C.f2d_text_layout_create(
+		d.ptr,
+		textPtr,
+		textLen,
+		famPtr,
+		fontPtr,
+		C.float(fontSize),
+		boldInt,
+		italicInt,
+		underlineInt,
+		strikeInt,
+		C.float(tabStop),
+		&layoutPtr,
+		&metrics,
+	)
+	if err := checkResult("f2d_text_layout_create", rc); err != nil {
+		return nil, err
+	}
+	return &TextLayout{
+		ptr: layoutPtr,
+		metrics: TextMetrics{
+			Width:    float32(metrics.width),
+			Height:   float32(metrics.height),
+			Baseline: float32(metrics.baseline),
+		},
+	}, nil
+}
+
+// DrawTextLayout renders a cached DirectWrite text layout at (x, y) in DIPs.
+func (s *Surface) DrawTextLayout(tl *TextLayout, x, y float32, color Color) error {
+	if s == nil || s.ptr == nil {
+		return errors.New("fyned2d: surface is closed")
+	}
+	if tl == nil || tl.ptr == nil {
+		return errors.New("fyned2d: text layout is closed")
+	}
+	rc := C.f2d_draw_text_layout(s.ptr, tl.ptr, C.float(x), C.float(y), toCColor(color))
+	return checkResult("f2d_draw_text_layout", rc)
 }
 
 // MeasureText measures UTF-16 text using DirectWrite in DIPs.

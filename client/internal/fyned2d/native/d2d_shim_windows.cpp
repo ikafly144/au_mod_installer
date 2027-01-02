@@ -53,6 +53,8 @@ struct F2DDevice {
     ID2D1Device *d2dDevice;
     IDCompositionDevice *dcompDevice;
     IDWriteFactory *dwriteFactory;
+    IDWriteFactory5 *dwriteFactory5;
+    IDWriteInMemoryFontFileLoader *inMemFontLoader;
     int32_t isWarp;
 };
 
@@ -75,6 +77,16 @@ struct F2DBitmap {
     ID2D1BitmapBrush *brush;
     uint32_t width;
     uint32_t height;
+};
+
+struct F2DFont {
+    IDWriteFontCollection1 *collection;
+    WCHAR familyName[256];
+};
+
+struct F2DTextLayout {
+    IDWriteTextLayout *layout;
+    F2DTextMetrics metrics;
 };
 
 template <typename T>
@@ -312,7 +324,18 @@ int32_t f2d_device_create(F2DDevice **out_dev, int32_t *out_is_warp) {
         __uuidof(IDWriteFactory5),
         reinterpret_cast<IUnknown **>(&dwrite5));
     if (SUCCEEDED(hr) && dwrite5 != nullptr) {
+        dev->dwriteFactory5 = dwrite5;
+        dwrite5->AddRef();
         dev->dwriteFactory = dwrite5;
+
+        IDWriteInMemoryFontFileLoader *loader = nullptr;
+        if (SUCCEEDED(dwrite5->CreateInMemoryFontFileLoader(&loader)) && loader != nullptr) {
+            if (SUCCEEDED(dwrite5->RegisterFontFileLoader(loader))) {
+                dev->inMemFontLoader = loader;
+            } else {
+                safe_release(&loader);
+            }
+        }
     } else {
         hr = DWriteCreateFactory(
             DWRITE_FACTORY_TYPE_SHARED,
@@ -335,6 +358,11 @@ void f2d_device_destroy(F2DDevice *dev) {
     if (dev == nullptr) {
         return;
     }
+    if (dev->inMemFontLoader != nullptr && dev->dwriteFactory != nullptr) {
+        dev->dwriteFactory->UnregisterFontFileLoader(dev->inMemFontLoader);
+        safe_release(&dev->inMemFontLoader);
+    }
+    safe_release(&dev->dwriteFactory5);
     safe_release(&dev->dwriteFactory);
     safe_release(&dev->dcompDevice);
     safe_release(&dev->d2dDevice);
@@ -982,6 +1010,284 @@ int32_t f2d_draw_bitmap_rounded(
     rr.radiusX = corner_radius;
     rr.radiusY = corner_radius;
     surf->d2dContext->FillRoundedRectangle(&rr, bmp->brush);
+    return F2D_OK;
+}
+
+static HRESULT extract_layout_metrics(IDWriteTextLayout *layout, float fallback_size, F2DTextMetrics *out_metrics) {
+    DWRITE_TEXT_METRICS tm;
+    memset(&tm, 0, sizeof(tm));
+    HRESULT hr = layout->GetMetrics(&tm);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    out_metrics->width = tm.widthIncludingTrailingWhitespace;
+    out_metrics->height = tm.height > 0.0f ? tm.height : fallback_size;
+
+    DWRITE_LINE_METRICS stackLines[16];
+    memset(stackLines, 0, sizeof(stackLines));
+    UINT32 lineCount = 0;
+    HRESULT lineHr = layout->GetLineMetrics(stackLines, 16, &lineCount);
+    if (SUCCEEDED(lineHr) && lineCount > 0) {
+        out_metrics->baseline = stackLines[0].baseline;
+    } else if (lineHr == E_NOT_SUFFICIENT_BUFFER && lineCount > 16) {
+        DWRITE_LINE_METRICS *heapLines = static_cast<DWRITE_LINE_METRICS *>(
+            calloc(lineCount, sizeof(DWRITE_LINE_METRICS)));
+        if (heapLines != nullptr) {
+            UINT32 actualCount = 0;
+            HRESULT retryHr = layout->GetLineMetrics(heapLines, lineCount, &actualCount);
+            if (SUCCEEDED(retryHr) && actualCount > 0) {
+                out_metrics->baseline = heapLines[0].baseline;
+            } else {
+                out_metrics->baseline = out_metrics->height * 0.8f;
+            }
+            free(heapLines);
+        } else {
+            out_metrics->baseline = out_metrics->height * 0.8f;
+        }
+    } else {
+        out_metrics->baseline = out_metrics->height * 0.8f;
+    }
+    if (out_metrics->baseline <= 0.0f) {
+        out_metrics->baseline = out_metrics->height * 0.8f;
+    }
+    return S_OK;
+}
+
+int32_t f2d_font_create_memory(F2DDevice *dev, const uint8_t *data, uint32_t data_len, F2DFont **out_font) {
+    if (dev == nullptr || data == nullptr || data_len == 0 || out_font == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    *out_font = nullptr;
+    if (dev->dwriteFactory5 == nullptr || dev->inMemFontLoader == nullptr) {
+        return static_cast<int32_t>(E_NOTIMPL);
+    }
+
+    IDWriteFontFile *fontFile = nullptr;
+    HRESULT hr = dev->inMemFontLoader->CreateInMemoryFontFileReference(
+        dev->dwriteFactory,
+        data,
+        data_len,
+        nullptr,
+        &fontFile);
+    if (FAILED(hr) || fontFile == nullptr) {
+        return map_hr(hr);
+    }
+
+    IDWriteFontSetBuilder1 *singleBuilder = nullptr;
+    IDWriteFontSet *singleSet = nullptr;
+    IDWriteFontCollection1 *singleColl = nullptr;
+    IDWriteFontFamily1 *family = nullptr;
+    IDWriteLocalizedStrings *names = nullptr;
+    IDWriteFontSetBuilder1 *mergedBuilder = nullptr;
+    IDWriteFontSet *sysSet = nullptr;
+    IDWriteFontSet *mergedSet = nullptr;
+    IDWriteFontCollection1 *mergedColl = nullptr;
+    WCHAR familyBuf[256];
+    memset(familyBuf, 0, sizeof(familyBuf));
+
+    hr = dev->dwriteFactory5->CreateFontSetBuilder(&singleBuilder);
+    if (SUCCEEDED(hr) && singleBuilder != nullptr) {
+        hr = singleBuilder->AddFontFile(fontFile);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = singleBuilder->CreateFontSet(&singleSet);
+    }
+    if (SUCCEEDED(hr) && singleSet != nullptr) {
+        hr = dev->dwriteFactory5->CreateFontCollectionFromFontSet(singleSet, &singleColl);
+    }
+    if (SUCCEEDED(hr) && singleColl != nullptr && singleColl->GetFontFamilyCount() > 0) {
+        hr = singleColl->GetFontFamily(0, &family);
+    } else if (SUCCEEDED(hr)) {
+        hr = E_FAIL;
+    }
+    if (SUCCEEDED(hr) && family != nullptr) {
+        hr = family->GetFamilyNames(&names);
+    }
+    if (SUCCEEDED(hr) && names != nullptr && names->GetCount() > 0) {
+        hr = names->GetString(0, familyBuf, sizeof(familyBuf) / sizeof(familyBuf[0]));
+    } else if (SUCCEEDED(hr)) {
+        hr = E_FAIL;
+    }
+
+    if (SUCCEEDED(hr)) {
+        hr = dev->dwriteFactory5->CreateFontSetBuilder(&mergedBuilder);
+    }
+    if (SUCCEEDED(hr) && mergedBuilder != nullptr) {
+        hr = mergedBuilder->AddFontFile(fontFile);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = dev->dwriteFactory5->GetSystemFontSet(&sysSet);
+    }
+    if (SUCCEEDED(hr) && sysSet != nullptr) {
+        hr = mergedBuilder->AddFontSet(sysSet);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = mergedBuilder->CreateFontSet(&mergedSet);
+    }
+    if (SUCCEEDED(hr) && mergedSet != nullptr) {
+        hr = dev->dwriteFactory5->CreateFontCollectionFromFontSet(mergedSet, &mergedColl);
+    }
+
+    safe_release(&mergedSet);
+    safe_release(&sysSet);
+    safe_release(&mergedBuilder);
+    safe_release(&names);
+    safe_release(&family);
+    safe_release(&singleColl);
+    safe_release(&singleSet);
+    safe_release(&singleBuilder);
+    safe_release(&fontFile);
+
+    if (FAILED(hr) || mergedColl == nullptr) {
+        safe_release(&mergedColl);
+        return map_hr(hr);
+    }
+
+    F2DFont *font = static_cast<F2DFont *>(calloc(1, sizeof(F2DFont)));
+    if (font == nullptr) {
+        safe_release(&mergedColl);
+        return static_cast<int32_t>(E_OUTOFMEMORY);
+    }
+    font->collection = mergedColl;
+    memcpy(font->familyName, familyBuf, sizeof(familyBuf));
+    font->familyName[255] = 0;
+    *out_font = font;
+    return F2D_OK;
+}
+
+void f2d_font_destroy(F2DFont *font) {
+    if (font == nullptr) {
+        return;
+    }
+    safe_release(&font->collection);
+    free(font);
+}
+
+int32_t f2d_text_layout_create(
+    F2DDevice *dev,
+    const uint16_t *text,
+    uint32_t text_len,
+    const uint16_t *font_family,
+    F2DFont *custom_font,
+    float font_size,
+    int32_t bold,
+    int32_t italic,
+    int32_t underline,
+    int32_t strikethrough,
+    float tab_stop,
+    F2DTextLayout **out_layout,
+    F2DTextMetrics *out_metrics) {
+
+    if (dev == nullptr || dev->dwriteFactory == nullptr || out_layout == nullptr || out_metrics == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    *out_layout = nullptr;
+    out_metrics->width = 0.0f;
+    out_metrics->height = 0.0f;
+    out_metrics->baseline = 0.0f;
+
+    static const WCHAR kDefaultFamily[] = L"Segoe UI";
+    const WCHAR *family = kDefaultFamily;
+    IDWriteFontCollection *collection = nullptr;
+    if (custom_font != nullptr && custom_font->collection != nullptr && custom_font->familyName[0] != 0) {
+        family = custom_font->familyName;
+        collection = custom_font->collection;
+    } else if (font_family != nullptr && font_family[0] != 0) {
+        family = reinterpret_cast<const WCHAR *>(font_family);
+    }
+
+    DWRITE_FONT_WEIGHT weight = bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_REGULAR;
+    DWRITE_FONT_STYLE style = italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+    float size = font_size > 0.0f ? font_size : 14.0f;
+
+    IDWriteTextFormat *format = nullptr;
+    HRESULT hr = dev->dwriteFactory->CreateTextFormat(
+        family,
+        collection,
+        weight,
+        style,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        L"",
+        &format);
+    if (FAILED(hr)) {
+        return map_hr(hr);
+    }
+
+    static const WCHAR kEmptyText[] = L"";
+    const WCHAR *srcText = (text != nullptr && text_len > 0)
+        ? reinterpret_cast<const WCHAR *>(text)
+        : kEmptyText;
+
+    IDWriteTextLayout *layout = nullptr;
+    hr = dev->dwriteFactory->CreateTextLayout(
+        srcText,
+        text_len,
+        format,
+        100000.0f,
+        100000.0f,
+        &layout);
+    safe_release(&format);
+    if (FAILED(hr) || layout == nullptr) {
+        return map_hr(hr);
+    }
+
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    if (tab_stop > 0.0f) {
+        layout->SetIncrementalTabStop(tab_stop);
+    }
+    if (text_len > 0) {
+        DWRITE_TEXT_RANGE fullRange;
+        fullRange.startPosition = 0;
+        fullRange.length = text_len;
+        if (underline != 0) {
+            layout->SetUnderline(TRUE, fullRange);
+        }
+        if (strikethrough != 0) {
+            layout->SetStrikethrough(TRUE, fullRange);
+        }
+    }
+
+    F2DTextMetrics metrics;
+    memset(&metrics, 0, sizeof(metrics));
+    hr = extract_layout_metrics(layout, size, &metrics);
+    if (FAILED(hr)) {
+        safe_release(&layout);
+        return map_hr(hr);
+    }
+
+    F2DTextLayout *tl = static_cast<F2DTextLayout *>(calloc(1, sizeof(F2DTextLayout)));
+    if (tl == nullptr) {
+        safe_release(&layout);
+        return static_cast<int32_t>(E_OUTOFMEMORY);
+    }
+    tl->layout = layout;
+    tl->metrics = metrics;
+    *out_layout = tl;
+    *out_metrics = metrics;
+    return F2D_OK;
+}
+
+void f2d_text_layout_destroy(F2DTextLayout *layout) {
+    if (layout == nullptr) {
+        return;
+    }
+    safe_release(&layout->layout);
+    free(layout);
+}
+
+int32_t f2d_draw_text_layout(F2DSurface *surf, F2DTextLayout *layout, float x, float y, F2DColor color) {
+    if (surf == nullptr || surf->d2dContext == nullptr || surf->brush == nullptr || layout == nullptr || layout->layout == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    D2D1_POINT_2F origin;
+    origin.x = x;
+    origin.y = y;
+    D2D1_COLOR_F c = to_d2d_color(color);
+    surf->brush->SetColor(&c);
+    surf->d2dContext->DrawTextLayout(origin, layout->layout, surf->brush, kDrawTextEnableColorFont);
     return F2D_OK;
 }
 

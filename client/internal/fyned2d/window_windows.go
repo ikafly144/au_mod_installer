@@ -3,6 +3,7 @@
 package fyned2d
 
 import (
+	"errors"
 	"math"
 	"slices"
 	"syscall"
@@ -107,7 +108,7 @@ func newD2DWindow(drv *d2dDriver, title string) *d2dWindow {
 	w.physH = uint32(max(cr.bottom-cr.top, 1))
 
 	if drv.dev != nil {
-		surf, surfErr := drv.dev.NewSurface(hwnd, w.physW, w.physH, w.dpi)
+		surf, surfErr := drv.dev.NewSurface(hwnd, w.physW, w.physH, w.effectiveDPI())
 		if surfErr != nil {
 			fyne.LogError("fyned2d: NewSurface failed", surfErr)
 		} else {
@@ -136,12 +137,25 @@ func (w *d2dWindow) computedScale() float32 {
 	return dpiScale * userScale
 }
 
+func (w *d2dWindow) effectiveDPI() float32 {
+	return w.canvas.Scale() * 96.0
+}
+
 func (w *d2dWindow) reloadScale() {
 	newScale := w.computedScale()
 	if math.Abs(float64(newScale-w.canvas.scale)) < 0.001 {
 		return
 	}
 	w.canvas.scale = newScale
+	if w.surf != nil && w.physW > 0 && w.physH > 0 {
+		if err := w.surf.Resize(w.physW, w.physH, w.effectiveDPI()); err != nil {
+			if errors.Is(err, native.ErrDeviceLost) && w.drv != nil {
+				w.drv.recoverDeviceLost()
+			} else {
+				fyne.LogError("fyned2d: Resize failed on scale reload", err)
+			}
+		}
+	}
 	if w.paint != nil {
 		w.paint.SetFrameBufferScale(newScale)
 	}
@@ -151,13 +165,30 @@ func (w *d2dWindow) reloadScale() {
 }
 
 func (w *d2dWindow) renderFrame(syncInterval uint32) {
-	if w.closed || w.surf == nil || w.paint == nil {
+	if w.closed {
+		return
+	}
+	if w.surf == nil && w.drv != nil {
+		if !w.drv.recoverDeviceLost() || w.surf == nil {
+			return
+		}
+	}
+	if w.surf == nil || w.paint == nil {
 		return
 	}
 	w.canvas.FreeDirtyTextures()
 	w.canvas.EnsureMinSize()
 	w.canvas.paint(w.canvas.Size())
 	if err := w.paint.FinishFrame(syncInterval); err != nil {
+		if errors.Is(err, native.ErrDeviceLost) && w.drv != nil {
+			if w.drv.recoverDeviceLost() && w.surf != nil && w.paint != nil && w.visible {
+				w.canvas.FreeDirtyTextures()
+				w.canvas.EnsureMinSize()
+				w.canvas.paint(w.canvas.Size())
+				_ = w.paint.FinishFrame(syncInterval)
+			}
+			return
+		}
 		fyne.LogError("fyned2d: present failed", err)
 	}
 }
@@ -912,8 +943,12 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			w.dpi = getWindowDPI(w.hwnd)
 			w.canvas.scale = w.computedScale()
 			if w.surf != nil {
-				if err := w.surf.Resize(newW, newH, w.dpi); err != nil {
-					fyne.LogError("fyned2d: Resize failed", err)
+				if err := w.surf.Resize(newW, newH, w.effectiveDPI()); err != nil {
+					if errors.Is(err, native.ErrDeviceLost) && w.drv != nil {
+						w.drv.recoverDeviceLost()
+					} else {
+						fyne.LogError("fyned2d: Resize failed", err)
+					}
 				}
 			}
 			if w.paint != nil {
@@ -941,6 +976,18 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 				uintptr(suggested.bottom-suggested.top),
 				swpNoZOrder|swpNoActivate,
 			)
+			if w.surf != nil && w.physW > 0 && w.physH > 0 {
+				if err := w.surf.Resize(w.physW, w.physH, w.effectiveDPI()); err != nil {
+					if errors.Is(err, native.ErrDeviceLost) && w.drv != nil {
+						w.drv.recoverDeviceLost()
+					} else {
+						fyne.LogError("fyned2d: Resize failed on DPI change", err)
+					}
+				}
+			}
+			if w.visible {
+				w.renderFrame(0)
+			}
 		}
 		return 0
 	case wmPaint:
