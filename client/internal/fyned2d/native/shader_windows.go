@@ -37,6 +37,37 @@ func (p *ShaderProgram) Close() {
 	p.ptr = nil
 }
 
+// ShaderEffectError returns any error captured when registering Direct2D custom shader effects.
+func (d *Device) ShaderEffectError() error {
+	if d == nil || d.ptr == nil {
+		return errors.New("fyned2d: device is closed")
+	}
+	rc := C.f2d_device_shader_status(d.ptr)
+	return checkResult("f2d_shader_register_effects", rc)
+}
+
+// LastShaderError returns the most recent PrepareForRender shader stage error, if any.
+func (d *Device) LastShaderError() error {
+	if d == nil || d.ptr == nil {
+		return nil
+	}
+	var stage C.int32_t
+	rc := C.f2d_device_last_shader_error(d.ptr, &stage)
+	if rc == C.F2D_OK {
+		return nil
+	}
+	stageName := "unknown"
+	switch stage {
+	case 1:
+		stageName = "LoadPixelShader"
+	case 2:
+		stageName = "SetPixelShader"
+	case 3:
+		stageName = "SetPixelShaderConstantBuffer"
+	}
+	return fmt.Errorf("f2d_shader_prepare(%s) failed: hr=0x%08X", stageName, uint32(rc))
+}
+
 // CompileHLSL compiles HLSL pixel shader source (ps_4_0) into DXBC via OS-standard D3DCOMPILER_47.dll.
 func (d *Device) CompileHLSL(hlsl, entryPoint, name string, inputCount uint32) (*ShaderProgram, error) {
 	if d == nil || d.ptr == nil {

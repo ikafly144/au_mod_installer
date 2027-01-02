@@ -49,11 +49,12 @@ type d2dDriver struct {
 
 	tasks *TaskQueue
 
-	textMu             sync.Mutex
-	textCache          *LRUCache[TextLayoutKey, *native.TextLayout]
-	fontCache          *LRUCache[string, *native.Font]
-	lastRecoverAttempt time.Time
-	recovering         bool
+	textMu                sync.Mutex
+	textCache             *LRUCache[TextLayoutKey, *native.TextLayout]
+	fontCache             *LRUCache[string, *native.Font]
+	lastRecoverAttempt    time.Time
+	recovering            bool
+	shaderRenderErrLogged bool
 
 	quitOnce sync.Once
 	quitting atomic.Bool
@@ -260,6 +261,11 @@ func (d *d2dDriver) initBuiltinShaders() {
 		return
 	}
 	d.closeBuiltinShaders()
+	d.shaderRenderErrLogged = false
+	if err := d.dev.ShaderEffectError(); err != nil {
+		fyne.LogError("fyned2d: custom shader effect registration failed; shadows will fall back to flat shapes", err)
+		return
+	}
 	if rr, err := d.dev.CompileHLSL(roundRectSDFHLSL, "main", "round_rect_sdf.hlsl", 0); err != nil {
 		fyne.LogError("fyned2d: failed to compile round_rect_sdf shader", err)
 	} else {
@@ -575,7 +581,7 @@ func (d *d2dDriver) Run() {
 				d.clearTextCaches()
 				for _, fw := range d.AllWindows() {
 					if w, ok := fw.(*d2dWindow); ok {
-						w.reloadScale()
+						w.reloadScale(true)
 					}
 				}
 				driverkit.ApplySettingsWithCallback(s, a, func(fw fyne.Window) {

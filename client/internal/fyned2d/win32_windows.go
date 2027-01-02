@@ -228,6 +228,8 @@ var (
 	procSetWindowLongPtrW             = user32.NewProc("SetWindowLongPtrW")
 	procGetWindowPlacement            = user32.NewProc("GetWindowPlacement")
 	procSetWindowPlacement            = user32.NewProc("SetWindowPlacement")
+	procIsZoomed                      = user32.NewProc("IsZoomed")
+	procIsIconic                      = user32.NewProc("IsIconic")
 	procGetKeyState                   = user32.NewProc("GetKeyState")
 	procSetTimer                      = user32.NewProc("SetTimer")
 	procKillTimer                     = user32.NewProc("KillTimer")
@@ -303,4 +305,20 @@ func highWordInt16(v uintptr) int32 {
 func isKeyDown(vk int) bool {
 	s, _, _ := procGetKeyState.Call(uintptr(vk))
 	return (uint16(s) & 0x8000) != 0
+}
+
+func isWindowZoomed(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := procIsZoomed.Call(hwnd)
+	return r != 0
+}
+
+func isWindowIconic(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := procIsIconic.Call(hwnd)
+	return r != 0
 }

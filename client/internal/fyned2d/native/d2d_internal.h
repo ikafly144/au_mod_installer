@@ -29,6 +29,9 @@ struct F2DDevice {
     IDWriteInMemoryFontFileLoader *inMemFontLoader;
     int32_t isWarp;
     int32_t customEffectsRegistered;
+    int32_t customEffectsHr;
+    int32_t lastShaderHr;
+    int32_t lastShaderStage;
 };
 
 struct F2DSurface {
@@ -43,8 +46,12 @@ struct F2DSurface {
     ID2D1SolidColorBrush *brush;
     IDCompositionTarget *dcompTarget;
     IDCompositionVisual *dcompVisual;
-    ID2D1Effect *shaderGenEffect;
-    ID2D1Effect *shaderTexEffect;
+    ID2D1Effect **shaderGenPool;
+    uint32_t shaderGenCap;
+    uint32_t shaderGenUsed;
+    ID2D1Effect **shaderTexPool;
+    uint32_t shaderTexCap;
+    uint32_t shaderTexUsed;
     ID2D1Effect *blurEffect;
     ID2D1Bitmap1 *blurScratch;
     uint32_t blurScratchW;
@@ -103,6 +110,8 @@ extern "C" {
 
 int32_t f2d_shader_register_effects(F2DDevice *dev);
 void f2d_shader_unregister_effects(F2DDevice *dev);
+void f2d_shader_surface_begin_frame(F2DSurface *surf);
+void f2d_shader_surface_destroy(F2DSurface *surf);
 
 #ifdef __cplusplus
 }

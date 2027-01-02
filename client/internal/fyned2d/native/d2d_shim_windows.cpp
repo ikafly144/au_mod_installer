@@ -260,9 +260,7 @@ int32_t f2d_device_create(F2DDevice **out_dev, int32_t *out_is_warp) {
         }
     }
 
-    if (f2d_shader_register_effects(dev) != F2D_OK) {
-        /* Keep device usable even if custom effect registration fails. */
-    }
+    dev->customEffectsHr = f2d_shader_register_effects(dev);
 
     if (out_is_warp != nullptr) {
         *out_is_warp = dev->isWarp;
@@ -419,15 +417,9 @@ void f2d_surface_destroy(F2DSurface *surf) {
     if (surf->blurEffect != nullptr) {
         surf->blurEffect->SetInput(0, nullptr);
     }
-    if (surf->shaderTexEffect != nullptr) {
-        for (UINT32 i = 0; i < 4; ++i) {
-            surf->shaderTexEffect->SetInput(i, nullptr);
-        }
-    }
+    f2d_shader_surface_destroy(surf);
     safe_release(&surf->blurEffect);
     safe_release(&surf->blurScratch);
-    safe_release(&surf->shaderTexEffect);
-    safe_release(&surf->shaderGenEffect);
     safe_release(&surf->dcompVisual);
     safe_release(&surf->dcompTarget);
     safe_release(&surf->brush);
@@ -475,6 +467,7 @@ int32_t f2d_surface_begin_draw(F2DSurface *surf, F2DColor clear_color) {
         return static_cast<int32_t>(E_INVALIDARG);
     }
 
+    f2d_shader_surface_begin_frame(surf);
     surf->d2dContext->BeginDraw();
     D2D1_MATRIX_3X2_F identity;
     identity._11 = 1.0f;

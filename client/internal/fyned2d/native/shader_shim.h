@@ -9,6 +9,9 @@ extern "C" {
 
 typedef struct F2DShaderProgram F2DShaderProgram;
 
+int32_t f2d_device_shader_status(F2DDevice *dev);
+int32_t f2d_device_last_shader_error(F2DDevice *dev, int32_t *out_stage);
+
 int32_t f2d_shader_compile_hlsl(
     F2DDevice *dev,
     const char *hlsl_src,

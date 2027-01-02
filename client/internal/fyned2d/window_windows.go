@@ -163,26 +163,51 @@ func (w *d2dWindow) effectiveDPI() float32 {
 	return w.canvas.Scale() * 96.0
 }
 
-func (w *d2dWindow) reloadScale() {
+func (w *d2dWindow) reloadScale(resizeWindow bool) {
 	newScale := w.computedScale()
 	if math.Abs(float64(newScale-w.canvas.scale)) < 0.001 {
 		return
 	}
+	prevLogical := w.canvas.Size()
 	w.canvas.scale = newScale
-	if w.surf != nil && w.physW > 0 && w.physH > 0 {
-		if err := w.surf.Resize(w.physW, w.physH, w.effectiveDPI()); err != nil {
-			if errors.Is(err, native.ErrDeviceLost) && w.drv != nil {
-				w.drv.recoverDeviceLost()
-			} else {
-				fyne.LogError("fyned2d: Resize failed on scale reload", err)
-			}
-		}
-	}
 	if w.paint != nil {
 		w.paint.SetFrameBufferScale(newScale)
 	}
-	logicalSize := fyne.NewSize(float32(w.physW)/newScale, float32(w.physH)/newScale)
-	w.canvas.Resize(logicalSize)
+
+	shouldResizeWin := resizeWindow && w.hwnd != 0 && !w.fullScreen && !isWindowZoomed(w.hwnd) && !isWindowIconic(w.hwnd)
+	if shouldResizeWin {
+		cw, ch := ComputeRescaledClientSize(prevLogical, w.canvas.MinSize(), newScale)
+		style, _, _ := procGetWindowLongPtrW.Call(w.hwnd, gwlStyle)
+		exStyle := uintptr(wsExAppWindow | wsExNoRedirectionBitmap)
+		ww, wh := adjustWindowSizeForClient(style, exStyle, cw, ch, uint32(w.dpi))
+		oldPhysW, oldPhysH := w.physW, w.physH
+		_, _, _ = procSetWindowPos.Call(w.hwnd, 0, 0, 0, uintptr(ww), uintptr(wh), swpNoMove|swpNoZOrder|swpNoActivate)
+		if w.physW == oldPhysW && w.physH == oldPhysH {
+			if w.surf != nil && w.physW > 0 && w.physH > 0 {
+				if err := w.surf.Resize(w.physW, w.physH, w.effectiveDPI()); err != nil {
+					if errors.Is(err, native.ErrDeviceLost) && w.drv != nil {
+						w.drv.recoverDeviceLost()
+					} else {
+						fyne.LogError("fyned2d: Resize failed on scale reload", err)
+					}
+				}
+			}
+			logicalSize := fyne.NewSize(float32(w.physW)/newScale, float32(w.physH)/newScale)
+			w.canvas.Resize(logicalSize)
+		}
+	} else {
+		if w.surf != nil && w.physW > 0 && w.physH > 0 {
+			if err := w.surf.Resize(w.physW, w.physH, w.effectiveDPI()); err != nil {
+				if errors.Is(err, native.ErrDeviceLost) && w.drv != nil {
+					w.drv.recoverDeviceLost()
+				} else {
+					fyne.LogError("fyned2d: Resize failed on scale reload", err)
+				}
+			}
+		}
+		logicalSize := fyne.NewSize(float32(w.physW)/newScale, float32(w.physH)/newScale)
+		w.canvas.Resize(logicalSize)
+	}
 	for _, overlay := range w.canvas.Overlays().List() {
 		overlay.Refresh()
 	}
@@ -215,6 +240,12 @@ func (w *d2dWindow) renderFrame(syncInterval uint32) {
 			return
 		}
 		fyne.LogError("fyned2d: present failed", err)
+	}
+	if w.drv != nil && w.drv.dev != nil && !w.drv.shaderRenderErrLogged {
+		if shErr := w.drv.dev.LastShaderError(); shErr != nil {
+			w.drv.shaderRenderErrLogged = true
+			fyne.LogError("fyned2d: shader PrepareForRender failed", shErr)
+		}
 	}
 }
 
@@ -1182,7 +1213,7 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			var suggested winRect
 			_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&suggested)), lParam, unsafe.Sizeof(suggested))
 			w.dpi = float32(lowWordInt16(wParam))
-			w.reloadScale()
+			w.reloadScale(false)
 			_, _, _ = procSetWindowPos.Call(
 				w.hwnd, 0,
 				uintptr(suggested.left),

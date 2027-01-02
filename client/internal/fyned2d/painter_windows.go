@@ -40,14 +40,15 @@ type cachedShaderTex struct {
 }
 
 type d2dPainter struct {
-	canvas        *d2dCanvas
-	surf          *native.Surface
-	width         int
-	height        int
-	scale         float32
-	clipActive    bool
-	bitmaps       map[fyne.CanvasObject]*cachedBitmap
-	customShaders map[string]*cachedCustomShader
+	canvas              *d2dCanvas
+	surf                *native.Surface
+	width               int
+	height              int
+	scale               float32
+	clipActive          bool
+	bitmaps             map[fyne.CanvasObject]*cachedBitmap
+	customShaders       map[string]*cachedCustomShader
+	shaderDrawErrLogged bool
 }
 
 var _ driverkit.Painter = (*d2dPainter)(nil)
@@ -293,8 +294,12 @@ func (p *d2dPainter) drawRectangle(r *canvas.Rectangle, pos fyne.Position, size 
 	tr, br, tl, bl, hasPerCorner := ResolveRectangleCorners(r, adjSize)
 	if (hasShadow || hasPerCorner) && p.roundRectShader() != nil {
 		cbuf, outL, outT, outR, outB := PackRoundRectSDF(adjPos, adjSize, p.scale, tr, br, tl, bl, sw, fill, stroke, r.Shadow)
-		_ = p.surf.DrawShader(p.roundRectShader(), outL, outT, outR, outB, cbuf, nil)
-		return
+		if err := p.surf.DrawShader(p.roundRectShader(), outL, outT, outR, outB, cbuf, nil); err == nil {
+			return
+		} else if !p.shaderDrawErrLogged {
+			p.shaderDrawErrLogged = true
+			fyne.LogError("fyned2d: DrawShader(roundRect) failed; falling back to DrawRoundedRect", err)
+		}
 	}
 
 	x, y, w, h := adjPos.X, adjPos.Y, adjSize.Width, adjSize.Height
@@ -329,8 +334,12 @@ func (p *d2dPainter) drawCircle(c *canvas.Circle, pos fyne.Position, size fyne.S
 		fill := native.ColorFromGo(c.FillColor)
 		stroke := native.ColorFromGo(c.StrokeColor)
 		cbuf, outL, outT, outR, outB := PackRoundRectSDF(adjPos, adjSize, p.scale, rad, rad, rad, rad, c.StrokeWidth, fill, stroke, c.Shadow)
-		_ = p.surf.DrawShader(p.roundRectShader(), outL, outT, outR, outB, cbuf, nil)
-		return
+		if err := p.surf.DrawShader(p.roundRectShader(), outL, outT, outR, outB, cbuf, nil); err == nil {
+			return
+		} else if !p.shaderDrawErrLogged {
+			p.shaderDrawErrLogged = true
+			fyne.LogError("fyned2d: DrawShader(circle) failed; falling back to drawOval", err)
+		}
 	}
 	p.drawOval(pos, size, c.FillColor, c.StrokeColor, c.StrokeWidth)
 }
@@ -343,8 +352,12 @@ func (p *d2dPainter) drawEllipse(e *canvas.Ellipse, pos fyne.Position, size fyne
 		fill := native.ColorFromGo(e.FillColor)
 		stroke := native.ColorFromGo(e.StrokeColor)
 		cbuf, outL, outT, outR, outB := PackEllipseSDF(pos, size, p.scale, e.StrokeWidth, fill, stroke, e.Shadow)
-		_ = p.surf.DrawShader(p.ellipseShader(), outL, outT, outR, outB, cbuf, nil)
-		return
+		if err := p.surf.DrawShader(p.ellipseShader(), outL, outT, outR, outB, cbuf, nil); err == nil {
+			return
+		} else if !p.shaderDrawErrLogged {
+			p.shaderDrawErrLogged = true
+			fyne.LogError("fyned2d: DrawShader(ellipse) failed; falling back to drawOval", err)
+		}
 	}
 	p.drawOval(pos, size, e.FillColor, e.StrokeColor, e.StrokeWidth)
 }
@@ -464,7 +477,10 @@ func (p *d2dPainter) drawShader(s *canvas.Shader, pos fyne.Position, size, frame
 	if outB <= outT {
 		outB = outT + 1
 	}
-	_ = p.surf.DrawShader(cs.prog, outL, outT, outR, outB, cbuf, inputs)
+	if err := p.surf.DrawShader(cs.prog, outL, outT, outR, outB, cbuf, inputs); err != nil && !p.shaderDrawErrLogged {
+		p.shaderDrawErrLogged = true
+		fyne.LogError("fyned2d: DrawShader(custom) failed: "+s.Name, err)
+	}
 }
 
 func (p *d2dPainter) drawOval(pos fyne.Position, size fyne.Size, fillGo, strokeGo any, sw float32) {

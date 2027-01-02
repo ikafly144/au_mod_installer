@@ -51,6 +51,7 @@ struct F2DShaderProgram {
 struct F2DShaderDescBlob {
     GUID shaderId;
     uintptr_t dxbcPtr;
+    uintptr_t devPtr;
     uint32_t dxbcLen;
     uint32_t inputCount;
 };
@@ -121,22 +122,35 @@ public:
         if (shaderDesc.dxbcPtr == 0 || shaderDesc.dxbcLen == 0) {
             return E_INVALIDARG;
         }
+        F2DDevice *dev = reinterpret_cast<F2DDevice *>(shaderDesc.devPtr);
         if (!effectContext->IsShaderLoaded(shaderDesc.shaderId)) {
             HRESULT hr = effectContext->LoadPixelShader(
                 shaderDesc.shaderId,
                 reinterpret_cast<const BYTE *>(shaderDesc.dxbcPtr),
                 shaderDesc.dxbcLen);
             if (FAILED(hr)) {
+                if (dev != nullptr) {
+                    dev->lastShaderHr = map_hr(hr);
+                    dev->lastShaderStage = 1;
+                }
                 return hr;
             }
         }
         HRESULT hr = drawInfo->SetPixelShader(shaderDesc.shaderId, D2D1_PIXEL_OPTIONS_NONE);
         if (FAILED(hr)) {
+            if (dev != nullptr) {
+                dev->lastShaderHr = map_hr(hr);
+                dev->lastShaderStage = 2;
+            }
             return hr;
         }
         if (constantsLen > 0) {
             hr = drawInfo->SetPixelShaderConstantBuffer(constantsBuf, constantsLen);
             if (FAILED(hr)) {
+                if (dev != nullptr) {
+                    dev->lastShaderHr = map_hr(hr);
+                    dev->lastShaderStage = 3;
+                }
                 return hr;
             }
         }
@@ -350,10 +364,17 @@ static const WCHAR kGenEffectXml[] =
     L"  <Property name='Author' type='string' value='Mod of Us'/>"
     L"  <Property name='Category' type='string' value='Rendering'/>"
     L"  <Property name='Description' type='string' value='Generic 0-input HLSL pixel shader'/>"
-    L"  <Inputs/>"
-    L"  <Property name='ShaderDesc' type='blob'/>"
-    L"  <Property name='OutputRect' type='vector4'/>"
-    L"  <Property name='Constants' type='blob'/>"
+    L"  <Inputs></Inputs>"
+    L"  <Property name='ShaderDesc' type='blob'>"
+    L"    <Property name='DisplayName' type='string' value='ShaderDesc'/>"
+    L"  </Property>"
+    L"  <Property name='OutputRect' type='vector4'>"
+    L"    <Property name='DisplayName' type='string' value='OutputRect'/>"
+    L"    <Property name='Default' type='vector4' value='(0.0,0.0,0.0,0.0)'/>"
+    L"  </Property>"
+    L"  <Property name='Constants' type='blob'>"
+    L"    <Property name='DisplayName' type='string' value='Constants'/>"
+    L"  </Property>"
     L"</Effect>";
 
 static const WCHAR kTexEffectXml[] =
@@ -369,10 +390,58 @@ static const WCHAR kTexEffectXml[] =
     L"    <Input name='Input2'/>"
     L"    <Input name='Input3'/>"
     L"  </Inputs>"
-    L"  <Property name='ShaderDesc' type='blob'/>"
-    L"  <Property name='OutputRect' type='vector4'/>"
-    L"  <Property name='Constants' type='blob'/>"
+    L"  <Property name='ShaderDesc' type='blob'>"
+    L"    <Property name='DisplayName' type='string' value='ShaderDesc'/>"
+    L"  </Property>"
+    L"  <Property name='OutputRect' type='vector4'>"
+    L"    <Property name='DisplayName' type='string' value='OutputRect'/>"
+    L"    <Property name='Default' type='vector4' value='(0.0,0.0,0.0,0.0)'/>"
+    L"  </Property>"
+    L"  <Property name='Constants' type='blob'>"
+    L"    <Property name='DisplayName' type='string' value='Constants'/>"
+    L"  </Property>"
     L"</Effect>";
+
+static int32_t acquire_pooled_effect(F2DSurface *surf, bool useTex, ID2D1Effect **outEffect) {
+    if (surf == nullptr || surf->d2dContext == nullptr || outEffect == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    *outEffect = nullptr;
+
+    ID2D1Effect ***poolPtr = useTex ? &surf->shaderTexPool : &surf->shaderGenPool;
+    uint32_t *capPtr = useTex ? &surf->shaderTexCap : &surf->shaderGenCap;
+    uint32_t *usedPtr = useTex ? &surf->shaderTexUsed : &surf->shaderGenUsed;
+
+    uint32_t idx = *usedPtr;
+    if (idx >= *capPtr) {
+        uint32_t newCap = (*capPtr == 0u) ? 16u : (*capPtr * 2u);
+        if (newCap < idx + 1u) {
+            return static_cast<int32_t>(E_OUTOFMEMORY);
+        }
+        ID2D1Effect **grown = static_cast<ID2D1Effect **>(
+            realloc(*poolPtr, static_cast<size_t>(newCap) * sizeof(ID2D1Effect *)));
+        if (grown == nullptr) {
+            return static_cast<int32_t>(E_OUTOFMEMORY);
+        }
+        memset(grown + *capPtr, 0, static_cast<size_t>(newCap - *capPtr) * sizeof(ID2D1Effect *));
+        *poolPtr = grown;
+        *capPtr = newCap;
+    }
+
+    ID2D1Effect *effect = (*poolPtr)[idx];
+    if (effect == nullptr) {
+        const GUID &clsid = useTex ? kCLSID_F2DShaderTexEffect : kCLSID_F2DShaderGenEffect;
+        HRESULT hr = surf->d2dContext->CreateEffect(clsid, &effect);
+        if (FAILED(hr) || effect == nullptr) {
+            return map_hr(FAILED(hr) ? hr : E_FAIL);
+        }
+        (*poolPtr)[idx] = effect;
+    }
+
+    *usedPtr = idx + 1u;
+    *outEffect = effect;
+    return F2D_OK;
+}
 
 extern "C" {
 
@@ -414,6 +483,81 @@ void f2d_shader_unregister_effects(F2DDevice *dev) {
     dev->d2dFactory->UnregisterEffect(kCLSID_F2DShaderGenEffect);
     dev->d2dFactory->UnregisterEffect(kCLSID_F2DShaderTexEffect);
     dev->customEffectsRegistered = 0;
+}
+
+void f2d_shader_surface_begin_frame(F2DSurface *surf) {
+    if (surf == nullptr) {
+        return;
+    }
+    surf->shaderGenUsed = 0;
+    if (surf->shaderTexPool != nullptr) {
+        uint32_t limit = surf->shaderTexUsed < surf->shaderTexCap ? surf->shaderTexUsed : surf->shaderTexCap;
+        for (uint32_t i = 0; i < limit; ++i) {
+            ID2D1Effect *fx = surf->shaderTexPool[i];
+            if (fx != nullptr) {
+                for (uint32_t k = 0; k < kMaxShaderInputs; ++k) {
+                    fx->SetInput(k, nullptr);
+                }
+            }
+        }
+    }
+    surf->shaderTexUsed = 0;
+}
+
+void f2d_shader_surface_destroy(F2DSurface *surf) {
+    if (surf == nullptr) {
+        return;
+    }
+    if (surf->shaderTexPool != nullptr) {
+        for (uint32_t i = 0; i < surf->shaderTexCap; ++i) {
+            ID2D1Effect *fx = surf->shaderTexPool[i];
+            if (fx != nullptr) {
+                for (uint32_t k = 0; k < kMaxShaderInputs; ++k) {
+                    fx->SetInput(k, nullptr);
+                }
+                fx->Release();
+                surf->shaderTexPool[i] = nullptr;
+            }
+        }
+        free(surf->shaderTexPool);
+        surf->shaderTexPool = nullptr;
+    }
+    surf->shaderTexCap = 0;
+    surf->shaderTexUsed = 0;
+
+    if (surf->shaderGenPool != nullptr) {
+        for (uint32_t i = 0; i < surf->shaderGenCap; ++i) {
+            ID2D1Effect *fx = surf->shaderGenPool[i];
+            if (fx != nullptr) {
+                fx->Release();
+                surf->shaderGenPool[i] = nullptr;
+            }
+        }
+        free(surf->shaderGenPool);
+        surf->shaderGenPool = nullptr;
+    }
+    surf->shaderGenCap = 0;
+    surf->shaderGenUsed = 0;
+}
+
+int32_t f2d_device_shader_status(F2DDevice *dev) {
+    if (dev == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    return dev->customEffectsHr;
+}
+
+int32_t f2d_device_last_shader_error(F2DDevice *dev, int32_t *out_stage) {
+    if (out_stage != nullptr) {
+        *out_stage = 0;
+    }
+    if (dev == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    if (out_stage != nullptr) {
+        *out_stage = dev->lastShaderStage;
+    }
+    return dev->lastShaderHr;
 }
 
 int32_t f2d_shader_compile_hlsl(
@@ -534,6 +678,12 @@ int32_t f2d_surface_draw_shader(
     if (surf == nullptr || surf->d2dContext == nullptr || prog == nullptr || prog->dxbc == nullptr) {
         return static_cast<int32_t>(E_INVALIDARG);
     }
+    if (surf->dev == nullptr || surf->dev->customEffectsRegistered == 0) {
+        if (surf->dev != nullptr && surf->dev->customEffectsHr != F2D_OK) {
+            return surf->dev->customEffectsHr;
+        }
+        return static_cast<int32_t>(E_FAIL);
+    }
     if (out_right <= out_left || out_bottom <= out_top) {
         return F2D_OK;
     }
@@ -542,18 +692,10 @@ int32_t f2d_surface_draw_shader(
     }
 
     bool useTex = prog->inputCount > 0;
-    ID2D1Effect *effect = useTex ? surf->shaderTexEffect : surf->shaderGenEffect;
-    if (effect == nullptr) {
-        const GUID &clsid = useTex ? kCLSID_F2DShaderTexEffect : kCLSID_F2DShaderGenEffect;
-        HRESULT hr = surf->d2dContext->CreateEffect(clsid, &effect);
-        if (FAILED(hr) || effect == nullptr) {
-            return map_hr(FAILED(hr) ? hr : E_FAIL);
-        }
-        if (useTex) {
-            surf->shaderTexEffect = effect;
-        } else {
-            surf->shaderGenEffect = effect;
-        }
+    ID2D1Effect *effect = nullptr;
+    int32_t poolRc = acquire_pooled_effect(surf, useTex, &effect);
+    if (poolRc != F2D_OK || effect == nullptr) {
+        return poolRc != F2D_OK ? poolRc : static_cast<int32_t>(E_FAIL);
     }
 
     if (useTex) {
@@ -568,8 +710,10 @@ int32_t f2d_surface_draw_shader(
     }
 
     F2DShaderDescBlob desc;
+    memset(&desc, 0, sizeof(desc));
     desc.shaderId = prog->shaderId;
     desc.dxbcPtr = reinterpret_cast<uintptr_t>(prog->dxbc);
+    desc.devPtr = reinterpret_cast<uintptr_t>(surf->dev);
     desc.dxbcLen = prog->dxbcLen;
     desc.inputCount = prog->inputCount;
     HRESULT hr = effect->SetValue(
@@ -626,12 +770,6 @@ int32_t f2d_surface_draw_shader(
         D2D1_COMPOSITE_MODE_SOURCE_OVER);
 
     surf->d2dContext->SetUnitMode(prevUnit);
-
-    if (useTex) {
-        for (uint32_t i = 0; i < kMaxShaderInputs; ++i) {
-            effect->SetInput(i, nullptr);
-        }
-    }
     return F2D_OK;
 }
 
@@ -795,6 +933,7 @@ int32_t f2d_surface_draw_backdrop_blur(
             D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY);
     }
 
+    surf->d2dContext->Flush();
     surf->blurEffect->SetInput(0, nullptr);
     surf->d2dContext->SetUnitMode(prevUnit);
     return F2D_OK;
