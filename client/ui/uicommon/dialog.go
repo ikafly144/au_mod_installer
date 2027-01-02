@@ -118,6 +118,11 @@ func (d *ClosableDialog) Resize(size fyne.Size) {
 	d.desiredSize = clamped
 	if d.popup != nil {
 		d.popup.Resize(clamped)
+		if d.popup.Canvas != nil {
+			for _, overlay := range d.popup.Canvas.Overlays().List() {
+				overlay.Refresh()
+			}
+		}
 	}
 }
 

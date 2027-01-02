@@ -537,14 +537,23 @@ func (d *d2dDriver) Run() {
 
 	if a := fyne.CurrentApp(); a != nil {
 		a.Settings().AddListener(func(s fyne.Settings) {
-			driverkit.ResetThemeCaches()
-			d.clearTextCaches()
-			driverkit.ApplySettingsWithCallback(s, a, func(fw fyne.Window) {
-				if w, ok := fw.(*d2dWindow); ok {
-					w.reloadScale()
-					w.canvas.SetDirty()
+			d.DoFromGoroutine(func() {
+				driverkit.ResetThemeCaches()
+				d.clearTextCaches()
+				for _, fw := range d.AllWindows() {
+					if w, ok := fw.(*d2dWindow); ok {
+						w.reloadScale()
+					}
 				}
-			})
+				driverkit.ApplySettingsWithCallback(s, a, func(fw fyne.Window) {
+					if w, ok := fw.(*d2dWindow); ok {
+						for _, overlay := range w.canvas.Overlays().List() {
+							overlay.Refresh()
+						}
+						w.canvas.SetDirty()
+					}
+				})
+			}, false)
 		})
 		driverkit.TriggerStarted(a)
 		driverkit.TriggerEnteredForeground(a)

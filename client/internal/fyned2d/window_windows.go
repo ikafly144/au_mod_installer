@@ -183,6 +183,9 @@ func (w *d2dWindow) reloadScale() {
 	}
 	logicalSize := fyne.NewSize(float32(w.physW)/newScale, float32(w.physH)/newScale)
 	w.canvas.Resize(logicalSize)
+	for _, overlay := range w.canvas.Overlays().List() {
+		overlay.Refresh()
+	}
 	w.canvas.SetDirty()
 }
 
