@@ -4,7 +4,7 @@ package native
 
 /*
 #cgo CXXFLAGS: -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -O2
-#cgo LDFLAGS: -ld3d11 -ld2d1 -ldwrite -ldxgi -ldcomp -ldwmapi -lole32 -luuid
+#cgo LDFLAGS: -ld3d11 -ld2d1 -ldwrite -ldxgi -ldcomp -ldwmapi -ld3dcompiler -lole32 -luuid
 #include "d2d_shim.h"
 */
 import "C"

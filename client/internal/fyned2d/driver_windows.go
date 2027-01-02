@@ -34,10 +34,12 @@ const (
 )
 
 type d2dDriver struct {
-	hInstance uintptr
-	dev       *native.Device
-	tsfMgr    *native.TSFManager
-	msgHwnd   uintptr
+	hInstance       uintptr
+	dev             *native.Device
+	tsfMgr          *native.TSFManager
+	roundRectShader *native.ShaderProgram
+	ellipseShader   *native.ShaderProgram
+	msgHwnd         uintptr
 
 	windows       []fyne.Window
 	windowsByHWND map[uintptr]*d2dWindow
@@ -108,6 +110,7 @@ func NewDriver() fyne.Driver {
 		fyne.LogError("fyned2d: failed to create Direct2D device", err)
 	} else {
 		d.dev = dev
+		d.initBuiltinShaders()
 	}
 
 	tsfMgr, tsfErr := native.NewTSFManager()
@@ -250,6 +253,34 @@ func fontResourceKey(source fyne.Resource) string {
 	h := fnv.New64a()
 	_, _ = h.Write(content)
 	return fmt.Sprintf("%s:%016x", source.Name(), h.Sum64())
+}
+
+func (d *d2dDriver) initBuiltinShaders() {
+	if d.dev == nil {
+		return
+	}
+	d.closeBuiltinShaders()
+	if rr, err := d.dev.CompileHLSL(roundRectSDFHLSL, "main", "round_rect_sdf.hlsl", 0); err != nil {
+		fyne.LogError("fyned2d: failed to compile round_rect_sdf shader", err)
+	} else {
+		d.roundRectShader = rr
+	}
+	if el, err := d.dev.CompileHLSL(ellipseSDFHLSL, "main", "ellipse_sdf.hlsl", 0); err != nil {
+		fyne.LogError("fyned2d: failed to compile ellipse_sdf shader", err)
+	} else {
+		d.ellipseShader = el
+	}
+}
+
+func (d *d2dDriver) closeBuiltinShaders() {
+	if d.roundRectShader != nil {
+		d.roundRectShader.Close()
+		d.roundRectShader = nil
+	}
+	if d.ellipseShader != nil {
+		d.ellipseShader.Close()
+		d.ellipseShader = nil
+	}
 }
 
 func (d *d2dDriver) clearTextCaches() {
@@ -400,6 +431,7 @@ func (d *d2dDriver) recoverDeviceLost() bool {
 		}
 	}
 	d.clearTextCaches()
+	d.closeBuiltinShaders()
 	if d.dev != nil {
 		d.dev.Close()
 		d.dev = nil
@@ -411,6 +443,7 @@ func (d *d2dDriver) recoverDeviceLost() bool {
 		return false
 	}
 	d.dev = dev
+	d.initBuiltinShaders()
 	d.lastRecoverAttempt = time.Time{}
 
 	for _, fw := range d.windows {
@@ -598,6 +631,7 @@ func (d *d2dDriver) Run() {
 		driverkit.FinalizeLifecycle(a)
 	}
 	d.clearTextCaches()
+	d.closeBuiltinShaders()
 	if d.dev != nil {
 		d.dev.Close()
 		d.dev = nil

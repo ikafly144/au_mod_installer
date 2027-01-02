@@ -6,6 +6,7 @@ import (
 	"errors"
 	"image"
 	"math"
+	"sort"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -26,24 +27,38 @@ type cachedBitmap struct {
 	h   int
 }
 
+type cachedCustomShader struct {
+	prog     *native.ShaderProgram
+	meta     TranspiledShader
+	failed   bool
+	textures map[string]*cachedShaderTex
+}
+
+type cachedShaderTex struct {
+	src image.Image
+	bmp *native.Bitmap
+}
+
 type d2dPainter struct {
-	canvas     *d2dCanvas
-	surf       *native.Surface
-	width      int
-	height     int
-	scale      float32
-	clipActive bool
-	bitmaps    map[fyne.CanvasObject]*cachedBitmap
+	canvas        *d2dCanvas
+	surf          *native.Surface
+	width         int
+	height        int
+	scale         float32
+	clipActive    bool
+	bitmaps       map[fyne.CanvasObject]*cachedBitmap
+	customShaders map[string]*cachedCustomShader
 }
 
 var _ driverkit.Painter = (*d2dPainter)(nil)
 
 func newD2DPainter(c *d2dCanvas, surf *native.Surface) *d2dPainter {
 	return &d2dPainter{
-		canvas:  c,
-		surf:    surf,
-		scale:   1.0,
-		bitmaps: make(map[fyne.CanvasObject]*cachedBitmap),
+		canvas:        c,
+		surf:          surf,
+		scale:         1.0,
+		bitmaps:       make(map[fyne.CanvasObject]*cachedBitmap),
+		customShaders: make(map[string]*cachedCustomShader),
 	}
 }
 
@@ -116,6 +131,18 @@ func (p *d2dPainter) DestroyAll() {
 		cb.bmp.Close()
 		delete(p.bitmaps, obj)
 	}
+	for name, cs := range p.customShaders {
+		for k, tx := range cs.textures {
+			if tx != nil && tx.bmp != nil {
+				tx.bmp.Close()
+			}
+			delete(cs.textures, k)
+		}
+		if cs.prog != nil {
+			cs.prog.Close()
+		}
+		delete(p.customShaders, name)
+	}
 }
 
 func (p *d2dPainter) SetSurface(surf *native.Surface) {
@@ -172,12 +199,25 @@ func (p *d2dPainter) Paint(obj fyne.CanvasObject, pos fyne.Position, frame fyne.
 	} else {
 		clipSize = frame
 	}
-	if pos.Y > clipPos.Y+clipSize.Height || pos.Y+size.Height < clipPos.Y ||
-		pos.X > clipPos.X+clipSize.Width || pos.X+size.Width < clipPos.X {
+	var padL, padT, padR, padB float32
+	switch o := obj.(type) {
+	case *canvas.Rectangle:
+		padL, padT, padR, padB = ShadowPaddingsDIP(o.Shadow)
+	case *canvas.Circle:
+		padL, padT, padR, padB = ShadowPaddingsDIP(o.Shadow)
+	case *canvas.Ellipse:
+		padL, padT, padR, padB = ShadowPaddingsDIP(o.Shadow)
+	}
+	if pos.Y-padT > clipPos.Y+clipSize.Height || pos.Y+size.Height+padB < clipPos.Y ||
+		pos.X-padL > clipPos.X+clipSize.Width || pos.X+size.Width+padR < clipPos.X {
 		return
 	}
 
 	switch o := obj.(type) {
+	case *canvas.Blur:
+		p.drawBlur(o, pos, size)
+	case *canvas.Shader:
+		p.drawShader(o, pos, size, frame)
 	case *canvas.Rectangle:
 		p.drawRectangle(o, pos, size)
 	case *canvas.Circle:
@@ -219,18 +259,45 @@ func (p *d2dPainter) pixelScaleFunc(v float32) float32 {
 	return v * p.scale
 }
 
+func (p *d2dPainter) roundRectShader() *native.ShaderProgram {
+	if p.canvas == nil || p.canvas.win == nil || p.canvas.win.drv == nil {
+		return nil
+	}
+	return p.canvas.win.drv.roundRectShader
+}
+
+func (p *d2dPainter) ellipseShader() *native.ShaderProgram {
+	if p.canvas == nil || p.canvas.win == nil || p.canvas.win.drv == nil {
+		return nil
+	}
+	return p.canvas.win.drv.ellipseShader
+}
+
 func (p *d2dPainter) drawRectangle(r *canvas.Rectangle, pos fyne.Position, size fyne.Size) {
 	if size.Width <= 0 || size.Height <= 0 {
 		return
 	}
-	fill := native.ColorFromGo(r.FillColor)
-	stroke := native.ColorFromGo(r.StrokeColor)
-	sw := r.StrokeWidth
-	if fill.A <= 0 && (stroke.A <= 0 || sw <= 0) {
+	adjPos, adjSize := AspectInsetRect(pos, size, r.Aspect)
+	if adjSize.Width <= 0 || adjSize.Height <= 0 {
 		return
 	}
 
-	x, y, w, h := pos.X, pos.Y, size.Width, size.Height
+	fill := native.ColorFromGo(r.FillColor)
+	stroke := native.ColorFromGo(r.StrokeColor)
+	sw := r.StrokeWidth
+	hasShadow := IsShadowVisible(r.Shadow)
+	if !hasShadow && fill.A <= 0 && (stroke.A <= 0 || sw <= 0) {
+		return
+	}
+
+	tr, br, tl, bl, hasPerCorner := ResolveRectangleCorners(r, adjSize)
+	if (hasShadow || hasPerCorner) && p.roundRectShader() != nil {
+		cbuf, outL, outT, outR, outB := PackRoundRectSDF(adjPos, adjSize, p.scale, tr, br, tl, bl, sw, fill, stroke, r.Shadow)
+		_ = p.surf.DrawShader(p.roundRectShader(), outL, outT, outR, outB, cbuf, nil)
+		return
+	}
+
+	x, y, w, h := adjPos.X, adjPos.Y, adjSize.Width, adjSize.Height
 	if sw > 0 && stroke.A > 0 {
 		half := sw / 2
 		x += half
@@ -253,11 +320,151 @@ func (p *d2dPainter) drawRectangle(r *canvas.Rectangle, pos fyne.Position, size 
 }
 
 func (p *d2dPainter) drawCircle(c *canvas.Circle, pos fyne.Position, size fyne.Size) {
+	if size.Width <= 0 || size.Height <= 0 {
+		return
+	}
+	if IsShadowVisible(c.Shadow) && p.roundRectShader() != nil {
+		adjPos, adjSize := AspectInsetRect(pos, size, 1.0)
+		rad := driverkit.GetMaximumRadius(adjSize)
+		fill := native.ColorFromGo(c.FillColor)
+		stroke := native.ColorFromGo(c.StrokeColor)
+		cbuf, outL, outT, outR, outB := PackRoundRectSDF(adjPos, adjSize, p.scale, rad, rad, rad, rad, c.StrokeWidth, fill, stroke, c.Shadow)
+		_ = p.surf.DrawShader(p.roundRectShader(), outL, outT, outR, outB, cbuf, nil)
+		return
+	}
 	p.drawOval(pos, size, c.FillColor, c.StrokeColor, c.StrokeWidth)
 }
 
 func (p *d2dPainter) drawEllipse(e *canvas.Ellipse, pos fyne.Position, size fyne.Size) {
+	if size.Width <= 0 || size.Height <= 0 {
+		return
+	}
+	if IsShadowVisible(e.Shadow) && p.ellipseShader() != nil {
+		fill := native.ColorFromGo(e.FillColor)
+		stroke := native.ColorFromGo(e.StrokeColor)
+		cbuf, outL, outT, outR, outB := PackEllipseSDF(pos, size, p.scale, e.StrokeWidth, fill, stroke, e.Shadow)
+		_ = p.surf.DrawShader(p.ellipseShader(), outL, outT, outR, outB, cbuf, nil)
+		return
+	}
 	p.drawOval(pos, size, e.FillColor, e.StrokeColor, e.StrokeWidth)
+}
+
+func (p *d2dPainter) drawBlur(b *canvas.Blur, pos fyne.Position, size fyne.Size) {
+	if b.Radius <= 0 || size.Width <= 0 || size.Height <= 0 {
+		return
+	}
+	x, y, w, h, ok := ComputeBlurCopyRectPx(pos, size, p.scale, p.width, p.height)
+	if !ok {
+		return
+	}
+	stdDevPx := BlurStdDevPx(b.Radius, p.scale)
+	cr := min(driverkit.GetMaximumRadius(size), max(b.CornerRadius, 0))
+	cornerRadiusPx := cr * p.scale
+	_ = p.surf.DrawBackdropBlur(int32(x), int32(y), int32(w), int32(h), stdDevPx, cornerRadiusPx)
+}
+
+func (p *d2dPainter) drawShader(s *canvas.Shader, pos fyne.Position, size, frame fyne.Size) {
+	tr := GetShaderTranspiler()
+	if tr == nil || s.Name == "" || len(s.Source) == 0 || size.Width <= 0 || size.Height <= 0 {
+		return
+	}
+	if p.canvas == nil || p.canvas.win == nil || p.canvas.win.drv == nil || p.canvas.win.drv.dev == nil {
+		return
+	}
+	cs, ok := p.customShaders[s.Name]
+	if !ok {
+		cs = &cachedCustomShader{textures: make(map[string]*cachedShaderTex)}
+		p.customShaders[s.Name] = cs
+		meta, err := tr.TranspileGLSL(s.Name, s.Source)
+		if err != nil {
+			cs.failed = true
+			fyne.LogError("fyned2d: shader transpile failed: "+s.Name, err)
+			return
+		}
+		entry := meta.EntryPoint
+		if entry == "" {
+			entry = "main"
+		}
+		prog, err := p.canvas.win.drv.dev.CompileHLSL(meta.HLSL, entry, s.Name, uint32(max(meta.InputCount, 0)))
+		if err != nil {
+			cs.failed = true
+			fyne.LogError("fyned2d: shader compile failed: "+s.Name, err)
+			return
+		}
+		cs.prog = prog
+		cs.meta = meta
+	}
+	if cs.failed || cs.prog == nil {
+		return
+	}
+
+	var cbuf []byte
+	if cs.meta.ConstantBufferSize > 0 {
+		cbuf = make([]byte, cs.meta.ConstantBufferSize)
+		putAt := func(name string, vals ...float32) {
+			off, exists := cs.meta.UniformOffsets[name]
+			if !exists || off < 0 {
+				return
+			}
+			for i, v := range vals {
+				idx := off + i*4
+				if idx+4 <= len(cbuf) {
+					putFloat32LE(cbuf, idx/4, v)
+				}
+			}
+		}
+		putAt("frame", frame.Width*p.scale, frame.Height*p.scale)
+		putAt("bounds", pos.X*p.scale, pos.Y*p.scale, (pos.X+size.Width)*p.scale, (pos.Y+size.Height)*p.scale)
+		for k, v := range s.Uniforms {
+			putAt(k, v)
+		}
+	}
+
+	var inputs []*native.Bitmap
+	if len(s.Textures) > 0 && cs.prog.InputCount() > 0 {
+		names := cs.meta.TextureNames
+		if len(names) == 0 {
+			names = make([]string, 0, len(s.Textures))
+			for k := range s.Textures {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+		}
+		limit := min(len(names), int(min(cs.prog.InputCount(), 4)))
+		inputs = make([]*native.Bitmap, limit)
+		for i := range limit {
+			name := names[i]
+			img := s.Textures[name]
+			if img == nil {
+				continue
+			}
+			cached := cs.textures[name]
+			if cached == nil || cached.src != img {
+				if cached != nil && cached.bmp != nil {
+					cached.bmp.Close()
+				}
+				bmp, err := p.surf.NewBitmap(img)
+				if err != nil {
+					continue
+				}
+				cached = &cachedShaderTex{src: img, bmp: bmp}
+				cs.textures[name] = cached
+			}
+			inputs[i] = cached.bmp
+		}
+	}
+
+	outL := int32(math.Floor(float64(pos.X * p.scale)))
+	outT := int32(math.Floor(float64(pos.Y * p.scale)))
+	outR := int32(math.Ceil(float64((pos.X + size.Width) * p.scale)))
+	outB := int32(math.Ceil(float64((pos.Y + size.Height) * p.scale)))
+	if outR <= outL {
+		outR = outL + 1
+	}
+	if outB <= outT {
+		outB = outT + 1
+	}
+	_ = p.surf.DrawShader(cs.prog, outL, outT, outR, outB, cbuf, inputs)
 }
 
 func (p *d2dPainter) drawOval(pos fyne.Position, size fyne.Size, fillGo, strokeGo any, sw float32) {

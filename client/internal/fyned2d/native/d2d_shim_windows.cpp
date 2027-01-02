@@ -5,17 +5,7 @@
  * This keeps zero dependency on libgcc_s / libstdc++ DLLs and avoids -static-libgcc.
  */
 
-#include "d2d_shim.h"
-
-#include <windows.h>
-#include <d3d11.h>
-#include <dxgi1_2.h>
-#include <d2d1_1.h>
-#include <dwrite_3.h>
-#include <dcomp.h>
-#include <dwmapi.h>
-#include <stdlib.h>
-#include <string.h>
+#include "d2d_internal.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -37,86 +27,9 @@
 #define DWMSBT_MAINWINDOW 2
 #endif
 
-#ifndef D2DERR_RECREATE_TARGET
-#define D2DERR_RECREATE_TARGET static_cast<HRESULT>(0x8899000CL)
-#endif
-
 /* D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT */
 static const D2D1_DRAW_TEXT_OPTIONS kDrawTextEnableColorFont =
     static_cast<D2D1_DRAW_TEXT_OPTIONS>(0x00000004);
-
-struct F2DDevice {
-    ID3D11Device *d3dDevice;
-    ID3D11DeviceContext *d3dContext;
-    IDXGIDevice *dxgiDevice;
-    ID2D1Factory1 *d2dFactory;
-    ID2D1Device *d2dDevice;
-    IDCompositionDevice *dcompDevice;
-    IDWriteFactory *dwriteFactory;
-    IDWriteFactory5 *dwriteFactory5;
-    IDWriteInMemoryFontFileLoader *inMemFontLoader;
-    int32_t isWarp;
-};
-
-struct F2DSurface {
-    F2DDevice *dev;
-    HWND hwnd;
-    uint32_t width;
-    uint32_t height;
-    float dpi;
-    IDXGISwapChain1 *swapChain;
-    ID2D1DeviceContext *d2dContext;
-    ID2D1Bitmap1 *targetBitmap;
-    ID2D1SolidColorBrush *brush;
-    IDCompositionTarget *dcompTarget;
-    IDCompositionVisual *dcompVisual;
-};
-
-struct F2DBitmap {
-    ID2D1Bitmap1 *bitmap;
-    ID2D1BitmapBrush *brush;
-    uint32_t width;
-    uint32_t height;
-};
-
-struct F2DFont {
-    IDWriteFontCollection1 *collection;
-    WCHAR familyName[256];
-};
-
-struct F2DTextLayout {
-    IDWriteTextLayout *layout;
-    F2DTextMetrics metrics;
-};
-
-template <typename T>
-static inline void safe_release(T **ptr) {
-    if (ptr != nullptr && *ptr != nullptr) {
-        (*ptr)->Release();
-        *ptr = nullptr;
-    }
-}
-
-static inline int32_t map_hr(HRESULT hr) {
-    if (SUCCEEDED(hr)) {
-        return F2D_OK;
-    }
-    if (hr == DXGI_ERROR_DEVICE_REMOVED ||
-        hr == DXGI_ERROR_DEVICE_RESET ||
-        hr == D2DERR_RECREATE_TARGET) {
-        return F2D_ERR_DEVICE_LOST;
-    }
-    return static_cast<int32_t>(hr);
-}
-
-static inline D2D1_COLOR_F to_d2d_color(F2DColor c) {
-    D2D1_COLOR_F out;
-    out.r = c.r;
-    out.g = c.g;
-    out.b = c.b;
-    out.a = c.a;
-    return out;
-}
 
 static inline uint32_t clamp_dim(uint32_t v) {
     return v == 0 ? 1u : v;
@@ -347,6 +260,10 @@ int32_t f2d_device_create(F2DDevice **out_dev, int32_t *out_is_warp) {
         }
     }
 
+    if (f2d_shader_register_effects(dev) != F2D_OK) {
+        /* Keep device usable even if custom effect registration fails. */
+    }
+
     if (out_is_warp != nullptr) {
         *out_is_warp = dev->isWarp;
     }
@@ -358,6 +275,7 @@ void f2d_device_destroy(F2DDevice *dev) {
     if (dev == nullptr) {
         return;
     }
+    f2d_shader_unregister_effects(dev);
     if (dev->inMemFontLoader != nullptr && dev->dwriteFactory != nullptr) {
         dev->dwriteFactory->UnregisterFontFileLoader(dev->inMemFontLoader);
         safe_release(&dev->inMemFontLoader);
@@ -498,6 +416,18 @@ void f2d_surface_destroy(F2DSurface *surf) {
     if (surf->d2dContext != nullptr) {
         surf->d2dContext->SetTarget(nullptr);
     }
+    if (surf->blurEffect != nullptr) {
+        surf->blurEffect->SetInput(0, nullptr);
+    }
+    if (surf->shaderTexEffect != nullptr) {
+        for (UINT32 i = 0; i < 4; ++i) {
+            surf->shaderTexEffect->SetInput(i, nullptr);
+        }
+    }
+    safe_release(&surf->blurEffect);
+    safe_release(&surf->blurScratch);
+    safe_release(&surf->shaderTexEffect);
+    safe_release(&surf->shaderGenEffect);
     safe_release(&surf->dcompVisual);
     safe_release(&surf->dcompTarget);
     safe_release(&surf->brush);
