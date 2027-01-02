@@ -24,6 +24,9 @@ inline void operator delete(void *, F2DShaderPlacementTag, void *) noexcept {
 static const GUID kCLSID_D2D1GaussianBlur =
     {0x1feb6d69, 0x2fe6, 0x4ac9, {0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5}};
 
+static const GUID kCLSID_D2D1Composite =
+    {0x48fc9f51, 0xf6ac, 0x48f1, {0x8b, 0x58, 0x3b, 0x28, 0xac, 0x46, 0xf7, 0x6d}};
+
 /* {7F6D9E31-5B42-4F8C-9C64-2A8D1E4F9001} */
 static const GUID kCLSID_F2DShaderGenEffect =
     {0x7f6d9e31, 0x5b42, 0x4f8c, {0x9c, 0x64, 0x2a, 0x8d, 0x1e, 0x4f, 0x90, 0x01}};
@@ -837,14 +840,25 @@ int32_t f2d_surface_draw_backdrop_blur(
     srcRect.right = static_cast<UINT32>(x1);
     srcRect.bottom = static_cast<UINT32>(y1);
 
+    bool hadClip = (surf->clipActive != 0);
+    if (hadClip) {
+        surf->d2dContext->PopAxisAlignedClip();
+    }
+
     HRESULT hr = surf->blurScratch->CopyFromRenderTarget(&destPt, surf->d2dContext, &srcRect);
     if (FAILED(hr)) {
+        if (hadClip) {
+            surf->d2dContext->PushAxisAlignedClip(&surf->clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
         return map_hr(hr);
     }
 
     if (surf->blurEffect == nullptr) {
         hr = surf->d2dContext->CreateEffect(kCLSID_D2D1GaussianBlur, &surf->blurEffect);
         if (FAILED(hr) || surf->blurEffect == nullptr) {
+            if (hadClip) {
+                surf->d2dContext->PushAxisAlignedClip(&surf->clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
             return map_hr(FAILED(hr) ? hr : E_FAIL);
         }
     }
@@ -857,6 +871,9 @@ int32_t f2d_surface_draw_backdrop_blur(
         sizeof(std_dev_px));
     if (FAILED(hr)) {
         surf->blurEffect->SetInput(0, nullptr);
+        if (hadClip) {
+            surf->d2dContext->PushAxisAlignedClip(&surf->clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
         return map_hr(hr);
     }
     D2D1_BORDER_MODE borderMode = D2D1_BORDER_MODE_HARD;
@@ -874,6 +891,8 @@ int32_t f2d_surface_draw_backdrop_blur(
         sizeof(optMode));
 
     D2D1_UNIT_MODE prevUnit = surf->d2dContext->GetUnitMode();
+    D2D1_MATRIX_3X2_F prevTransform;
+    surf->d2dContext->GetTransform(&prevTransform);
     surf->d2dContext->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
 
     D2D1_POINT_2F targetOffset;
@@ -885,58 +904,131 @@ int32_t f2d_surface_draw_backdrop_blur(
     imageRect.right = static_cast<float>(bw);
     imageRect.bottom = static_cast<float>(bh);
 
-    if (corner_radius_px > 0.0f) {
+    ID2D1Effect *drawOutput = surf->blurEffect;
+    ID2D1RoundedRectangleGeometry *localGeom = nullptr;
+    ID2D1CommandList *maskList = nullptr;
+
+    if (corner_radius_px > 0.0f && surf->brush != nullptr && surf->targetBitmap != nullptr) {
         D2D1_ROUNDED_RECT rr;
-        rr.rect.left = static_cast<float>(x0);
-        rr.rect.top = static_cast<float>(y0);
-        rr.rect.right = static_cast<float>(x1);
-        rr.rect.bottom = static_cast<float>(y1);
+        rr.rect.left = 0.0f;
+        rr.rect.top = 0.0f;
+        rr.rect.right = static_cast<float>(bw);
+        rr.rect.bottom = static_cast<float>(bh);
         rr.radiusX = corner_radius_px;
         rr.radiusY = corner_radius_px;
 
-        ID2D1RoundedRectangleGeometry *geom = nullptr;
-        hr = surf->dev->d2dFactory->CreateRoundedRectangleGeometry(&rr, &geom);
-        if (SUCCEEDED(hr) && geom != nullptr) {
-            D2D1_LAYER_PARAMETERS1 lp;
-            memset(&lp, 0, sizeof(lp));
-            lp.contentBounds = rr.rect;
-            lp.geometricMask = geom;
-            lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
-            lp.maskTransform._11 = 1.0f;
-            lp.maskTransform._22 = 1.0f;
-            lp.opacity = 1.0f;
-            lp.layerOptions = D2D1_LAYER_OPTIONS1_NONE;
-
-            surf->d2dContext->PushLayer(&lp, nullptr);
-            surf->d2dContext->DrawImage(
-                surf->blurEffect,
-                &targetOffset,
-                &imageRect,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            surf->d2dContext->PopLayer();
-            geom->Release();
-        } else {
-            surf->d2dContext->DrawImage(
-                surf->blurEffect,
-                &targetOffset,
-                &imageRect,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY);
+        HRESULT maskHr = surf->dev->d2dFactory->CreateRoundedRectangleGeometry(&rr, &localGeom);
+        if (SUCCEEDED(maskHr) && localGeom != nullptr) {
+            maskHr = surf->d2dContext->CreateCommandList(&maskList);
         }
-    } else {
-        surf->d2dContext->DrawImage(
-            surf->blurEffect,
-            &targetOffset,
-            &imageRect,
-            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY);
+        if (SUCCEEDED(maskHr) && maskList != nullptr) {
+            D2D1_MATRIX_3X2_F identity;
+            identity._11 = 1.0f;
+            identity._12 = 0.0f;
+            identity._21 = 0.0f;
+            identity._22 = 1.0f;
+            identity._31 = 0.0f;
+            identity._32 = 0.0f;
+
+            surf->d2dContext->SetTransform(&identity);
+            surf->d2dContext->SetTarget(maskList);
+            D2D1_COLOR_F white;
+            white.r = 1.0f;
+            white.g = 1.0f;
+            white.b = 1.0f;
+            white.a = 1.0f;
+            surf->brush->SetColor(&white);
+            surf->d2dContext->FillGeometry(localGeom, surf->brush, nullptr);
+            surf->d2dContext->SetTarget(surf->targetBitmap);
+            surf->d2dContext->SetTransform(&prevTransform);
+            maskHr = maskList->Close();
+        }
+
+        if (SUCCEEDED(maskHr) && maskList != nullptr) {
+            if (surf->blurCompositeIn == nullptr) {
+                maskHr = surf->d2dContext->CreateEffect(kCLSID_D2D1Composite, &surf->blurCompositeIn);
+                if (SUCCEEDED(maskHr) && surf->blurCompositeIn != nullptr) {
+                    D2D1_COMPOSITE_MODE modeIn = D2D1_COMPOSITE_MODE_SOURCE_IN;
+                    maskHr = surf->blurCompositeIn->SetValue(
+                        D2D1_COMPOSITE_PROP_MODE,
+                        D2D1_PROPERTY_TYPE_ENUM,
+                        reinterpret_cast<const BYTE *>(&modeIn),
+                        sizeof(modeIn));
+                }
+            }
+            if (SUCCEEDED(maskHr) && surf->blurCompositeOut == nullptr) {
+                maskHr = surf->d2dContext->CreateEffect(kCLSID_D2D1Composite, &surf->blurCompositeOut);
+                if (SUCCEEDED(maskHr) && surf->blurCompositeOut != nullptr) {
+                    D2D1_COMPOSITE_MODE modeOut = D2D1_COMPOSITE_MODE_DESTINATION_OUT;
+                    maskHr = surf->blurCompositeOut->SetValue(
+                        D2D1_COMPOSITE_PROP_MODE,
+                        D2D1_PROPERTY_TYPE_ENUM,
+                        reinterpret_cast<const BYTE *>(&modeOut),
+                        sizeof(modeOut));
+                }
+            }
+            if (SUCCEEDED(maskHr) && surf->blurCompositePlus == nullptr) {
+                maskHr = surf->d2dContext->CreateEffect(kCLSID_D2D1Composite, &surf->blurCompositePlus);
+                if (SUCCEEDED(maskHr) && surf->blurCompositePlus != nullptr) {
+                    D2D1_COMPOSITE_MODE modePlus = D2D1_COMPOSITE_MODE_PLUS;
+                    maskHr = surf->blurCompositePlus->SetValue(
+                        D2D1_COMPOSITE_PROP_MODE,
+                        D2D1_PROPERTY_TYPE_ENUM,
+                        reinterpret_cast<const BYTE *>(&modePlus),
+                        sizeof(modePlus));
+                }
+            }
+
+            if (SUCCEEDED(maskHr) &&
+                surf->blurCompositeIn != nullptr &&
+                surf->blurCompositeOut != nullptr &&
+                surf->blurCompositePlus != nullptr) {
+                /* Input 0 = Destination, Input 1 = Source. */
+                surf->blurCompositeIn->SetInput(0, maskList);
+                surf->blurCompositeIn->SetInputEffect(1, surf->blurEffect);
+
+                surf->blurCompositeOut->SetInput(0, surf->blurScratch);
+                surf->blurCompositeOut->SetInput(1, maskList);
+
+                surf->blurCompositePlus->SetInputEffect(0, surf->blurCompositeOut);
+                surf->blurCompositePlus->SetInputEffect(1, surf->blurCompositeIn);
+
+                drawOutput = surf->blurCompositePlus;
+            }
+        }
     }
 
-    surf->d2dContext->Flush();
+    if (hadClip) {
+        surf->d2dContext->PushAxisAlignedClip(&surf->clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+
+    surf->d2dContext->DrawImage(
+        drawOutput,
+        &targetOffset,
+        &imageRect,
+        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY);
+
+    HRESULT flushHr = surf->d2dContext->Flush();
+
+    if (surf->blurCompositePlus != nullptr) {
+        surf->blurCompositePlus->SetInput(0, nullptr);
+        surf->blurCompositePlus->SetInput(1, nullptr);
+    }
+    if (surf->blurCompositeOut != nullptr) {
+        surf->blurCompositeOut->SetInput(0, nullptr);
+        surf->blurCompositeOut->SetInput(1, nullptr);
+    }
+    if (surf->blurCompositeIn != nullptr) {
+        surf->blurCompositeIn->SetInput(0, nullptr);
+        surf->blurCompositeIn->SetInput(1, nullptr);
+    }
     surf->blurEffect->SetInput(0, nullptr);
+    safe_release(&maskList);
+    safe_release(&localGeom);
+    surf->d2dContext->SetTransform(&prevTransform);
     surf->d2dContext->SetUnitMode(prevUnit);
-    return F2D_OK;
+    return map_hr(flushHr);
 }
 
 } /* extern "C" */

@@ -2,6 +2,7 @@ package fyned2d
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -68,6 +69,66 @@ func EncodeTrayIconICO(res fyne.Resource) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// selectICOEntry selects the raw icon image payload from an ICO file whose
+// dimensions are closest to targetW x targetH.
+func selectICOEntry(icoBytes []byte, targetW, targetH int) ([]byte, bool) {
+	if len(icoBytes) < 6 {
+		return nil, false
+	}
+	if icoBytes[0] != 0 || icoBytes[1] != 0 || icoBytes[2] != 1 || icoBytes[3] != 0 {
+		return nil, false
+	}
+	count := int(binary.LittleEndian.Uint16(icoBytes[4:6]))
+	if count <= 0 || len(icoBytes) < 6+count*16 {
+		return nil, false
+	}
+	if targetW <= 0 {
+		targetW = 32
+	}
+	if targetH <= 0 {
+		targetH = 32
+	}
+
+	bestScore := int(math.MaxInt)
+	var bestOff, bestLen uint64
+	found := false
+	for i := range count {
+		entry := icoBytes[6+i*16 : 6+(i+1)*16]
+		w := int(entry[0])
+		if w == 0 {
+			w = 256
+		}
+		h := int(entry[1])
+		if h == 0 {
+			h = 256
+		}
+		bytesInRes := uint64(binary.LittleEndian.Uint32(entry[8:12]))
+		imgOff := uint64(binary.LittleEndian.Uint32(entry[12:16]))
+		if bytesInRes == 0 || imgOff > uint64(len(icoBytes)) || bytesInRes > uint64(len(icoBytes))-imgOff {
+			continue
+		}
+		dw := w - targetW
+		if dw < 0 {
+			dw = -dw
+		}
+		dh := h - targetH
+		if dh < 0 {
+			dh = -dh
+		}
+		score := dw + dh
+		if !found || score < bestScore {
+			found = true
+			bestScore = score
+			bestOff = imgOff
+			bestLen = bytesInRes
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	return icoBytes[bestOff : bestOff+bestLen], true
 }
 
 func isSVGResource(res fyne.Resource) bool {

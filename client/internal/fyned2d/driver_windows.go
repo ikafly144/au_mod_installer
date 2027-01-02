@@ -54,6 +54,7 @@ type d2dDriver struct {
 	fontCache             *LRUCache[string, *native.Font]
 	lastRecoverAttempt    time.Time
 	recovering            bool
+	needsRecovery         bool
 	shaderRenderErrLogged bool
 
 	quitOnce sync.Once
@@ -203,6 +204,9 @@ func (d *d2dDriver) drainTasks() {
 func (d *d2dDriver) tickAndPaint() {
 	d.drainTasks()
 	d.animation.TickAnimations()
+	if d.needsRecovery {
+		d.retryPendingRecovery()
+	}
 	anyRefreshed := false
 	for _, fw := range d.windows {
 		w := fw.(*d2dWindow)
@@ -412,6 +416,82 @@ func (d *d2dDriver) drawCachedText(
 	_ = surf.DrawTextLayout(tl, drawX, drawY, col)
 }
 
+func (d *d2dDriver) clipboardOwnerHWND() uintptr {
+	for _, fw := range d.windows {
+		if w, ok := fw.(*d2dWindow); ok && !w.closed && w.hwnd != 0 {
+			return w.hwnd
+		}
+	}
+	return d.msgHwnd
+}
+
+func (d *d2dDriver) recreateWindowSurface(w *d2dWindow) bool {
+	if d.dev == nil || w == nil || w.closed || w.hwnd == 0 {
+		return true
+	}
+	w.dpi = getWindowDPI(w.hwnd)
+	var cr winRect
+	_, _, _ = procGetClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&cr)))
+	w.physW = uint32(max(cr.right-cr.left, 1))
+	w.physH = uint32(max(cr.bottom-cr.top, 1))
+	w.canvas.scale = w.computedScale()
+
+	surf, surfErr := d.dev.NewSurface(w.hwnd, w.physW, w.physH, w.effectiveDPI())
+	if surfErr != nil {
+		fyne.LogError("fyned2d: failed to recreate surface after device lost", surfErr)
+		return false
+	}
+	w.surf = surf
+	if w.paint == nil {
+		w.paint = newD2DPainter(w.canvas, surf)
+		w.canvas.SetPainter(w.paint)
+	} else {
+		w.paint.SetSurface(surf)
+	}
+	w.paint.SetOutputSize(int(w.physW), int(w.physH))
+	w.paint.SetFrameBufferScale(w.canvas.scale)
+	logicalSize := fyne.NewSize(float32(w.physW)/w.canvas.scale, float32(w.physH)/w.canvas.scale)
+	w.canvas.Resize(logicalSize)
+	w.canvas.SetDirty()
+	return true
+}
+
+func (d *d2dDriver) retryPendingRecovery() {
+	if d.dev == nil {
+		d.recoverDeviceLost()
+		return
+	}
+	if d.recovering {
+		return
+	}
+	now := time.Now()
+	if !d.lastRecoverAttempt.IsZero() && now.Sub(d.lastRecoverAttempt) < deviceLostRetryBackoff {
+		return
+	}
+	d.recovering = true
+	d.lastRecoverAttempt = now
+	defer func() {
+		d.recovering = false
+	}()
+
+	allOK := true
+	for _, fw := range d.windows {
+		w := fw.(*d2dWindow)
+		if w.closed || w.hwnd == 0 || w.surf != nil {
+			continue
+		}
+		if !d.recreateWindowSurface(w) {
+			allOK = false
+		}
+	}
+	if allOK {
+		d.needsRecovery = false
+		d.lastRecoverAttempt = time.Time{}
+	} else {
+		d.needsRecovery = true
+	}
+}
+
 func (d *d2dDriver) recoverDeviceLost() bool {
 	if d.recovering {
 		return false
@@ -445,43 +525,29 @@ func (d *d2dDriver) recoverDeviceLost() bool {
 
 	dev, err := native.NewDevice()
 	if err != nil {
+		d.needsRecovery = true
 		fyne.LogError("fyned2d: device recovery failed", err)
 		return false
 	}
 	d.dev = dev
 	d.initBuiltinShaders()
-	d.lastRecoverAttempt = time.Time{}
 
+	allOK := true
 	for _, fw := range d.windows {
 		w := fw.(*d2dWindow)
 		if w.closed || w.hwnd == 0 {
 			continue
 		}
-		w.dpi = getWindowDPI(w.hwnd)
-		var cr winRect
-		_, _, _ = procGetClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&cr)))
-		w.physW = uint32(max(cr.right-cr.left, 1))
-		w.physH = uint32(max(cr.bottom-cr.top, 1))
-		w.canvas.scale = w.computedScale()
-
-		surf, surfErr := d.dev.NewSurface(w.hwnd, w.physW, w.physH, w.effectiveDPI())
-		if surfErr != nil {
-			fyne.LogError("fyned2d: failed to recreate surface after device lost", surfErr)
-			continue
+		if !d.recreateWindowSurface(w) {
+			allOK = false
 		}
-		w.surf = surf
-		if w.paint == nil {
-			w.paint = newD2DPainter(w.canvas, surf)
-			w.canvas.SetPainter(w.paint)
-		} else {
-			w.paint.SetSurface(surf)
-		}
-		w.paint.SetOutputSize(int(w.physW), int(w.physH))
-		w.paint.SetFrameBufferScale(w.canvas.scale)
-		logicalSize := fyne.NewSize(float32(w.physW)/w.canvas.scale, float32(w.physH)/w.canvas.scale)
-		w.canvas.Resize(logicalSize)
-		w.canvas.SetDirty()
 	}
+	if !allOK {
+		d.needsRecovery = true
+		return false
+	}
+	d.needsRecovery = false
+	d.lastRecoverAttempt = time.Time{}
 	return true
 }
 

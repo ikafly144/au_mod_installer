@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	roundRectSDFCBufSize = 7 * 16 // 112 bytes (7 x float4)
-	ellipseSDFCBufSize   = 6 * 16 // 96 bytes (6 x float4)
-	sdfEdgeSoftnessBase  = float32(0.5)
-	maxBlurRadiusDIP     = float32(50.0)
+	roundRectSDFCBufSize  = 7 * 16 // 112 bytes (7 x float4)
+	ellipseSDFCBufSize    = 6 * 16 // 96 bytes (6 x float4)
+	sdfEdgeSoftnessBase   = float32(0.5)
+	maxBlurRadiusDIP      = float32(50.0)
+	maxBlurKernelRadiusPx = float32(50.0)
 )
 
 // IsShadowVisible reports whether shadow produces visible output.
@@ -310,7 +311,7 @@ func ComputeBlurCopyRectPx(pos fyne.Position, size fyne.Size, scale float32, sur
 
 // BlurStdDevPx converts a Fyne canvas.Blur radius (in DIPs, clamped to [0, 50])
 // to a Direct2D GaussianBlur standard deviation in pixels, matching Fyne GL's
-// exp(-x^2 / (4*r)) kernel.
+// exp(-x^2 / (4*r)) kernel and sampleScale when physical radius exceeds 50px.
 func BlurStdDevPx(radiusDIP, scale float32) float32 {
 	if radiusDIP <= 0 {
 		return 0
@@ -321,5 +322,12 @@ func BlurStdDevPx(radiusDIP, scale float32) float32 {
 	if scale <= 0 {
 		scale = 1.0
 	}
-	return float32(math.Sqrt(2.0 * float64(radiusDIP*scale)))
+	physRadius := radiusDIP * scale
+	kernelRadius := physRadius
+	sampleScale := float32(1.0)
+	if kernelRadius > maxBlurKernelRadiusPx {
+		sampleScale = kernelRadius / maxBlurKernelRadiusPx
+		kernelRadius = maxBlurKernelRadiusPx
+	}
+	return float32(math.Sqrt(2.0*float64(kernelRadius))) * sampleScale
 }

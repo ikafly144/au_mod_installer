@@ -28,6 +28,40 @@ func TestUTF16RoundTrip(t *testing.T) {
 	}
 }
 
+func TestDecodeWMCharUnit(t *testing.T) {
+	// BMP character emits immediately and clears any stale high surrogate.
+	r, pending, emit := DecodeWMCharUnit(0xD83D, 'A')
+	if !emit || r != 'A' || pending != 0 {
+		t.Fatalf("BMP after stale high: got (%q, 0x%X, %v), want ('A', 0, true)", r, pending, emit)
+	}
+
+	// Valid surrogate pair emits grinning face emoji once.
+	r, pending, emit = DecodeWMCharUnit(0, 0xD83D)
+	if emit || pending != 0xD83D {
+		t.Fatalf("high surrogate: got (%q, 0x%X, %v), want (0, 0xD83D, false)", r, pending, emit)
+	}
+	r, pending, emit = DecodeWMCharUnit(pending, 0xDE00)
+	if !emit || r != '😀' || pending != 0 {
+		t.Fatalf("low surrogate pair: got (%q, 0x%X, %v), want ('😀', 0, true)", r, pending, emit)
+	}
+
+	// Lone low surrogate is dropped.
+	r, pending, emit = DecodeWMCharUnit(0, 0xDE00)
+	if emit || r != 0 || pending != 0 {
+		t.Fatalf("lone low surrogate: got (%q, 0x%X, %v), want (0, 0, false)", r, pending, emit)
+	}
+
+	// Consecutive high surrogates keep the latest one.
+	_, pending, emit = DecodeWMCharUnit(0xD800, 0xD83D)
+	if emit || pending != 0xD83D {
+		t.Fatalf("consecutive high: got (0x%X, %v), want (0xD83D, false)", pending, emit)
+	}
+	r, pending, emit = DecodeWMCharUnit(pending, 0xDE00)
+	if !emit || r != '😀' || pending != 0 {
+		t.Fatalf("pair after replaced high: got (%q, 0x%X, %v), want ('😀', 0, true)", r, pending, emit)
+	}
+}
+
 func TestRuneAndUTF16Offsets(t *testing.T) {
 	tests := []struct {
 		name     string

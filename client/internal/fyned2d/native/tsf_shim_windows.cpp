@@ -1006,6 +1006,7 @@ private:
         if (buf.equals(committedBuf)) {
             if (compEnded) {
                 f2dTSFOnCancel(goHandle);
+                f2dTSFOnSelection(goHandle, static_cast<int32_t>(selStart), static_cast<int32_t>(selEnd));
             } else if (selChanged) {
                 f2dTSFOnSelection(goHandle, static_cast<int32_t>(selStart), static_cast<int32_t>(selEnd));
             }

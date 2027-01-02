@@ -52,6 +52,7 @@ const (
 	wmClose           = 0x0010
 	wmQuit            = 0x0012
 	wmEraseBkgnd      = 0x0014
+	wmCancelMode      = 0x001F
 	wmGetMinMaxInfo   = 0x0024
 	wmSetCursor       = 0x0020
 	wmSetIcon         = 0x0080
@@ -75,10 +76,13 @@ const (
 	wmLButtonDblClk   = 0x0203
 	wmRButtonDown     = 0x0204
 	wmRButtonUp       = 0x0205
+	wmRButtonDblClk   = 0x0206
 	wmMButtonDown     = 0x0207
 	wmMButtonUp       = 0x0208
+	wmMButtonDblClk   = 0x0209
 	wmMouseWheel      = 0x020A
 	wmMouseHWheel     = 0x020E
+	wmCaptureChanged  = 0x0215
 	wmDropFiles       = 0x0233
 	wmIMESetContext   = 0x0281
 	wmNCMouseLeave    = 0x02A2
@@ -119,8 +123,16 @@ const (
 
 	gwlStyle = ^uintptr(15) // -16 (GWL_STYLE)
 
+	iconSmall      = 0
+	iconBig        = 1
+	lrDefaultColor = 0
+
 	smCxScreen = 0
 	smCyScreen = 1
+	smCxIcon   = 11
+	smCyIcon   = 12
+	smCxSmIcon = 49
+	smCySmIcon = 50
 
 	monitorDefaultToNearest = 0x00000002
 
@@ -235,6 +247,9 @@ var (
 	procDispatchMessageW              = user32.NewProc("DispatchMessageW")
 	procPostQuitMessage               = user32.NewProc("PostQuitMessage")
 	procPostMessageW                  = user32.NewProc("PostMessageW")
+	procSendMessageW                  = user32.NewProc("SendMessageW")
+	procCreateIconFromResourceEx      = user32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon                   = user32.NewProc("DestroyIcon")
 	procLoadCursorW                   = user32.NewProc("LoadCursorW")
 	procSetCursor                     = user32.NewProc("SetCursor")
 	procGetClientRect                 = user32.NewProc("GetClientRect")

@@ -15,5 +15,6 @@ func NewApp() fyne.App {
 // NewAppWithID creates a Fyne application backed by the Win32 + Direct2D/DirectComposition driver
 // with the specified unique ID.
 func NewAppWithID(id string) fyne.App {
-	return app.NewWithDriver(NewDriver(), NewClipboard(), id)
+	drv := NewDriver().(*d2dDriver)
+	return app.NewWithDriver(drv, newDriverClipboard(drv), id)
 }

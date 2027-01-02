@@ -31,6 +31,8 @@ type d2dWindow struct {
 
 	title          string
 	icon           fyne.Resource
+	hIconBig       uintptr
+	hIconSmall     uintptr
 	mainMenu       *fyne.MainMenu
 	master         bool
 	fixedSize      bool
@@ -53,16 +55,17 @@ type d2dWindow struct {
 	currentCursor desktop.Cursor
 	trackingMouse bool
 
-	mouseDownPos    fyne.Position
-	mousePressedObj fyne.CanvasObject
-	mousePressed    desktop.MouseButton
-	dragging        fyne.Draggable
-	dragStarted     bool
-	dragOffset      fyne.Position
-	dragObjStart    fyne.Position
-	lastDragPos     fyne.Position
-	lastMousePos    fyne.Position
-	suppressChar    bool
+	mouseDownPos         fyne.Position
+	mousePressedObj      fyne.CanvasObject
+	mousePressed         desktop.MouseButton
+	dragging             fyne.Draggable
+	dragStarted          bool
+	dragOffset           fyne.Position
+	dragObjStart         fyne.Position
+	lastDragPos          fyne.Position
+	lastMousePos         fyne.Position
+	suppressChar         bool
+	pendingHighSurrogate rune
 
 	tsfDoc          *native.TSFDoc
 	hasWinFocus     bool
@@ -344,6 +347,7 @@ func newD2DWindow(drv *d2dDriver, title string) *d2dWindow {
 
 	logicalSize := fyne.NewSize(float32(w.physW)/w.canvas.scale, float32(w.physH)/w.canvas.scale)
 	w.canvas.Resize(logicalSize)
+	w.applyWindowIcon(nil)
 	return w
 }
 
@@ -600,6 +604,90 @@ func (w *d2dWindow) Icon() fyne.Resource {
 
 func (w *d2dWindow) SetIcon(icon fyne.Resource) {
 	w.icon = icon
+	w.runOnMain(func() {
+		w.applyWindowIcon(icon)
+	})
+}
+
+func (w *d2dWindow) destroyWindowIcons() {
+	if w.hIconBig != 0 {
+		_, _, _ = procDestroyIcon.Call(w.hIconBig)
+		w.hIconBig = 0
+	}
+	if w.hIconSmall != 0 {
+		_, _, _ = procDestroyIcon.Call(w.hIconSmall)
+		w.hIconSmall = 0
+	}
+}
+
+func createHICONFromICO(icoBytes []byte, width, height int32) uintptr {
+	entry, ok := selectICOEntry(icoBytes, int(width), int(height))
+	if !ok || len(entry) == 0 {
+		return 0
+	}
+	hIcon, _, _ := procCreateIconFromResourceEx.Call(
+		uintptr(unsafe.Pointer(&entry[0])),
+		uintptr(len(entry)),
+		1,
+		0x00030000,
+		uintptr(width),
+		uintptr(height),
+		lrDefaultColor,
+	)
+	return hIcon
+}
+
+func (w *d2dWindow) applyWindowIcon(res fyne.Resource) {
+	if w.hwnd == 0 || w.closed {
+		return
+	}
+	if res == nil {
+		if a := fyne.CurrentApp(); a != nil {
+			res = a.Icon()
+		}
+	}
+	if res == nil {
+		_, _, _ = procSendMessageW.Call(w.hwnd, wmSetIcon, iconBig, 0)
+		_, _, _ = procSendMessageW.Call(w.hwnd, wmSetIcon, iconSmall, 0)
+		w.destroyWindowIcons()
+		return
+	}
+	icoBytes, err := EncodeTrayIconICO(res)
+	if err != nil {
+		return
+	}
+	bigW, _, _ := procGetSystemMetrics.Call(smCxIcon)
+	bigH, _, _ := procGetSystemMetrics.Call(smCyIcon)
+	smW, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
+	smH, _, _ := procGetSystemMetrics.Call(smCySmIcon)
+	if bigW == 0 {
+		bigW = 32
+	}
+	if bigH == 0 {
+		bigH = 32
+	}
+	if smW == 0 {
+		smW = 16
+	}
+	if smH == 0 {
+		smH = 16
+	}
+	newBig := createHICONFromICO(icoBytes, int32(bigW), int32(bigH))
+	newSmall := createHICONFromICO(icoBytes, int32(smW), int32(smH))
+	if newBig == 0 && newSmall == 0 {
+		return
+	}
+	oldBig, oldSmall := w.hIconBig, w.hIconSmall
+	w.hIconBig = newBig
+	w.hIconSmall = newSmall
+	_, _, _ = procSendMessageW.Call(w.hwnd, wmSetIcon, iconBig, newBig)
+	_, _, _ = procSendMessageW.Call(w.hwnd, wmSetIcon, iconSmall, newSmall)
+	if oldBig != 0 {
+		_, _, _ = procDestroyIcon.Call(oldBig)
+	}
+	if oldSmall != 0 {
+		_, _, _ = procDestroyIcon.Call(oldSmall)
+	}
 }
 
 func (w *d2dWindow) SetMaster() {
@@ -686,6 +774,7 @@ func (w *d2dWindow) Close() {
 			delete(w.drv.windowsByHWND, hwnd)
 			_, _, _ = procDestroyWindow.Call(hwnd)
 		}
+		w.destroyWindowIcons()
 		w.drv.removeWindow(w)
 
 		if w.onClosed != nil {
@@ -720,7 +809,7 @@ func (w *d2dWindow) Clipboard() fyne.Clipboard {
 	if a := fyne.CurrentApp(); a != nil {
 		return a.Clipboard()
 	}
-	return NewClipboard()
+	return newDriverClipboard(w.drv)
 }
 
 func (w *d2dWindow) RunNative(fn func(context any)) {
@@ -945,12 +1034,40 @@ func (w *d2dWindow) handleMouseDown(pos fyne.Position, btn desktop.MouseButton) 
 	w.syncIMETextFromEntry()
 }
 
+func (w *d2dWindow) cancelMouseCapture() {
+	if w.pressedCaption != TitleBarHitClient {
+		w.pressedCaption = TitleBarHitClient
+		if w.canvas != nil {
+			w.canvas.SetDirty()
+		}
+	}
+	if w.mousePressed == 0 && !w.dragStarted && w.dragging == nil && w.mousePressedObj == nil {
+		return
+	}
+	wasDragging := w.dragStarted && w.dragging != nil
+	dragged := w.dragging
+	w.dragging = nil
+	w.dragStarted = false
+	w.mousePressed = 0
+	w.mousePressedObj = nil
+	if wasDragging {
+		dragged.DragEnd()
+	}
+}
+
 func (w *d2dWindow) handleMouseUp(pos fyne.Position, btn desktop.MouseButton) {
-	_, _, _ = procReleaseCapture.Call()
 	wasDragging := w.dragStarted && w.dragging != nil
 	dragged := w.dragging
 	dragOffset := w.dragOffset
 	pressedObj := w.mousePressedObj
+
+	// Clear press/drag state before ReleaseCapture so synchronous WM_CAPTURECHANGED
+	// cannot emit a duplicate DragEnd notification.
+	w.dragging = nil
+	w.dragStarted = false
+	w.mousePressed = 0
+	w.mousePressedObj = nil
+	_, _, _ = procReleaseCapture.Call()
 
 	co, rel := w.findClickTarget(pos, wasDragging)
 	if dragged != nil {
@@ -975,11 +1092,6 @@ func (w *d2dWindow) handleMouseUp(pos fyne.Position, btn desktop.MouseButton) {
 		})
 	}
 	w.unfocusIfNeeded(pos, co)
-
-	w.dragging = nil
-	w.dragStarted = false
-	w.mousePressed = 0
-	w.mousePressedObj = nil
 
 	if wasDragging {
 		dragged.DragEnd()
@@ -1027,7 +1139,9 @@ func (w *d2dWindow) handleDoubleClick(pos fyne.Position) {
 		return ok
 	}); dblObj != nil {
 		dblObj.(fyne.DoubleTappable).DoubleTapped(&fyne.PointEvent{AbsolutePosition: pos, Position: rel})
+		return
 	}
+	w.handleMouseDown(pos, desktop.MouseButtonPrimary)
 }
 
 func (w *d2dWindow) handleWheel(deltaY, deltaX float32) {
@@ -1232,24 +1346,29 @@ func (w *d2dWindow) clientOriginScreen() (int32, int32) {
 }
 
 func (w *d2dWindow) OnTSFPreedit(replaceStartUTF16, replaceEndUTF16 int, preeditUTF16 []uint16, selStartUTF16, selEndUTF16 int) {
-	if w.imeTarget == nil {
+	target := w.imeTarget
+	if target == nil || w.closed {
 		return
 	}
-	committed, _, _ := w.imeTarget.IMEState()
+	committed, _, _ := target.IMEState()
 	rStart := UTF16OffsetToRune(committed, replaceStartUTF16)
 	rEnd := UTF16OffsetToRune(committed, replaceEndUTF16)
 	preedit := DecodeUTF16(preeditUTF16)
 	pSelStart := UTF16OffsetToRune(preedit, selStartUTF16)
 	pSelEnd := UTF16OffsetToRune(preedit, selEndUTF16)
-	w.imeTarget.SetIMEPreedit(rStart, rEnd, preedit, pSelStart, pSelEnd)
+	target.SetIMEPreedit(rStart, rEnd, preedit, pSelStart, pSelEnd)
+	if w.closed || w.imeTarget != target || w.canvas == nil {
+		return
+	}
 	w.canvas.SetDirty()
 }
 
 func (w *d2dWindow) OnTSFCommit(replaceStartUTF16, replaceEndUTF16 int, insertUTF16 []uint16, _, selEndUTF16 int) {
-	if w.imeTarget == nil {
+	target := w.imeTarget
+	if target == nil || w.closed {
 		return
 	}
-	committed, _, _ := w.imeTarget.IMEState()
+	committed, _, _ := target.IMEState()
 	rStart := UTF16OffsetToRune(committed, replaceStartUTF16)
 	rEnd := UTF16OffsetToRune(committed, replaceEndUTF16)
 	insert := DecodeUTF16(insertUTF16)
@@ -1271,28 +1390,39 @@ func (w *d2dWindow) OnTSFCommit(replaceStartUTF16, replaceEndUTF16 int, insertUT
 	b.WriteString(insert)
 	b.WriteString(string(oldRunes[rEnd:]))
 	cursorRune := UTF16OffsetToRune(b.String(), selEndUTF16)
-	w.imeTarget.CommitIMEText(rStart, rEnd, insert, cursorRune)
-	w.imeLastText, w.imeLastSelStart, w.imeLastSelEnd = w.imeTarget.IMEState()
+	target.CommitIMEText(rStart, rEnd, insert, cursorRune)
+	if w.closed || w.imeTarget != target || w.canvas == nil {
+		return
+	}
+	w.imeLastText, w.imeLastSelStart, w.imeLastSelEnd = target.IMEState()
 	w.canvas.SetDirty()
 }
 
 func (w *d2dWindow) OnTSFCancel() {
-	if w.imeTarget == nil {
+	target := w.imeTarget
+	if target == nil || w.closed {
 		return
 	}
-	w.imeTarget.CancelIMEPreedit()
+	target.CancelIMEPreedit()
+	if w.closed || w.imeTarget != target || w.canvas == nil {
+		return
+	}
 	w.canvas.SetDirty()
 }
 
 func (w *d2dWindow) OnTSFSelection(selStartUTF16, selEndUTF16 int) {
-	if w.imeTarget == nil {
+	target := w.imeTarget
+	if target == nil || w.closed {
 		return
 	}
-	committed, _, _ := w.imeTarget.IMEState()
+	committed, _, _ := target.IMEState()
 	rStart := UTF16OffsetToRune(committed, selStartUTF16)
 	rEnd := UTF16OffsetToRune(committed, selEndUTF16)
-	w.imeTarget.SetIMESelection(rStart, rEnd)
-	_, w.imeLastSelStart, w.imeLastSelEnd = w.imeTarget.IMEState()
+	target.SetIMESelection(rStart, rEnd)
+	if w.closed || w.imeTarget != target || w.canvas == nil {
+		return
+	}
+	_, w.imeLastSelStart, w.imeLastSelEnd = target.IMEState()
 	w.canvas.SetDirty()
 }
 
@@ -1601,6 +1731,7 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 		if w.tsfDoc != nil && w.tsfDoc.IsComposing() {
 			w.tsfDoc.TerminateComposition()
 		}
+		w.pendingHighSurrogate = 0
 		w.hasWinFocus = false
 		w.canvas.FocusLost()
 		w.syncIMEFocus()
@@ -1641,12 +1772,25 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 	case wmRButtonUp:
 		w.handleMouseUp(w.clientPxToDIP(lowWordInt16(lParam), highWordInt16(lParam)), desktop.MouseButtonSecondary)
 		return 0
+	case wmRButtonDblClk:
+		w.handleMouseDown(w.clientPxToDIP(lowWordInt16(lParam), highWordInt16(lParam)), desktop.MouseButtonSecondary)
+		return 0
 	case wmMButtonDown:
 		w.handleMouseDown(w.clientPxToDIP(lowWordInt16(lParam), highWordInt16(lParam)), desktop.MouseButtonTertiary)
 		return 0
 	case wmMButtonUp:
 		w.handleMouseUp(w.clientPxToDIP(lowWordInt16(lParam), highWordInt16(lParam)), desktop.MouseButtonTertiary)
 		return 0
+	case wmMButtonDblClk:
+		w.handleMouseDown(w.clientPxToDIP(lowWordInt16(lParam), highWordInt16(lParam)), desktop.MouseButtonTertiary)
+		return 0
+	case wmCaptureChanged:
+		if lParam != w.hwnd {
+			w.cancelMouseCapture()
+		}
+		return 0
+	case wmCancelMode:
+		w.cancelMouseCapture()
 	case wmMouseWheel:
 		delta := float32(highWordInt16(wParam)) / wheelDelta * wheelStepDP
 		w.handleWheel(delta, 0)
@@ -1666,7 +1810,11 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 	case wmSysKeyUp:
 		w.handleKeyUp(wParam, lParam)
 	case wmChar:
-		w.handleChar(rune(wParam))
+		r, nextHigh, emit := DecodeWMCharUnit(w.pendingHighSurrogate, uint16(wParam))
+		w.pendingHighSurrogate = nextHigh
+		if emit {
+			w.handleChar(r)
+		}
 		return 0
 	case wmDropFiles:
 		w.handleDropFiles(wParam)

@@ -175,6 +175,8 @@ func TestComputeBlurCopyRectPxAndStdDev(t *testing.T) {
 	assertNear(t, "stddev 1.5@1x", BlurStdDevPx(1.5, 1.0), float32(math.Sqrt(3.0)), 1e-4)
 	assertNear(t, "stddev 1.5@2x", BlurStdDevPx(1.5, 2.0), float32(math.Sqrt(6.0)), 1e-4)
 	assertNear(t, "stddev clamp 100@1x", BlurStdDevPx(100, 1.0), float32(math.Sqrt(100.0)), 1e-4)
+	assertNear(t, "stddev 25@2x at 50px cap", BlurStdDevPx(25, 2.0), 10.0, 1e-4)
+	assertNear(t, "stddev 50@2x above 50px cap", BlurStdDevPx(50, 2.0), 20.0, 1e-4)
 }
 
 type stubTranspiler struct{}

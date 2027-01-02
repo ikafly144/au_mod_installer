@@ -46,7 +46,8 @@ type d2dPainter struct {
 	height              int
 	scale               float32
 	clipActive          bool
-	bitmaps             map[fyne.CanvasObject]*cachedBitmap
+	frameErr            error
+	bitmaps             *bitmapCache[fyne.CanvasObject, *cachedBitmap]
 	customShaders       map[string]*cachedCustomShader
 	shaderDrawErrLogged bool
 }
@@ -55,10 +56,18 @@ var _ driverkit.Painter = (*d2dPainter)(nil)
 
 func newD2DPainter(c *d2dCanvas, surf *native.Surface) *d2dPainter {
 	return &d2dPainter{
-		canvas:        c,
-		surf:          surf,
-		scale:         1.0,
-		bitmaps:       make(map[fyne.CanvasObject]*cachedBitmap),
+		canvas: c,
+		surf:   surf,
+		scale:  1.0,
+		bitmaps: newBitmapCache[fyne.CanvasObject, *cachedBitmap](
+			defaultMaxCachedBitmaps,
+			defaultBitmapIdleFrames,
+			func(cb *cachedBitmap) {
+				if cb != nil && cb.bmp != nil {
+					cb.bmp.Close()
+				}
+			},
+		),
 		customShaders: make(map[string]*cachedCustomShader),
 	}
 }
@@ -86,6 +95,8 @@ func (p *d2dPainter) Clear() {
 		return
 	}
 	p.clipActive = false
+	p.frameErr = nil
+	p.bitmaps.BeginFrame()
 	var bg native.Color
 	if p.canvas != nil && p.canvas.win != nil && p.canvas.win.transparentBackdrop {
 		bg = native.Color{R: 0, G: 0, B: 0, A: 0}
@@ -104,7 +115,17 @@ func (p *d2dPainter) FinishFrame(syncInterval uint32) error {
 		p.surf.PopClip()
 		p.clipActive = false
 	}
-	return p.surf.EndDraw(syncInterval)
+	frameErr := p.frameErr
+	p.frameErr = nil
+	endErr := p.surf.EndDraw(syncInterval)
+	p.bitmaps.Sweep()
+	if errors.Is(frameErr, native.ErrDeviceLost) {
+		return frameErr
+	}
+	if endErr != nil {
+		return endErr
+	}
+	return frameErr
 }
 
 func (p *d2dPainter) StartClipping(pos fyne.Position, size fyne.Size) {
@@ -127,17 +148,11 @@ func (p *d2dPainter) StopClipping() {
 }
 
 func (p *d2dPainter) Free(obj fyne.CanvasObject) {
-	if cb, ok := p.bitmaps[obj]; ok {
-		cb.bmp.Close()
-		delete(p.bitmaps, obj)
-	}
+	p.bitmaps.Delete(obj)
 }
 
 func (p *d2dPainter) DestroyAll() {
-	for obj, cb := range p.bitmaps {
-		cb.bmp.Close()
-		delete(p.bitmaps, obj)
-	}
+	p.bitmaps.Clear()
 	for name, cs := range p.customShaders {
 		for k, tx := range cs.textures {
 			if tx != nil && tx.bmp != nil {
@@ -156,6 +171,7 @@ func (p *d2dPainter) SetSurface(surf *native.Surface) {
 	p.DestroyAll()
 	p.surf = surf
 	p.clipActive = false
+	p.frameErr = nil
 }
 
 func (p *d2dPainter) Capture(c fyne.Canvas) image.Image {
@@ -172,7 +188,14 @@ func (p *d2dPainter) Capture(c fyne.Canvas) image.Image {
 			p.surf.PopClip()
 			p.clipActive = false
 		}
+		frameErr := p.frameErr
+		p.frameErr = nil
 		err := p.surf.EndDrawOnly()
+		if errors.Is(frameErr, native.ErrDeviceLost) {
+			err = frameErr
+		} else if err == nil && frameErr != nil {
+			err = frameErr
+		}
 		var img image.Image
 		if err == nil {
 			img, err = p.surf.Capture(uint32(p.width), uint32(p.height))
@@ -180,6 +203,7 @@ func (p *d2dPainter) Capture(c fyne.Canvas) image.Image {
 		if presErr := p.surf.Present(0); err == nil {
 			err = presErr
 		}
+		p.bitmaps.Sweep()
 		if err == nil {
 			return img
 		}
@@ -321,6 +345,9 @@ func (p *d2dPainter) drawRectangle(r *canvas.Rectangle, pos fyne.Position, size 
 	}
 
 	radius := r.CornerRadius
+	if !hasPerCorner || radius <= 0 {
+		radius = tr
+	}
 	if radius > 0 {
 		maxR := driverkit.GetMaximumRadius(fyne.NewSize(w, h))
 		if radius > maxR {
@@ -334,8 +361,11 @@ func (p *d2dPainter) drawCircle(c *canvas.Circle, pos fyne.Position, size fyne.S
 	if size.Width <= 0 || size.Height <= 0 {
 		return
 	}
+	adjPos, adjSize := AspectInsetRect(pos, size, 1.0)
+	if adjSize.Width <= 0 || adjSize.Height <= 0 {
+		return
+	}
 	if IsShadowVisible(c.Shadow) && p.roundRectShader() != nil {
-		adjPos, adjSize := AspectInsetRect(pos, size, 1.0)
 		rad := driverkit.GetMaximumRadius(adjSize)
 		fill := native.ColorFromGo(c.FillColor)
 		stroke := native.ColorFromGo(c.StrokeColor)
@@ -347,7 +377,7 @@ func (p *d2dPainter) drawCircle(c *canvas.Circle, pos fyne.Position, size fyne.S
 			fyne.LogError("fyned2d: DrawShader(circle) failed; falling back to drawOval", err)
 		}
 	}
-	p.drawOval(pos, size, c.FillColor, c.StrokeColor, c.StrokeWidth)
+	p.drawOval(adjPos, adjSize, c.FillColor, c.StrokeColor, c.StrokeWidth)
 }
 
 func (p *d2dPainter) drawEllipse(e *canvas.Ellipse, pos fyne.Position, size fyne.Size) {
@@ -379,7 +409,11 @@ func (p *d2dPainter) drawBlur(b *canvas.Blur, pos fyne.Position, size fyne.Size)
 	stdDevPx := BlurStdDevPx(b.Radius, p.scale)
 	cr := min(driverkit.GetMaximumRadius(size), max(b.CornerRadius, 0))
 	cornerRadiusPx := cr * p.scale
-	_ = p.surf.DrawBackdropBlur(int32(x), int32(y), int32(w), int32(h), stdDevPx, cornerRadiusPx)
+	if err := p.surf.DrawBackdropBlur(int32(x), int32(y), int32(w), int32(h), stdDevPx, cornerRadiusPx); err != nil {
+		if p.frameErr == nil || errors.Is(err, native.ErrDeviceLost) {
+			p.frameErr = err
+		}
+	}
 }
 
 func (p *d2dPainter) drawShader(s *canvas.Shader, pos fyne.Position, size, frame fyne.Size) {
@@ -618,19 +652,20 @@ func (p *d2dPainter) drawImage(img *canvas.Image, pos fyne.Position, size fyne.S
 	pxW := max(int(math.Round(float64(size.Width*p.scale))), 1)
 	pxH := max(int(math.Round(float64(size.Height*p.scale))), 1)
 
-	cb, ok := p.bitmaps[img]
+	cb, ok := p.bitmaps.Get(img)
 	if !ok || cb.w != pxW || cb.h != pxH {
-		p.Free(img)
 		rendered := driverkit.PaintImage(img, p.canvas, pxW, pxH)
 		if rendered == nil {
+			p.bitmaps.Delete(img)
 			return
 		}
 		bmp, err := p.surf.NewBitmap(rendered)
 		if err != nil {
+			p.bitmaps.Delete(img)
 			return
 		}
 		cb = &cachedBitmap{bmp: bmp, w: pxW, h: pxH}
-		p.bitmaps[img] = cb
+		p.bitmaps.Put(img, cb)
 	}
 
 	opacity := float32(1.0 - img.Translucency)
@@ -656,7 +691,10 @@ func (p *d2dPainter) drawImage(img *canvas.Image, pos fyne.Position, size fyne.S
 	var srcX, srcY, srcW, srcH float32
 	switch img.FillMode {
 	case canvas.ImageFillContain:
-		imgAspect := natW / natH
+		imgAspect := img.Aspect()
+		if imgAspect <= 0 {
+			imgAspect = natW / natH
+		}
 		boxAspect := size.Width / size.Height
 		if imgAspect > boxAspect {
 			dstW = size.Width
@@ -722,19 +760,20 @@ func (p *d2dPainter) drawRaster(r *canvas.Raster, pos fyne.Position, size fyne.S
 	pxW := max(int(math.Round(float64(size.Width*p.scale))), 1)
 	pxH := max(int(math.Round(float64(size.Height*p.scale))), 1)
 
-	cb, ok := p.bitmaps[r]
+	cb, ok := p.bitmaps.Get(r)
 	if !ok || cb.w != pxW || cb.h != pxH {
-		p.Free(r)
 		generated := r.Generator(pxW, pxH)
 		if generated == nil {
+			p.bitmaps.Delete(r)
 			return
 		}
 		bmp, err := p.surf.NewBitmap(generated)
 		if err != nil {
+			p.bitmaps.Delete(r)
 			return
 		}
 		cb = &cachedBitmap{bmp: bmp, w: pxW, h: pxH}
-		p.bitmaps[r] = cb
+		p.bitmaps.Put(r, cb)
 	}
 
 	opacity := float32(1.0 - r.Translucency)
@@ -757,19 +796,20 @@ func (p *d2dPainter) drawCachedRaster(obj fyne.CanvasObject, pos fyne.Position, 
 	pxW := max(int(math.Round(float64(size.Width*p.scale))), 1)
 	pxH := max(int(math.Round(float64(size.Height*p.scale))), 1)
 
-	cb, ok := p.bitmaps[obj]
+	cb, ok := p.bitmaps.Get(obj)
 	if !ok || cb.w != pxW || cb.h != pxH {
-		p.Free(obj)
 		rendered := gen(pxW, pxH)
 		if rendered == nil {
+			p.bitmaps.Delete(obj)
 			return
 		}
 		bmp, err := p.surf.NewBitmap(rendered)
 		if err != nil {
+			p.bitmaps.Delete(obj)
 			return
 		}
 		cb = &cachedBitmap{bmp: bmp, w: pxW, h: pxH}
-		p.bitmaps[obj] = cb
+		p.bitmaps.Put(obj, cb)
 	}
 	pad := defaultVectorPad
 	_ = p.surf.DrawBitmap(cb.bmp, pos.X-pad, pos.Y-pad, size.Width+pad*2, size.Height+pad*2, 1.0, native.InterpLinear)

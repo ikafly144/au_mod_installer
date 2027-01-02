@@ -243,6 +243,32 @@ static char *extract_ansi_format_utf8(IDataObject *data_obj, CLIPFORMAT cf, uint
     return result;
 }
 
+static bool has_non_whitespace_utf8(const char *s, uint32_t len) {
+    if (s == nullptr || len == 0) {
+        return false;
+    }
+    uint32_t i = 0;
+    while (i < len) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') {
+            ++i;
+            continue;
+        }
+        if (c == 0xC2 && i + 1 < len && static_cast<unsigned char>(s[i + 1]) == 0xA0) {
+            i += 2;
+            continue;
+        }
+        if (c == 0xE3 && i + 2 < len &&
+            static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(s[i + 2]) == 0x80) {
+            i += 3;
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 static void extract_text_utf8(IDataObject *data_obj, char **out_buf, uint32_t *out_len) {
     *out_buf = nullptr;
     *out_len = 0;
@@ -252,7 +278,7 @@ static void extract_text_utf8(IDataObject *data_obj, char **out_buf, uint32_t *o
 
     uint32_t len = 0;
     char *s = extract_utf16_format_utf8(data_obj, CF_UNICODETEXT, false, &len);
-    if (s != nullptr && len > 0) {
+    if (has_non_whitespace_utf8(s, len)) {
         *out_buf = s;
         *out_len = len;
         return;
@@ -262,7 +288,7 @@ static void extract_text_utf8(IDataObject *data_obj, char **out_buf, uint32_t *o
     UINT cf_url_w = RegisterClipboardFormatW(L"UniformResourceLocatorW");
     if (cf_url_w != 0) {
         s = extract_utf16_format_utf8(data_obj, static_cast<CLIPFORMAT>(cf_url_w), false, &len);
-        if (s != nullptr && len > 0) {
+        if (has_non_whitespace_utf8(s, len)) {
             *out_buf = s;
             *out_len = len;
             return;
@@ -273,7 +299,7 @@ static void extract_text_utf8(IDataObject *data_obj, char **out_buf, uint32_t *o
     UINT cf_moz = RegisterClipboardFormatW(L"text/x-moz-url");
     if (cf_moz != 0) {
         s = extract_utf16_format_utf8(data_obj, static_cast<CLIPFORMAT>(cf_moz), true, &len);
-        if (s != nullptr && len > 0) {
+        if (has_non_whitespace_utf8(s, len)) {
             *out_buf = s;
             *out_len = len;
             return;
@@ -284,7 +310,7 @@ static void extract_text_utf8(IDataObject *data_obj, char **out_buf, uint32_t *o
     UINT cf_url_a = RegisterClipboardFormatW(L"UniformResourceLocator");
     if (cf_url_a != 0) {
         s = extract_ansi_format_utf8(data_obj, static_cast<CLIPFORMAT>(cf_url_a), &len);
-        if (s != nullptr && len > 0) {
+        if (has_non_whitespace_utf8(s, len)) {
             *out_buf = s;
             *out_len = len;
             return;

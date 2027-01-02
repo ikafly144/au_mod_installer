@@ -2,6 +2,7 @@ package fyned2d
 
 import (
 	"bytes"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/png"
@@ -87,5 +88,40 @@ func TestEncodeTrayIconICOInvalidInputs(t *testing.T) {
 				t.Fatalf("expected error for %s input", tc.name)
 			}
 		})
+	}
+}
+
+func TestSelectICOEntry(t *testing.T) {
+	payload16 := []byte("ICON16")
+	payload32 := []byte("ICON32DATA")
+	var buf bytes.Buffer
+	buf.Write([]byte{0, 0, 1, 0, 2, 0})
+
+	off16 := uint32(6 + 2*16)
+	off32 := off16 + uint32(len(payload16))
+
+	writeEntry := func(w, h byte, size, off uint32) {
+		e := make([]byte, 16)
+		e[0] = w
+		e[1] = h
+		binary.LittleEndian.PutUint32(e[8:12], size)
+		binary.LittleEndian.PutUint32(e[12:16], off)
+		buf.Write(e)
+	}
+	writeEntry(16, 16, uint32(len(payload16)), off16)
+	writeEntry(32, 32, uint32(len(payload32)), off32)
+	buf.Write(payload16)
+	buf.Write(payload32)
+
+	got16, ok := selectICOEntry(buf.Bytes(), 16, 16)
+	if !ok || !bytes.Equal(got16, payload16) {
+		t.Fatalf("selectICOEntry(16,16) = (%q, %v), want (%q, true)", got16, ok, payload16)
+	}
+	got32, ok := selectICOEntry(buf.Bytes(), 32, 32)
+	if !ok || !bytes.Equal(got32, payload32) {
+		t.Fatalf("selectICOEntry(32,32) = (%q, %v), want (%q, true)", got32, ok, payload32)
+	}
+	if _, ok := selectICOEntry([]byte{0, 0, 1, 0}, 32, 32); ok {
+		t.Fatal("expected truncated ICO to return ok=false")
 	}
 }

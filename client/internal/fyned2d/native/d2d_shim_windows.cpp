@@ -449,7 +449,22 @@ void f2d_surface_destroy(F2DSurface *surf) {
     if (surf->blurEffect != nullptr) {
         surf->blurEffect->SetInput(0, nullptr);
     }
+    if (surf->blurCompositeIn != nullptr) {
+        surf->blurCompositeIn->SetInput(0, nullptr);
+        surf->blurCompositeIn->SetInput(1, nullptr);
+    }
+    if (surf->blurCompositeOut != nullptr) {
+        surf->blurCompositeOut->SetInput(0, nullptr);
+        surf->blurCompositeOut->SetInput(1, nullptr);
+    }
+    if (surf->blurCompositePlus != nullptr) {
+        surf->blurCompositePlus->SetInput(0, nullptr);
+        surf->blurCompositePlus->SetInput(1, nullptr);
+    }
     f2d_shader_surface_destroy(surf);
+    safe_release(&surf->blurCompositePlus);
+    safe_release(&surf->blurCompositeOut);
+    safe_release(&surf->blurCompositeIn);
     safe_release(&surf->blurEffect);
     safe_release(&surf->blurScratch);
     safe_release(&surf->dcompVisual);
@@ -470,7 +485,7 @@ int32_t f2d_surface_resize(F2DSurface *surf, uint32_t width, uint32_t height, fl
     uint32_t h = clamp_dim(height);
     float d = clamp_dpi(dpi);
 
-    if (w == surf->width && h == surf->height) {
+    if (w == surf->width && h == surf->height && surf->targetBitmap != nullptr) {
         if (d != surf->dpi) {
             surf->dpi = d;
             surf->d2dContext->SetDpi(d, d);
@@ -500,6 +515,7 @@ int32_t f2d_surface_begin_draw(F2DSurface *surf, F2DColor clear_color) {
     }
 
     f2d_shader_surface_begin_frame(surf);
+    surf->clipActive = 0;
     surf->d2dContext->BeginDraw();
     D2D1_MATRIX_3X2_F identity;
     identity._11 = 1.0f;
@@ -573,6 +589,8 @@ void f2d_push_clip(F2DSurface *surf, float x, float y, float w, float h) {
     r.top = y;
     r.right = x + w;
     r.bottom = y + h;
+    surf->clipActive = 1;
+    surf->clipRect = r;
     surf->d2dContext->PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 }
 
@@ -580,6 +598,7 @@ void f2d_pop_clip(F2DSurface *surf) {
     if (surf == nullptr || surf->d2dContext == nullptr) {
         return;
     }
+    surf->clipActive = 0;
     surf->d2dContext->PopAxisAlignedClip();
 }
 

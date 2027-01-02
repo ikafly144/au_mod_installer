@@ -23,6 +23,23 @@ func DecodeUTF16(u16 []uint16) string {
 	return string(utf16.Decode(u16))
 }
 
+// DecodeWMCharUnit processes a single UTF-16 code unit from WM_CHAR, combining
+// high/low surrogate pairs into a single Unicode scalar value.
+func DecodeWMCharUnit(pendingHigh rune, unit uint16) (out rune, nextPendingHigh rune, emit bool) {
+	r := rune(unit)
+	switch {
+	case unit >= 0xD800 && unit <= 0xDBFF:
+		return 0, r, false
+	case unit >= 0xDC00 && unit <= 0xDFFF:
+		if pendingHigh != 0 {
+			return utf16.DecodeRune(pendingHigh, r), 0, true
+		}
+		return 0, 0, false
+	default:
+		return r, 0, true
+	}
+}
+
 // RuneOffsetToUTF16 converts a rune offset in s into a UTF-16 code unit offset.
 // Out-of-range offsets are clamped to [0, len([]rune(s))].
 func RuneOffsetToUTF16(s string, runeOffset int) int {

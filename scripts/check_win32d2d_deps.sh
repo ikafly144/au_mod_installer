@@ -21,7 +21,8 @@ else
     exit 2
 fi
 
-dlls="$("$objdump_bin" -p "$bin_path" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p')"
+objdump_out="$("$objdump_bin" -p "$bin_path")"
+dlls="$(printf '%s\n' "$objdump_out" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p')"
 if [ -z "$dlls" ]; then
     echo "error: no DLL imports found in $bin_path" >&2
     exit 1

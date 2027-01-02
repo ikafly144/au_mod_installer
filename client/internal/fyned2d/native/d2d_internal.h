@@ -53,9 +53,14 @@ struct F2DSurface {
     uint32_t shaderTexCap;
     uint32_t shaderTexUsed;
     ID2D1Effect *blurEffect;
+    ID2D1Effect *blurCompositeIn;
+    ID2D1Effect *blurCompositeOut;
+    ID2D1Effect *blurCompositePlus;
     ID2D1Bitmap1 *blurScratch;
     uint32_t blurScratchW;
     uint32_t blurScratchH;
+    int32_t clipActive;
+    D2D1_RECT_F clipRect;
 };
 
 struct F2DBitmap {
