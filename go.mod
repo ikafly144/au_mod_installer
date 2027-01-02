@@ -10,7 +10,7 @@ require (
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/TheTitanrain/w32 v0.0.0-20200114052255-2654d97dbd3d
 	github.com/danieljoos/wincred v1.2.3
-	github.com/fyne-io/image v0.1.1
+	github.com/fyne-io/image v0.1.2
 	github.com/gin-gonic/gin v1.13.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/go-github/v93 v93.0.0
