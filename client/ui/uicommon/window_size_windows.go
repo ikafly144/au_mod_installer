@@ -44,40 +44,35 @@ func nudgeWindowPosition(w fyne.Window) {
 }
 
 func queryWindowPlacementStateForHWND(hwnd win32.HWND) WindowPlacementState {
-	var st WindowPlacementState
-	st.Maximized = win32.IsZoomed(hwnd) != win32.FALSE
-	st.Minimized = win32.IsIconic(hwnd) != win32.FALSE
+	isZoomed := win32.IsZoomed(hwnd) != win32.FALSE
+	isIconic := win32.IsIconic(hwnd) != win32.FALSE
 
 	wp := win32.WINDOWPLACEMENT{Length: uint32(unsafe.Sizeof(win32.WINDOWPLACEMENT{}))}
-	if ok, winErr := win32.GetWindowPlacement(hwnd, &wp); ok != win32.FALSE {
-		if wp.ShowCmd == win32.SW_SHOWMAXIMIZED {
-			st.Maximized = true
-		}
-		if wp.ShowCmd == win32.SW_SHOWMINIMIZED {
-			st.Minimized = true
-			if wp.Flags&win32.WPF_RESTORETOMAXIMIZED != 0 {
-				st.Maximized = true
-			}
-		}
-	} else {
+	ok, winErr := win32.GetWindowPlacement(hwnd, &wp)
+	if ok == win32.FALSE {
 		slog.Debug("GetWindowPlacement failed", "error", winErr)
 	}
-	return st
+	return resolveWin32PlacementState(
+		isZoomed,
+		isIconic,
+		ok != win32.FALSE,
+		wp.ShowCmd == win32.SW_SHOWMAXIMIZED,
+		wp.ShowCmd == win32.SW_SHOWMINIMIZED,
+		wp.Flags&win32.WPF_RESTORETOMAXIMIZED != 0,
+	)
 }
 
-func queryWindowPlacementState(w fyne.Window) WindowPlacementState {
-	var st WindowPlacementState
+func queryWindowPlacementState(w fyne.Window) (WindowPlacementState, bool) {
 	if w == nil {
-		return st
+		return WindowPlacementState{}, false
 	}
-	st.FullScreen = w.FullScreen()
 	hwndValue, err := nativeHWNDFromFyneWindow(w)
 	if err != nil || hwndValue == 0 {
-		return st
+		return WindowPlacementState{}, false
 	}
-	hwndState := queryWindowPlacementStateForHWND(win32.HWND(hwndValue))
-	hwndState.FullScreen = st.FullScreen
-	return hwndState
+	st := queryWindowPlacementStateForHWND(win32.HWND(hwndValue))
+	st.FullScreen = w.FullScreen()
+	return st, true
 }
 
 func queryMonitorWorkAreaDIP(w fyne.Window) fyne.Size {

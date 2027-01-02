@@ -376,3 +376,84 @@ func TestResolveRestoredMainWindowState(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveWin32PlacementState(t *testing.T) {
+	tests := []struct {
+		name               string
+		isZoomed           bool
+		isIconic           bool
+		hasPlacement       bool
+		placementMaximized bool
+		placementMinimized bool
+		restoreToMaximized bool
+		want               WindowPlacementState
+	}{
+		{
+			name:         "normal visible",
+			hasPlacement: true,
+			want:         WindowPlacementState{},
+		},
+		{
+			name:               "maximized visible",
+			isZoomed:           true,
+			hasPlacement:       true,
+			placementMaximized: true,
+			want:               WindowPlacementState{Maximized: true},
+		},
+		{
+			name:         "maximized hidden (SW_HIDE)",
+			isZoomed:     true,
+			hasPlacement: true,
+			want:         WindowPlacementState{Maximized: true},
+		},
+		{
+			name:               "minimized from normal",
+			isIconic:           true,
+			hasPlacement:       true,
+			placementMinimized: true,
+			want:               WindowPlacementState{Minimized: true},
+		},
+		{
+			name:               "minimized from maximized",
+			isIconic:           true,
+			hasPlacement:       true,
+			placementMinimized: true,
+			restoreToMaximized: true,
+			want:               WindowPlacementState{Maximized: true, Minimized: true},
+		},
+		{
+			name:               "minimized from maximized while hidden (SW_HIDE)",
+			isIconic:           true,
+			hasPlacement:       true,
+			restoreToMaximized: true,
+			want:               WindowPlacementState{Maximized: true, Minimized: true},
+		},
+		{
+			name:         "GetWindowPlacement failure fallback",
+			isZoomed:     true,
+			hasPlacement: false,
+			want:         WindowPlacementState{Maximized: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := resolveWin32PlacementState(
+				tt.isZoomed,
+				tt.isIconic,
+				tt.hasPlacement,
+				tt.placementMaximized,
+				tt.placementMinimized,
+				tt.restoreToMaximized,
+			)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestIsMainWindowNormal_NilAndSaveNoOp(t *testing.T) {
+	assert.False(t, IsMainWindowNormal(nil))
+	assert.NotPanics(t, func() {
+		SaveMainWindowState(nil, fyne.NewSize(1024, 768))
+	})
+}

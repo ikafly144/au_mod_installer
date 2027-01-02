@@ -42,6 +42,7 @@ func setupSystemTray(w fyne.Window, state *uicommon.State, onQuit func()) {
 		w.Close()
 		fyne.CurrentApp().Quit()
 	})
+	quitItem.IsQuit = true
 
 	menu := fyne.NewMenu(lang.LocalizeKey("app.name", "Mod of Us"), showItem, fyne.NewMenuItemSeparator(), quitItem)
 	desk.SetSystemTrayMenu(menu)

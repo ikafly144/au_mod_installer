@@ -2,6 +2,7 @@ package uicommon
 
 import (
 	"image/color"
+	"log/slog"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -257,13 +258,37 @@ func ResolveSavedMainWindowPrefs(
 	return fyne.Size{}, false, false
 }
 
+func resolveWin32PlacementState(
+	isZoomed, isIconic, hasPlacement, placementMaximized, placementMinimized, restoreToMaximized bool,
+) WindowPlacementState {
+	st := WindowPlacementState{
+		Maximized: isZoomed,
+		Minimized: isIconic,
+	}
+	if hasPlacement {
+		if placementMaximized {
+			st.Maximized = true
+		}
+		if placementMinimized {
+			st.Minimized = true
+		}
+		if st.Minimized && restoreToMaximized {
+			st.Maximized = true
+		}
+	}
+	return st
+}
+
 // IsMainWindowNormal reports whether the window is currently in normal
 // (non-maximized, non-minimized, non-fullscreen) state.
 func IsMainWindowNormal(w fyne.Window) bool {
 	if w == nil || w.FullScreen() {
 		return false
 	}
-	st := queryWindowPlacementState(w)
+	st, ok := queryWindowPlacementState(w)
+	if !ok {
+		return false
+	}
 	return !st.Maximized && !st.Minimized && !st.FullScreen
 }
 
@@ -319,7 +344,11 @@ func SaveMainWindowState(w fyne.Window, lastNormalSize fyne.Size) {
 	if w == nil {
 		return
 	}
-	placement := queryWindowPlacementState(w)
+	placement, ok := queryWindowPlacementState(w)
+	if !ok {
+		slog.Debug("Skipping main window state save because native window handle is unavailable")
+		return
+	}
 	placement.FullScreen = placement.FullScreen || w.FullScreen()
 
 	var currentSize fyne.Size

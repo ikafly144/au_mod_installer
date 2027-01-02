@@ -400,34 +400,38 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	if state.Core != nil && state.Core.Voice != nil {
 		state.Core.Voice.InitSubsystem(ctx, state.ProximitySimEnabled)
 	}
+	var closeOnce sync.Once
 	onClosed := func() {
-		state.SetWindowVisible(false)
-		if state.Core != nil && state.Core.Voice != nil {
-			state.Core.Voice.ShutdownSubsystem()
-		}
-		if state.Core != nil && state.Core.Invites != nil {
-			state.Core.Invites.Close()
-		}
-		if friendsSidebar != nil {
-			friendsSidebar.Close()
-		}
-		if topBar != nil {
-			topBar.Close()
-		}
-		state.InvokeCloseIPC()
-		if state.Core != nil && state.Core.DiscordService != nil {
-			state.Core.DiscordService.SetIdleActivityEnabled(false)
-		}
-		if windowInitialized {
-			uicommon.SaveMainWindowState(w, lastNormalWindowSize)
-		}
-		if dropOverlayInst != nil {
-			dropOverlayInst.Hide()
-		}
-		if textDropCleanup != nil {
-			textDropCleanup()
-		}
-		cancel()
+		closeOnce.Do(func() {
+			wasVisible := state.IsWindowVisible()
+			state.SetWindowVisible(false)
+			if windowInitialized && wasVisible {
+				uicommon.SaveMainWindowState(w, lastNormalWindowSize)
+			}
+			if state.Core != nil && state.Core.Voice != nil {
+				state.Core.Voice.ShutdownSubsystem()
+			}
+			if state.Core != nil && state.Core.Invites != nil {
+				state.Core.Invites.Close()
+			}
+			if friendsSidebar != nil {
+				friendsSidebar.Close()
+			}
+			if topBar != nil {
+				topBar.Close()
+			}
+			state.InvokeCloseIPC()
+			if state.Core != nil && state.Core.DiscordService != nil {
+				state.Core.DiscordService.SetIdleActivityEnabled(false)
+			}
+			if dropOverlayInst != nil {
+				dropOverlayInst.Hide()
+			}
+			if textDropCleanup != nil {
+				textDropCleanup()
+			}
+			cancel()
+		})
 	}
 
 	setupSystemTray(w, state, onClosed)

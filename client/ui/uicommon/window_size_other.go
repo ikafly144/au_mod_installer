@@ -6,11 +6,11 @@ import "fyne.io/fyne/v2"
 
 func nudgeWindowPosition(_ fyne.Window) {}
 
-func queryWindowPlacementState(w fyne.Window) WindowPlacementState {
+func queryWindowPlacementState(w fyne.Window) (WindowPlacementState, bool) {
 	if w == nil {
-		return WindowPlacementState{}
+		return WindowPlacementState{}, false
 	}
-	return WindowPlacementState{FullScreen: w.FullScreen()}
+	return WindowPlacementState{FullScreen: w.FullScreen()}, true
 }
 
 func queryMonitorWorkAreaDIP(_ fyne.Window) fyne.Size {
