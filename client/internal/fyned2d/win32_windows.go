@@ -101,47 +101,6 @@ const (
 	timerRenderID = uintptr(1)
 	timerRenderMs = uintptr(16)
 
-	// Virtual key codes
-	vkBack      = 0x08
-	vkTab       = 0x09
-	vkReturn    = 0x0D
-	vkShift     = 0x10
-	vkControl   = 0x11
-	vkMenu      = 0x12 // Alt
-	vkEscape    = 0x1B
-	vkSpace     = 0x20
-	vkPrior     = 0x21 // PageUp
-	vkNext      = 0x22 // PageDown
-	vkEnd       = 0x23
-	vkHome      = 0x24
-	vkLeft      = 0x25
-	vkUp        = 0x26
-	vkRight     = 0x27
-	vkDown      = 0x28
-	vkInsert    = 0x2D
-	vkDelete    = 0x2E
-	vkLWin      = 0x5B
-	vkRWin      = 0x5C
-	vkLShift    = 0xA0
-	vkRShift    = 0xA1
-	vkLControl  = 0xA2
-	vkRControl  = 0xA3
-	vkLMenu     = 0xA4
-	vkRMenu     = 0xA5
-	vkF1        = 0x70
-	vkF12       = 0x7B
-	vkOem1      = 0xBA // ;:
-	vkOemPlus   = 0xBB // =+
-	vkOemComma  = 0xBC // ,<
-	vkOemMinus  = 0xBD // -_
-	vkOemPeriod = 0xBE // .>
-	vkOem2      = 0xBF // /?
-	vkOem3      = 0xC0 // `~
-	vkOem4      = 0xDB // [{
-	vkOem5      = 0xDC // \|
-	vkOem6      = 0xDD // ]}
-	vkOem7      = 0xDE // '"
-
 	wheelDelta  = 120.0
 	wheelStepDP = 40.0
 )

@@ -3,8 +3,8 @@
 package fyned2d
 
 import (
-	"fmt"
 	"math"
+	"slices"
 	"syscall"
 	"unsafe"
 
@@ -49,14 +49,16 @@ type d2dWindow struct {
 	currentCursor desktop.Cursor
 	trackingMouse bool
 
-	mouseDownPos fyne.Position
-	mouseDownObj fyne.CanvasObject
-	mousePressed desktop.MouseButton
-	dragging     fyne.Draggable
-	dragStarted  bool
-	lastDragPos  fyne.Position
-	lastMousePos fyne.Position
-	suppressChar bool
+	mouseDownPos    fyne.Position
+	mousePressedObj fyne.CanvasObject
+	mousePressed    desktop.MouseButton
+	dragging        fyne.Draggable
+	dragStarted     bool
+	dragOffset      fyne.Position
+	dragObjStart    fyne.Position
+	lastDragPos     fyne.Position
+	lastMousePos    fyne.Position
+	suppressChar    bool
 }
 
 var (
@@ -496,6 +498,39 @@ func (w *d2dWindow) currentModifiers() fyne.KeyModifier {
 	return mod
 }
 
+func (w *d2dWindow) findClickTarget(pos fyne.Position, dragStarted bool) (fyne.CanvasObject, fyne.Position) {
+	return w.findAt(pos, func(o fyne.CanvasObject) bool {
+		switch o.(type) {
+		case fyne.Tappable, fyne.SecondaryTappable, fyne.DoubleTappable, fyne.Focusable, desktop.Mouseable:
+			return true
+		case fyne.Draggable:
+			if dragStarted {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (w *d2dWindow) unfocusIfNeeded(pos fyne.Position, co fyne.CanvasObject) {
+	focused := w.canvas.Focused()
+	if focused == nil {
+		return
+	}
+	if wid, ok := co.(fyne.Focusable); !ok || wid != focused {
+		ignore := false
+		if focusedObj, ok := focused.(fyne.CanvasObject); ok {
+			found, _ := w.findAt(pos, func(object fyne.CanvasObject) bool {
+				return object == focusedObj
+			})
+			ignore = found != nil
+		}
+		if !ignore {
+			w.canvas.Unfocus()
+		}
+	}
+}
+
 func (w *d2dWindow) handleMouseMove(pos fyne.Position) {
 	w.lastMousePos = pos
 	if !w.trackingMouse {
@@ -508,26 +543,32 @@ func (w *d2dWindow) handleMouseMove(pos fyne.Position) {
 		w.trackingMouse = true
 	}
 
-	if w.mousePressed == desktop.MouseButtonPrimary && w.mouseDownObj != nil {
+	if w.mousePressed != 0 && w.mousePressed != desktop.MouseButtonSecondary {
 		dx := pos.X - w.mouseDownPos.X
 		dy := pos.Y - w.mouseDownPos.Y
 		if !w.dragStarted && (math.Abs(float64(dx)) >= float64(dragMoveThresholdDIP) || math.Abs(float64(dy)) >= float64(dragMoveThresholdDIP)) {
-			dragObj, _ := w.findAt(w.mouseDownPos, func(o fyne.CanvasObject) bool {
+			dragObj, dragRel := w.findAt(w.mouseDownPos, func(o fyne.CanvasObject) bool {
 				_, ok := o.(fyne.Draggable)
 				return ok
 			})
 			if dragObj != nil {
 				w.dragging = dragObj.(fyne.Draggable)
+				w.dragOffset = w.mouseDownPos.Subtract(dragRel)
+				w.dragObjStart = dragObj.Position()
 				w.dragStarted = true
 				w.lastDragPos = w.mouseDownPos
 			}
 		}
 		if w.dragStarted && w.dragging != nil {
+			objDelta := w.dragObjStart.Subtract(w.dragging.(fyne.CanvasObject).Position())
 			delta := fyne.Delta{DX: pos.X - w.lastDragPos.X, DY: pos.Y - w.lastDragPos.Y}
 			w.lastDragPos = pos
 			ev := &fyne.DragEvent{
-				PointEvent: fyne.PointEvent{AbsolutePosition: pos, Position: pos},
-				Dragged:    delta,
+				PointEvent: fyne.PointEvent{
+					AbsolutePosition: pos,
+					Position:         pos.Subtract(w.dragOffset).Add(objDelta),
+				},
+				Dragged: delta,
 			}
 			w.dragging.Dragged(ev)
 			return
@@ -576,86 +617,91 @@ func (w *d2dWindow) handleMouseDown(pos fyne.Position, btn desktop.MouseButton) 
 	w.mousePressed = btn
 	w.dragStarted = false
 	w.dragging = nil
+	w.mousePressedObj = nil
 
-	obj, rel := w.findAt(pos, func(o fyne.CanvasObject) bool {
-		switch o.(type) {
-		case desktop.Mouseable, fyne.Tappable, fyne.SecondaryTappable, fyne.Focusable, fyne.Draggable:
-			return true
-		}
-		return false
-	})
-	w.mouseDownObj = obj
-
-	if btn == desktop.MouseButtonPrimary {
-		focusObj, _ := w.findAt(pos, func(o fyne.CanvasObject) bool {
-			f, ok := o.(fyne.Focusable)
-			if !ok {
-				return false
-			}
-			if dis, ok := o.(fyne.Disableable); ok && dis.Disabled() {
-				return false
-			}
-			return f != nil
-		})
-		if focusObj != nil {
-			w.canvas.Focus(focusObj.(fyne.Focusable))
-		} else {
-			w.canvas.Unfocus()
-		}
-	}
-
-	if m, ok := obj.(desktop.Mouseable); ok {
+	co, rel := w.findClickTarget(pos, false)
+	if m, ok := co.(desktop.Mouseable); ok {
 		m.MouseDown(&desktop.MouseEvent{
 			PointEvent: fyne.PointEvent{AbsolutePosition: pos, Position: rel},
 			Button:     btn,
 			Modifier:   w.currentModifiers(),
 		})
 	}
+	w.unfocusIfNeeded(pos, co)
+
+	if _, tap := co.(fyne.Tappable); tap {
+		w.mousePressedObj = co
+	} else if _, altTap := co.(fyne.SecondaryTappable); altTap {
+		w.mousePressedObj = co
+	}
 }
 
 func (w *d2dWindow) handleMouseUp(pos fyne.Position, btn desktop.MouseButton) {
 	_, _, _ = procReleaseCapture.Call()
 	wasDragging := w.dragStarted && w.dragging != nil
-	if wasDragging {
-		w.dragging.DragEnd()
-	}
-	w.dragging = nil
-	w.dragStarted = false
-	w.mousePressed = 0
-	w.mouseDownObj = nil
+	dragged := w.dragging
+	dragOffset := w.dragOffset
+	pressedObj := w.mousePressedObj
 
-	obj, rel := w.findAt(pos, func(o fyne.CanvasObject) bool {
-		switch o.(type) {
-		case desktop.Mouseable, fyne.Tappable, fyne.SecondaryTappable:
-			return true
+	co, rel := w.findClickTarget(pos, wasDragging)
+	if dragged != nil {
+		if dm, ok := dragged.(desktop.Mouseable); ok {
+			dm.MouseUp(&desktop.MouseEvent{
+				PointEvent: fyne.PointEvent{AbsolutePosition: pos, Position: pos.Subtract(dragOffset)},
+				Button:     btn,
+				Modifier:   w.currentModifiers(),
+			})
+		} else if m, ok := co.(desktop.Mouseable); ok {
+			m.MouseUp(&desktop.MouseEvent{
+				PointEvent: fyne.PointEvent{AbsolutePosition: pos, Position: rel},
+				Button:     btn,
+				Modifier:   w.currentModifiers(),
+			})
 		}
-		return false
-	})
-	if m, ok := obj.(desktop.Mouseable); ok {
+	} else if m, ok := co.(desktop.Mouseable); ok {
 		m.MouseUp(&desktop.MouseEvent{
 			PointEvent: fyne.PointEvent{AbsolutePosition: pos, Position: rel},
 			Button:     btn,
 			Modifier:   w.currentModifiers(),
 		})
 	}
+	w.unfocusIfNeeded(pos, co)
+
+	w.dragging = nil
+	w.dragStarted = false
+	w.mousePressed = 0
+	w.mousePressedObj = nil
+
 	if wasDragging {
+		dragged.DragEnd()
 		return
 	}
 
+	if co == nil || co != pressedObj {
+		return
+	}
+
+	ev := &fyne.PointEvent{AbsolutePosition: pos, Position: rel}
 	switch btn {
 	case desktop.MouseButtonPrimary:
-		if tapObj, tapRel := w.findAt(pos, func(o fyne.CanvasObject) bool {
-			_, ok := o.(fyne.Tappable)
-			return ok
-		}); tapObj != nil {
-			tapObj.(fyne.Tappable).Tapped(&fyne.PointEvent{AbsolutePosition: pos, Position: tapRel})
+		if tap, ok := co.(fyne.Tappable); ok {
+			tap.Tapped(ev)
 		}
 	case desktop.MouseButtonSecondary:
-		if secObj, secRel := w.findAt(pos, func(o fyne.CanvasObject) bool {
-			_, ok := o.(fyne.SecondaryTappable)
-			return ok
-		}); secObj != nil {
-			secObj.(fyne.SecondaryTappable).TappedSecondary(&fyne.PointEvent{AbsolutePosition: pos, Position: secRel})
+		if sec, ok := co.(fyne.SecondaryTappable); ok {
+			prevOverlay := w.canvas.Overlays().Top()
+			sec.TappedSecondary(ev)
+			if prevOverlay != nil && !slices.Contains(w.canvas.Overlays().List(), prevOverlay) {
+				if secObj, secRel := w.findAt(pos, func(o fyne.CanvasObject) bool {
+					_, ok := o.(fyne.SecondaryTappable)
+					return ok
+				}); secObj != nil {
+					secObj.(fyne.SecondaryTappable).TappedSecondary(&fyne.PointEvent{
+						AbsolutePosition: pos,
+						Position:         secRel,
+					})
+				}
+			}
 		}
 	}
 }
@@ -684,73 +730,97 @@ func (w *d2dWindow) handleWheel(deltaY, deltaX float32) {
 	})
 }
 
-func (w *d2dWindow) handleKeyDown(vk uintptr) {
+func (w *d2dWindow) capturesTab(mod fyne.KeyModifier) bool {
+	if ent, ok := w.canvas.Focused().(fyne.Tabbable); ok && ent.AcceptsTab() {
+		return true
+	}
+	switch mod {
+	case 0:
+		w.canvas.FocusNext()
+	case fyne.KeyModifierShift:
+		w.canvas.FocusPrevious()
+	}
+	return false
+}
+
+func (w *d2dWindow) triggersShortcut(keyName fyne.KeyName, mod fyne.KeyModifier) bool {
+	sc := BuildWin32Shortcut(keyName, mod, w.Clipboard())
+	if sc == nil {
+		return false
+	}
+	if focused, ok := w.canvas.Focused().(fyne.Shortcutable); ok {
+		shouldRun := true
+		type selectableText interface {
+			fyne.Disableable
+			SelectedText() string
+		}
+		if dis, ok := focused.(selectableText); ok && dis.Disabled() {
+			shouldRun = sc.ShortcutName() == "Copy"
+		}
+		if shouldRun {
+			focused.TypedShortcut(sc)
+		}
+		return shouldRun
+	}
+	w.canvas.TypedShortcut(sc)
+	return true
+}
+
+func (w *d2dWindow) handleKeyDown(vk, lParam uintptr) {
+	w.suppressChar = false
 	mod := w.currentModifiers()
 	w.drv.currentKeyModifiers = mod
-	w.suppressChar = false
 
-	keyName := mapVirtualKey(vk)
-	ev := &fyne.KeyEvent{Name: keyName}
+	keyName := MapWin32VirtualKey(vk, lParam)
+	scancode := int((lParam >> 16) & 0xFF)
+	isRepeat := (lParam & (1 << 30)) != 0
+	ev := &fyne.KeyEvent{Name: keyName, Physical: fyne.HardwareKey{ScanCode: scancode}}
 
-	if focused := w.canvas.Focused(); focused != nil {
-		if keyable, ok := focused.(desktop.Keyable); ok && keyName != "" {
-			keyable.KeyDown(ev)
-		}
-	}
-	if fn := w.canvas.OnKeyDown(); fn != nil && keyName != "" {
-		fn(ev)
-	}
-
-	if keyName == fyne.KeyTab {
-		captures := false
-		if ent, ok := w.canvas.Focused().(fyne.Tabbable); ok {
-			captures = ent.AcceptsTab()
-		}
-		if !captures {
-			if mod&fyne.KeyModifierShift != 0 {
-				w.canvas.FocusPrevious()
-			} else {
-				w.canvas.FocusNext()
+	if !isRepeat && keyName != "" {
+		if focused := w.canvas.Focused(); focused != nil {
+			if keyable, ok := focused.(desktop.Keyable); ok {
+				keyable.KeyDown(ev)
 			}
-			w.suppressChar = true
-			return
+		} else if fn := w.canvas.OnKeyDown(); fn != nil {
+			fn(ev)
 		}
 	}
 
-	if mod&fyne.KeyModifierControl != 0 && keyName != "" {
-		if sc := buildShortcut(keyName, mod, w.Clipboard()); sc != nil {
-			w.dispatchShortcut(sc)
-			w.suppressChar = true
-			return
-		}
+	modOtherThanShift := mod & (fyne.KeyModifierControl | fyne.KeyModifierAlt | fyne.KeyModifierSuper)
+	if keyName == fyne.KeyTab && modOtherThanShift == 0 && !w.capturesTab(mod) {
+		w.suppressChar = true
+		return
+	}
+
+	if w.triggersShortcut(keyName, mod) {
+		w.suppressChar = mod&fyne.KeyModifierControl == 0 || mod&fyne.KeyModifierAlt == 0
+		return
 	}
 
 	if keyName == "" {
 		return
 	}
-	if isNonCharKey(keyName) {
-		if focused := w.canvas.Focused(); focused != nil {
-			focused.TypedKey(ev)
-		} else if fn := w.canvas.OnTypedKey(); fn != nil {
-			fn(ev)
-		}
-		w.suppressChar = true
+	if focused := w.canvas.Focused(); focused != nil {
+		focused.TypedKey(ev)
+	} else if fn := w.canvas.OnTypedKey(); fn != nil {
+		fn(ev)
 	}
 }
 
-func (w *d2dWindow) handleKeyUp(vk uintptr) {
+func (w *d2dWindow) handleKeyUp(vk, lParam uintptr) {
+	w.suppressChar = false
 	w.drv.currentKeyModifiers = w.currentModifiers()
-	keyName := mapVirtualKey(vk)
+	keyName := MapWin32VirtualKey(vk, lParam)
 	if keyName == "" {
 		return
 	}
-	ev := &fyne.KeyEvent{Name: keyName}
+	scancode := int((lParam >> 16) & 0xFF)
+	ev := &fyne.KeyEvent{Name: keyName, Physical: fyne.HardwareKey{ScanCode: scancode}}
 	if focused := w.canvas.Focused(); focused != nil {
 		if keyable, ok := focused.(desktop.Keyable); ok {
 			keyable.KeyUp(ev)
 		}
-	}
-	if fn := w.canvas.OnKeyUp(); fn != nil {
+	} else if fn := w.canvas.OnKeyUp(); fn != nil {
 		fn(ev)
 	}
 }
@@ -768,13 +838,6 @@ func (w *d2dWindow) handleChar(r rune) {
 	} else if fn := w.canvas.OnTypedRune(); fn != nil {
 		fn(r)
 	}
-}
-
-func (w *d2dWindow) dispatchShortcut(sc fyne.Shortcut) {
-	if focused, ok := w.canvas.Focused().(fyne.Shortcutable); ok {
-		focused.TypedShortcut(sc)
-	}
-	w.canvas.TypedShortcut(sc)
 }
 
 func (w *d2dWindow) handleDropFiles(hDrop uintptr) {
@@ -929,12 +992,16 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 		delta := float32(highWordInt16(wParam)) / wheelDelta * wheelStepDP
 		w.handleWheel(0, -delta)
 		return 0
-	case wmKeyDown, wmSysKeyDown:
-		w.handleKeyDown(wParam)
+	case wmKeyDown:
+		w.handleKeyDown(wParam, lParam)
 		return 0
-	case wmKeyUp, wmSysKeyUp:
-		w.handleKeyUp(wParam)
+	case wmSysKeyDown:
+		w.handleKeyDown(wParam, lParam)
+	case wmKeyUp:
+		w.handleKeyUp(wParam, lParam)
 		return 0
+	case wmSysKeyUp:
+		w.handleKeyUp(wParam, lParam)
 	case wmChar:
 		w.handleChar(rune(wParam))
 		return 0
@@ -951,116 +1018,4 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 	}
 	ret, _, _ := procDefWindowProcW.Call(w.hwnd, uintptr(message), wParam, lParam)
 	return ret
-}
-
-func mapVirtualKey(vk uintptr) fyne.KeyName {
-	switch vk {
-	case vkBack:
-		return fyne.KeyBackspace
-	case vkTab:
-		return fyne.KeyTab
-	case vkReturn:
-		return fyne.KeyReturn
-	case vkEscape:
-		return fyne.KeyEscape
-	case vkSpace:
-		return fyne.KeySpace
-	case vkPrior:
-		return fyne.KeyPageUp
-	case vkNext:
-		return fyne.KeyPageDown
-	case vkEnd:
-		return fyne.KeyEnd
-	case vkHome:
-		return fyne.KeyHome
-	case vkLeft:
-		return fyne.KeyLeft
-	case vkUp:
-		return fyne.KeyUp
-	case vkRight:
-		return fyne.KeyRight
-	case vkDown:
-		return fyne.KeyDown
-	case vkInsert:
-		return fyne.KeyInsert
-	case vkDelete:
-		return fyne.KeyDelete
-	case vkLShift:
-		return desktop.KeyShiftLeft
-	case vkRShift:
-		return desktop.KeyShiftRight
-	case vkLControl:
-		return desktop.KeyControlLeft
-	case vkRControl:
-		return desktop.KeyControlRight
-	case vkLMenu:
-		return desktop.KeyAltLeft
-	case vkRMenu:
-		return desktop.KeyAltRight
-	case vkLWin:
-		return desktop.KeySuperLeft
-	case vkRWin:
-		return desktop.KeySuperRight
-	case vkOem1:
-		return fyne.KeySemicolon
-	case vkOemPlus:
-		return fyne.KeyEqual
-	case vkOemComma:
-		return fyne.KeyComma
-	case vkOemMinus:
-		return fyne.KeyMinus
-	case vkOemPeriod:
-		return fyne.KeyPeriod
-	case vkOem2:
-		return fyne.KeySlash
-	case vkOem3:
-		return fyne.KeyBackTick
-	case vkOem4:
-		return fyne.KeyLeftBracket
-	case vkOem5:
-		return fyne.KeyBackslash
-	case vkOem6:
-		return fyne.KeyRightBracket
-	case vkOem7:
-		return fyne.KeyApostrophe
-	}
-	if vk >= vkF1 && vk <= vkF12 {
-		return fyne.KeyName(fmt.Sprintf("F%d", vk-vkF1+1))
-	}
-	if vk >= '0' && vk <= '9' {
-		return fyne.KeyName(string(rune(vk)))
-	}
-	if vk >= 'A' && vk <= 'Z' {
-		return fyne.KeyName(string(rune(vk)))
-	}
-	return ""
-}
-
-func isNonCharKey(name fyne.KeyName) bool {
-	switch name {
-	case fyne.KeyBackspace, fyne.KeyTab, fyne.KeyReturn, fyne.KeyEscape,
-		fyne.KeyPageUp, fyne.KeyPageDown, fyne.KeyEnd, fyne.KeyHome,
-		fyne.KeyLeft, fyne.KeyUp, fyne.KeyRight, fyne.KeyDown,
-		fyne.KeyInsert, fyne.KeyDelete,
-		fyne.KeyF1, fyne.KeyF2, fyne.KeyF3, fyne.KeyF4, fyne.KeyF5, fyne.KeyF6,
-		fyne.KeyF7, fyne.KeyF8, fyne.KeyF9, fyne.KeyF10, fyne.KeyF11, fyne.KeyF12:
-		return true
-	}
-	return false
-}
-
-func buildShortcut(key fyne.KeyName, mod fyne.KeyModifier, clip fyne.Clipboard) fyne.Shortcut {
-	if mod == fyne.KeyModifierControl {
-		switch key {
-		case fyne.KeyC:
-			return &fyne.ShortcutCopy{Clipboard: clip}
-		case fyne.KeyV:
-			return &fyne.ShortcutPaste{Clipboard: clip}
-		case fyne.KeyX:
-			return &fyne.ShortcutCut{Clipboard: clip}
-		case fyne.KeyA:
-			return &fyne.ShortcutSelectAll{}
-		}
-	}
-	return &desktop.CustomShortcut{KeyName: key, Modifier: mod}
 }
