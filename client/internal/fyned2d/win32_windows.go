@@ -22,9 +22,10 @@ const (
 
 	cwUseDefault = 0x80000000
 
-	swHide    = 0
-	swShow    = 5
-	swRestore = 9
+	swHide          = 0
+	swShowMaximized = 3
+	swShow          = 5
+	swRestore       = 9
 
 	csHRedraw = 0x0002
 	csVRedraw = 0x0001

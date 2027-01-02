@@ -15,8 +15,6 @@ import (
 
 	"uuid"
 
-	"github.com/zzl/go-win32api/v2/win32"
-
 	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/win32ext"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/sidebar"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/launcher"
@@ -30,7 +28,6 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/driver"
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/widget"
 )
@@ -106,6 +103,8 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 
 	var (
 		initOnce                sync.Once
+		windowInitialized       bool
+		lastNormalWindowSize    fyne.Size
 		textDropCleanup         func()
 		launcherTabInst         *launcher.Launcher
 		dropOverlayInst         *dropOverlay
@@ -338,7 +337,10 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			layoutRoot = container.NewBorder(topBar.Object(), nil, nil, friendsSidebar.Object(), mainContentStack)
 		}
 		w.SetContent(container.New(&resizeAwareStackLayout{
-			onLayout: func(fyne.Size) {
+			onLayout: func(size fyne.Size) {
+				if windowInitialized && size.Width > 0 && size.Height > 0 && uicommon.IsMainWindowNormal(w) {
+					lastNormalWindowSize = size
+				}
 				syncSettingsModalSize()
 			},
 		}, minSizeSpacer, layoutRoot))
@@ -364,7 +366,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	}
 
 	state.ShowWindow = func() {
+		justInitialized := false
 		initOnce.Do(func() {
+			justInitialized = true
 			buildFullUI()
 			w.Show()
 			state.SetWindowVisible(true)
@@ -376,29 +380,20 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			} else {
 				textDropCleanup = cleanup
 			}
-			if uicommon.RestoreMainWindowSize(w) {
-				w.CenterOnScreen()
-			}
+			restoredNormal, _ := uicommon.RestoreMainWindowState(w)
+			lastNormalWindowSize = restoredNormal
+			windowInitialized = true
 		})
 
-		w.Show()
-		state.SetWindowVisible(true)
+		if !justInitialized {
+			w.Show()
+			state.SetWindowVisible(true)
+		}
 		w.RequestFocus()
 		if state.Core != nil && state.Core.DiscordService != nil {
 			state.Core.DiscordService.SetIdleActivityEnabled(true)
 		}
-		if nw, ok := w.(driver.NativeWindow); ok {
-			nw.RunNative(func(context any) {
-				if winCtx, ok := context.(driver.WindowsWindowContext); ok {
-					hwnd := win32.HWND(winCtx.HWND)
-					win32.ShowWindow(hwnd, win32.SW_RESTORE)
-					_, _ = win32.SetWindowPos(hwnd, win32.HWND_TOPMOST, 0, 0, 0, 0, win32.SWP_NOMOVE|win32.SWP_NOSIZE|win32.SWP_SHOWWINDOW)
-					_, _ = win32.SetWindowPos(hwnd, win32.HWND_NOTOPMOST, 0, 0, 0, 0, win32.SWP_NOMOVE|win32.SWP_NOSIZE|win32.SWP_SHOWWINDOW)
-					win32.SetForegroundWindow(hwnd)
-					_, _ = win32.BringWindowToTop(hwnd)
-				}
-			})
-		}
+		uicommon.BringMainWindowToFront(w)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -423,7 +418,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 		if state.Core != nil && state.Core.DiscordService != nil {
 			state.Core.DiscordService.SetIdleActivityEnabled(false)
 		}
-		uicommon.SaveMainWindowSize(w)
+		if windowInitialized {
+			uicommon.SaveMainWindowState(w, lastNormalWindowSize)
+		}
 		if dropOverlayInst != nil {
 			dropOverlayInst.Hide()
 		}
@@ -449,7 +446,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			if dropOverlayInst != nil {
 				dropOverlayInst.Hide()
 			}
-			uicommon.SaveMainWindowSize(w)
+			if windowInitialized {
+				uicommon.SaveMainWindowState(w, lastNormalWindowSize)
+			}
 			w.Hide()
 			state.SetWindowVisible(false)
 			if state.Core != nil && state.Core.DiscordService != nil {

@@ -533,7 +533,9 @@ func (w *d2dWindow) RequestFocus() {
 		if w.hwnd == 0 {
 			return
 		}
-		_, _, _ = procShowWindow.Call(w.hwnd, swRestore)
+		if isWindowIconic(w.hwnd) {
+			_, _, _ = procShowWindow.Call(w.hwnd, swRestore)
+		}
 		_, _, _ = procSetForegroundWindow.Call(w.hwnd)
 		_, _, _ = procBringWindowToTop.Call(w.hwnd)
 	})
@@ -721,7 +723,11 @@ func (w *d2dWindow) Show() {
 		}
 		w.visible = true
 		w.renderFrame(1)
-		_, _, _ = procShowWindow.Call(w.hwnd, swShow)
+		showCmd := uintptr(swShow)
+		if isWindowZoomed(w.hwnd) {
+			showCmd = swShowMaximized
+		}
+		_, _, _ = procShowWindow.Call(w.hwnd, showCmd)
 		w.canvas.SetDirty()
 	})
 }
