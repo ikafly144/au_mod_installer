@@ -28,6 +28,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/discord"
+	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d"
 	"github.com/ikafly144/au_mod_installer/v2/client/platform/autostart"
 	"github.com/ikafly144/au_mod_installer/v2/client/rest"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui"
@@ -127,7 +128,7 @@ func realMain(sharedURI string, sharedArchive string) error {
 		proximitySim bool
 	)
 
-	a := newFyneApp()
+	a := fyned2d.NewApp()
 	a.Settings().SetTheme(uitheme.NewAppTheme(a.Settings().Theme()))
 
 	social := sdk.NewClient()

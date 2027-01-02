@@ -112,47 +112,21 @@ jobs:
         run: |
           go generate ./...
           go test ./... -v -
-  win32d2d:
-    name: win32d2d
-    runs-on: windows-latest
-    steps:
-      - name: Configure Git
-        run: |
-          git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.MUS_LIBS_PAT }}
-          submodules: recursive
-          persist-credentials: false
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        env:
-          cache-name: cache-go-mod-win32d2d
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ env.cache-name }}-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ env.cache-name }}-
-            ${{ runner.os }}-go-
-            ${{ runner.os }}-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: "go.mod"
-      - name: go generate client
-        run: go generate ./client
-      - name: Test fyned2d
-        run: go test -tags win32d2d -v ./client/internal/fyned2d/...
-      - name: golangci-lint win32d2d
-        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
-        with:
-          args: --build-tags win32d2d ./client/internal/fyned2d/... ./client/ui/... ./client
-      - name: go vet win32d2d
-        run: go vet -tags win32d2d ./client/internal/fyned2d/... ./client/ui ./client/ui/topbar ./client
-      - name: Build client-win32d2d.exe
-        run: go build -tags win32d2d -o ./bin/client-win32d2d.exe ./client
-      - name: Verify OS-standard DLL imports
+      - name: Verify no go-gl or glfw dependencies
         shell: bash
-        run: sh ./scripts/check_win32d2d_deps.sh ./bin/client-win32d2d.exe
+        run: |
+          deps="$(go list -deps ./client)"
+          forbidden="$(printf '%s\n' "$deps" | grep -iE '(^|/)github\.com/go-gl/|fyne\.io/fyne/v2/internal/(driver/glfw|painter/gl)' || true)"
+          if [ -n "$forbidden" ]; then
+            echo "FAIL: forbidden go-gl / glfw packages detected in ./client:" >&2
+            printf '%s\n' "$forbidden" >&2
+            exit 1
+          fi
+          echo "OK: no go-gl / glfw / painter/gl packages in ./client dependency graph."
+      - name: go vet client
+        run: go vet ./client/internal/fyned2d/... ./client/ui ./client/ui/topbar ./client
+      - name: Build client.exe
+        run: go build -o ./bin/client.exe ./client
+      - name: Verify client DLL imports
+        shell: bash
+        run: sh ./scripts/check_client_deps.sh ./bin/client.exe

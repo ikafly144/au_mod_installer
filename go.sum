@@ -121,6 +121,8 @@ github.com/ikafly144/fyne/v2 v2.8.6-0.20270102024513-d52b8faaf08a h1:Fu5oXJJv6KT
 github.com/ikafly144/fyne/v2 v2.8.6-0.20270102024513-d52b8faaf08a/go.mod h1:kmfyJRefPv3Eh4673sdOdPFPRTZygrWl/9lHmCWK/Rc=
 github.com/ikafly144/fyne/v2 v2.8.6-0.20270102135725-3e0f3c320a8f h1:VZpsWE0YAev4YA/L7YUcg3zesb76Qu2HpFI9o+AnmWQ=
 github.com/ikafly144/fyne/v2 v2.8.6-0.20270102135725-3e0f3c320a8f/go.mod h1:kmfyJRefPv3Eh4673sdOdPFPRTZygrWl/9lHmCWK/Rc=
+github.com/ikafly144/fyne/v2 v2.8.6-0.20270102184127-248adcb08427 h1:DoCCN39ZXvhRXaIa1r8FcLB/EfILonjnD6zBd+oSybA=
+github.com/ikafly144/fyne/v2 v2.8.6-0.20270102184127-248adcb08427/go.mod h1:kmfyJRefPv3Eh4673sdOdPFPRTZygrWl/9lHmCWK/Rc=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
 github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
 github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=

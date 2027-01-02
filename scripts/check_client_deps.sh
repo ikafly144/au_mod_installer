@@ -31,11 +31,18 @@ fi
 echo "=== Imported DLLs in $bin_path ==="
 printf '%s\n' "$dlls"
 
-forbidden="$(printf '%s\n' "$dlls" | grep -iE '(^|[/\\])(libgcc|libstdc\+\+|libwinpthread)' || true)"
+forbidden="$(printf '%s\n' "$dlls" | grep -iE '(^|[/\\])(libgcc|libstdc\+\+|libwinpthread|opengl32)' || true)"
 if [ -n "$forbidden" ]; then
-    echo "FAIL: forbidden MinGW runtime DLL imports detected:" >&2
+    echo "FAIL: forbidden MinGW or OpenGL DLL imports detected:" >&2
     printf '%s\n' "$forbidden" >&2
     exit 1
 fi
 
-echo "OK: no libgcc / libstdc++ / libwinpthread DLL dependencies detected."
+for req in d2d1.dll dcomp.dll dwrite.dll; do
+    if ! printf '%s\n' "$dlls" | grep -iqE "(^|[/\\\\])${req}$"; then
+        echo "FAIL: required Win32/D2D DLL import missing: $req" >&2
+        exit 1
+    fi
+done
+
+echo "OK: OS-standard D2D/DComp/DWrite DLLs present; no MinGW runtime or OPENGL32.dll dependencies detected."
