@@ -2,7 +2,8 @@ package main
 
 import (
 	"bytes"
-	"encoding/csv"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"flag"
@@ -10,8 +11,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+)
+
+const (
+	goLicensesVersion = "v1.6.0"
+	fingerprintSchema = "v1"
+	reportTemplate    = "{{ range . }}{{ .Name }}\t{{ .LicenseURL }}\t{{ .LicenseName }}\t{{ .LicensePath }}\n{{ end }}"
 )
 
 type ThirdPartyLicense struct {
@@ -32,6 +40,13 @@ type LicensesDocument struct {
 	ThirdParty []ThirdPartyLicense `json:"third_party"`
 }
 
+type reportEntry struct {
+	Name        string
+	LicenseURL  string
+	LicenseName string
+	LicensePath string
+}
+
 func main() {
 	target := flag.String("target", "", "Go package/module path to analyze")
 	output := flag.String("output", "", "Output JSON path")
@@ -48,11 +63,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := ensureGoLicenses(); err != nil {
-		fmt.Fprintln(os.Stderr, "failed to ensure go-licenses:", err)
-		os.Exit(1)
-	}
-
 	modulePath, err := currentModulePath()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "failed to resolve current module path:", err)
@@ -64,6 +74,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	projectLicenseTextBytes, err := os.ReadFile(filepath.Join(moduleDir, "LICENSE"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "failed to read project LICENSE:", err)
+		os.Exit(1)
+	}
+
 	env := []string{
 		fmt.Sprintf("GOOS=%s", *goos),
 	}
@@ -71,61 +87,104 @@ func main() {
 		env = append(env, "CGO_ENABLED=1")
 	}
 
-	reportOutput, err := runCmd(env, "go-licenses", "report", *target)
+	// Only run go list before generating when output already exists, because
+	// callers may //go:embed the output file (e.g. licenses.json).
+	var currentHash string
+	fpPath := fingerprintPath(*output)
+	if fileNonEmpty(*output) && fileNonEmpty(fpPath) {
+		savedHashBytes, readErr := os.ReadFile(fpPath)
+		if readErr == nil {
+			hash, fpErr := computeFingerprint(env, *target, *goos, *cgoEnabled, projectLicenseTextBytes)
+			if fpErr != nil {
+				fmt.Fprintln(os.Stderr, "warning: failed to compute input fingerprint:", fpErr)
+			} else {
+				currentHash = hash
+				if shouldSkipGeneration(*output, fpPath, currentHash, string(savedHashBytes)) {
+					fmt.Fprintln(os.Stderr, "licenses.json is up to date, skipping go-licenses")
+					return
+				}
+			}
+		}
+	}
+
+	goLicensesBin, err := ensureGoLicenses()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "failed to generate go-licenses report:", err)
+		fmt.Fprintln(os.Stderr, "failed to ensure go-licenses:", err)
 		os.Exit(1)
 	}
 
-	reportRows, err := parseReportCSV(reportOutput)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "failed to parse go-licenses report:", err)
-		os.Exit(1)
-	}
-
-	tempRoot, err := os.MkdirTemp("", "go-licenses-save-*")
+	tempRoot, err := os.MkdirTemp("", "go-licenses-*")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "failed to create temp directory:", err)
 		os.Exit(1)
 	}
 	defer os.RemoveAll(tempRoot)
 
-	savePath := filepath.Join(tempRoot, "licenses")
-	if _, err := runCmd(env, "go-licenses", "save", *target, "--save_path", savePath); err != nil {
-		fmt.Fprintln(os.Stderr, "failed to collect license texts:", err)
+	tplPath := filepath.Join(tempRoot, "report.tmpl")
+	if err := os.WriteFile(tplPath, []byte(reportTemplate), 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, "failed to write report template:", err)
 		os.Exit(1)
 	}
 
-	licenses := make([]ThirdPartyLicense, 0, len(reportRows))
-	for _, row := range reportRows {
-		if len(row) < 3 {
+	reportOutput, err := runCmd(env, goLicensesBin, "report", *target, "--template", tplPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "failed to generate go-licenses report:", err)
+		os.Exit(1)
+	}
+
+	entries, err := parseTemplateReport(reportOutput)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "failed to parse go-licenses report:", err)
+		os.Exit(1)
+	}
+
+	var savePath string
+	ensureSaved := func() (string, error) {
+		if savePath != "" {
+			return savePath, nil
+		}
+		savePath = filepath.Join(tempRoot, "licenses")
+		if _, err := runCmd(env, goLicensesBin, "save", *target, "--save_path", savePath); err != nil {
+			return "", err
+		}
+		return savePath, nil
+	}
+
+	licenses := make([]ThirdPartyLicense, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Name == "" || entry.LicenseURL == "" || entry.LicenseName == "" {
 			continue
 		}
-		name := strings.TrimSpace(row[0])
-		licenseURL := strings.TrimSpace(strings.ReplaceAll(row[1], "\\", "/"))
-		licenseName := strings.TrimSpace(row[2])
-		if name == "" || licenseURL == "" || licenseName == "" {
-			continue
-		}
-		if name == modulePath || strings.HasPrefix(name, modulePath+"/") {
+		if entry.Name == modulePath || strings.HasPrefix(entry.Name, modulePath+"/") {
 			continue
 		}
 
-		licensePath, err := findLicenseFile(savePath, name)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to find license file for %s: %v\n", name, err)
-			os.Exit(1)
+		var licenseText []byte
+		if entry.LicensePath != "" {
+			licenseText, err = os.ReadFile(entry.LicensePath)
 		}
-		licenseText, err := os.ReadFile(licensePath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to read license text for %s: %v\n", name, err)
-			os.Exit(1)
+		if entry.LicensePath == "" || err != nil {
+			fallbackDir, saveErr := ensureSaved()
+			if saveErr != nil {
+				fmt.Fprintln(os.Stderr, "failed to collect license texts:", saveErr)
+				os.Exit(1)
+			}
+			licensePath, findErr := findLicenseFile(fallbackDir, entry.Name)
+			if findErr != nil {
+				fmt.Fprintf(os.Stderr, "failed to find license file for %s: %v\n", entry.Name, findErr)
+				os.Exit(1)
+			}
+			licenseText, err = os.ReadFile(licensePath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "failed to read license text for %s: %v\n", entry.Name, err)
+				os.Exit(1)
+			}
 		}
 
 		licenses = append(licenses, ThirdPartyLicense{
-			Name:        name,
-			LicenseName: licenseName,
-			LicenseURL:  licenseURL,
+			Name:        entry.Name,
+			LicenseName: entry.LicenseName,
+			LicenseURL:  entry.LicenseURL,
 			LicenseText: strings.TrimSpace(string(licenseText)),
 		})
 	}
@@ -134,11 +193,6 @@ func main() {
 		return licenses[i].Name < licenses[j].Name
 	})
 
-	projectLicenseTextBytes, err := os.ReadFile(filepath.Join(moduleDir, "LICENSE"))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "failed to read project LICENSE:", err)
-		os.Exit(1)
-	}
 	document := LicensesDocument{
 		Project: ProjectLicense{
 			LicenseURL:  "https://github.com/ikafly144/au_mod_installer/blob/master/LICENSE",
@@ -163,12 +217,105 @@ func main() {
 		fmt.Fprintln(os.Stderr, "failed to write output file:", err)
 		os.Exit(1)
 	}
+
+	if currentHash == "" {
+		hash, fpErr := computeFingerprint(env, *target, *goos, *cgoEnabled, projectLicenseTextBytes)
+		if fpErr != nil {
+			fmt.Fprintln(os.Stderr, "warning: failed to compute input fingerprint after generation:", fpErr)
+			return
+		}
+		currentHash = hash
+	}
+	if err := os.WriteFile(fpPath, []byte(currentHash+"\n"), 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: failed to write fingerprint file:", err)
+	}
 }
 
-func parseReportCSV(content string) ([][]string, error) {
-	reader := csv.NewReader(strings.NewReader(content))
-	reader.FieldsPerRecord = -1
-	return reader.ReadAll()
+func fingerprintPath(output string) string {
+	return output + ".sha256"
+}
+
+func fileNonEmpty(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+func shouldSkipGeneration(outputPath, fpPath, currentHash, savedHash string) bool {
+	if currentHash == "" || strings.TrimSpace(savedHash) == "" {
+		return false
+	}
+	if !fileNonEmpty(outputPath) || !fileNonEmpty(fpPath) {
+		return false
+	}
+	return strings.TrimSpace(savedHash) == strings.TrimSpace(currentHash)
+}
+
+func buildFingerprint(target, goos string, cgoEnabled bool, modules []string, projectLicenseBytes []byte) string {
+	seen := make(map[string]struct{}, len(modules))
+	unique := make([]string, 0, len(modules))
+	for _, m := range modules {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		if _, ok := seen[m]; ok {
+			continue
+		}
+		seen[m] = struct{}{}
+		unique = append(unique, m)
+	}
+	sort.Strings(unique)
+
+	h := sha256.New()
+	writeField := func(s string) {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	writeField(fingerprintSchema)
+	writeField(goLicensesVersion)
+	writeField(target)
+	writeField(goos)
+	writeField(fmt.Sprintf("%t", cgoEnabled))
+	writeField(strings.Join(unique, "\n"))
+	h.Write(projectLicenseBytes)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func computeFingerprint(env []string, target, goos string, cgoEnabled bool, projectLicenseBytes []byte) (string, error) {
+	out, err := runCmd(
+		env,
+		"go",
+		"list",
+		"-deps",
+		"-f",
+		"{{with .Module}}{{.Path}}@{{.Version}}{{with .Replace}}=>{{.Path}}@{{.Version}}{{end}}{{end}}",
+		target,
+	)
+	if err != nil {
+		return "", err
+	}
+	return buildFingerprint(target, goos, cgoEnabled, strings.Split(out, "\n"), projectLicenseBytes), nil
+}
+
+func parseTemplateReport(content string) ([]reportEntry, error) {
+	var entries []reportEntry
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) < 4 {
+			return nil, fmt.Errorf("unexpected report line (expected 4 tab-separated fields, got %d): %q", len(fields), line)
+		}
+		entries = append(entries, reportEntry{
+			Name:        strings.TrimSpace(fields[0]),
+			LicenseURL:  strings.TrimSpace(strings.ReplaceAll(fields[1], "\\", "/")),
+			LicenseName: strings.TrimSpace(fields[2]),
+			LicensePath: strings.TrimSpace(fields[3]),
+		})
+	}
+	return entries, nil
 }
 
 func runCmd(env []string, name string, args ...string) (string, error) {
@@ -212,20 +359,49 @@ func currentModuleDir() (string, error) {
 	return moduleDir, nil
 }
 
-func ensureGoLicenses() error {
-	if _, err := exec.LookPath("go-licenses"); err == nil {
-		return nil
+func goLicensesBinName() string {
+	if runtime.GOOS == "windows" {
+		return "go-licenses.exe"
+	}
+	return "go-licenses"
+}
+
+func resolveGoLicensesBin() (string, error) {
+	if bin, err := exec.LookPath("go-licenses"); err == nil {
+		return bin, nil
+	}
+	gopathOut, err := runCmd(nil, "go", "env", "GOPATH")
+	if err == nil {
+		gopath := strings.TrimSpace(gopathOut)
+		if gopath != "" {
+			candidate := filepath.Join(gopath, "bin", goLicensesBinName())
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				return candidate, nil
+			}
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
+func ensureGoLicenses() (string, error) {
+	if bin, err := resolveGoLicensesBin(); err == nil {
+		return bin, nil
 	}
 
-	fmt.Fprintln(os.Stderr, "go-licenses not found, installing...")
-	cmd := exec.Command("go", "install", "github.com/google/go-licenses@latest")
+	fmt.Fprintf(os.Stderr, "go-licenses not found, installing %s...\n", goLicensesVersion)
+	cmd := exec.Command("go", "install", "github.com/google/go-licenses@"+goLicensesVersion)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to install go-licenses: %w", err)
+		return "", fmt.Errorf("failed to install go-licenses: %w", err)
 	}
 	fmt.Fprintln(os.Stderr, "go-licenses installed successfully")
-	return nil
+
+	bin, err := resolveGoLicensesBin()
+	if err != nil {
+		return "", fmt.Errorf("go-licenses installed but not found: %w", err)
+	}
+	return bin, nil
 }
 
 func findLicenseFile(baseDir string, packageName string) (string, error) {

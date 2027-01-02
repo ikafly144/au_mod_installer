@@ -6,8 +6,15 @@ on:
   push:
     branches:
       - "**"
+      - "!renovate/**"
+      - "!dependabot/**"
     tags:
       - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 permissions:
   contents: write
@@ -17,10 +24,11 @@ permissions:
   attestations: write
 
 env:
-  cache-name: cache-go-mod
+  GO_LICENSES_VERSION: "v1.6.0"
 
 jobs:
-  setup:
+  build:
+    name: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'snapshot' }}
     runs-on: windows-latest
     steps:
       - name: Configure Git
@@ -42,114 +50,130 @@ jobs:
           if ($krispDlls.Count -ne 1) { throw "expected exactly one discord_krisp.dll in mus-libs, found $($krispDlls.Count)" }
           $kefFiles = @(Get-ChildItem -Path mus-libs -File -Filter "*.kef")
           if ($kefFiles.Count -eq 0) { throw "no Krisp .kef model files found in mus-libs" }
+      - name: Verify pre-installed MinGW64
+        shell: pwsh
+        run: |
+          $gccPath = (Get-Command gcc -ErrorAction Stop).Source
+          $gxxPath = (Get-Command g++ -ErrorAction Stop).Source
+          Write-Host "Using gcc: $gccPath"
+          Write-Host "Using g++: $gxxPath"
+          gcc --version
+          g++ --version
       - name: Set up .NET
+        id: setup-dotnet
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "11.0.101"
+      - name: Resolve cache metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $lobbySha = (git rev-parse HEAD:lobby-utils).Trim()
+          $dotnetVer = (dotnet --version).Trim()
+          "lobby_utils_sha=$lobbySha" >> $env:GITHUB_OUTPUT
+          "dotnet_version=$dotnetVer" >> $env:GITHUB_OUTPUT
+      - name: Cache bundled LobbyUtils.dll
+        id: cache-lobbyutils-dll
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: client/bundled/lobbyutils/LobbyUtils.dll
+          key: ${{ runner.os }}-bundled-lobbyutils-${{ steps.meta.outputs.dotnet_version }}-${{ steps.meta.outputs.lobby_utils_sha }}-${{ hashFiles('scripts/build_lobby_utils.ps1') }}
+      - name: Cache bundled ProfileIsolationPatcher.dll
+        id: cache-profileisolation-dll
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: client/bundled/profileisolation/ProfileIsolationPatcher.dll
+          key: ${{ runner.os }}-bundled-profileisolation-${{ steps.meta.outputs.dotnet_version }}-${{ hashFiles('patchers/profile-isolation/**', 'scripts/build_profile_isolation.ps1') }}
       - name: Cache lobby-utils NuGet and interop libs
+        if: steps.cache-lobbyutils-dll.outputs.cache-hit != 'true' || steps.cache-profileisolation-dll.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~\.nuget\packages
             ${{ runner.temp }}\lobby-utils-libs
-          key: ${{ runner.os }}-lobby-utils-libs-${{ hashFiles('lobby-utils/LobbyUtils.csproj', 'lobby-utils/NuGet.Config') }}
+          key: ${{ runner.os }}-lobby-utils-libs-${{ hashFiles('lobby-utils/LobbyUtils.csproj', 'lobby-utils/NuGet.Config', 'patchers/profile-isolation/ProfileIsolationPatcher.csproj') }}
           restore-keys: |
             ${{ runner.os }}-lobby-utils-libs-
       - name: Build bundled LobbyUtils.dll
+        if: steps.cache-lobbyutils-dll.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           pwsh -NoProfile -File scripts/build_lobby_utils.ps1 -LibsDir "${{ runner.temp }}\lobby-utils-libs"
-          if (-not (Test-Path "client\bundled\lobbyutils\LobbyUtils.dll")) {
-            throw "Bundled LobbyUtils.dll was not generated"
-          }
       - name: Build bundled ProfileIsolationPatcher.dll
+        if: steps.cache-profileisolation-dll.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           pwsh -NoProfile -File scripts/build_profile_isolation.ps1
-          if (-not (Test-Path "client\bundled\profileisolation\ProfileIsolationPatcher.dll")) {
-            throw "Bundled ProfileIsolationPatcher.dll was not generated"
+      - name: Verify bundled DLLs
+        shell: pwsh
+        run: |
+          foreach ($dll in @(
+            "client\bundled\lobbyutils\LobbyUtils.dll",
+            "client\bundled\profileisolation\ProfileIsolationPatcher.dll"
+          )) {
+            if (-not (Test-Path $dll)) { throw "Missing bundled DLL: $dll" }
+            if ((Get-Item $dll).Length -le 0) { throw "Empty bundled DLL: $dll" }
           }
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: "go.mod"
-          cache: false
-      - name: Generate assets
-        run: go generate ./client
-      - name: Upload prepared source
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: prepared-source-${{ github.sha }}
-          path: |
-            .
-            !**/.git/**
-            !lobby-utils/bin/**
-            !lobby-utils/obj/**
-            !lobby-utils/.amongus-libs/**
-            !patchers/**/bin/**
-            !patchers/**/obj/**
-          if-no-files-found: error
-
-  snapshot:
-    needs: setup
-    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: windows-latest
-    steps:
-      - name: Configure Git
-        run: |
-          git config --global core.autocrlf false
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.MUS_LIBS_PAT }}
-          submodules: recursive
-          persist-credentials: false
-      - name: Download prepared source
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: prepared-source-${{ github.sha }}
-          path: .
-      - name: Normalize prepared source
-        run: |
-          $artifactRoot = "prepared-source-$env:GITHUB_SHA"
-          if (Test-Path $artifactRoot) {
-            Get-ChildItem -Force $artifactRoot | Move-Item -Destination . -Force
-            Remove-Item $artifactRoot -Recurse -Force
-          }
-      - name: Set up MinGW
-        uses: egor-tensin/setup-mingw@41b837e47d7f85214629d255b9c4bc3fcbe9fd63 # v3.0
-        with:
-          platform: x64
-      - name: Set up .NET
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: "11.0.101"
-      - name: Install WiX v7
-        run: |
-          dotnet tool install --global wix --version 7.*
-          echo "$env:USERPROFILE\\.dotnet\\tools" >> $env:GITHUB_PATH
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: "go.mod"
-          cache: false
-      - name: Cache Go modules and build cache
-        id: restore-cache
+      - name: Cache WiX v7 tools and extensions
+        id: cache-wix
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~\AppData\Local\go-build
-            ~\go\pkg\mod
-          key: ${{ runner.os }}-go-crossbuild-windows-amd64-${{ hashFiles('**/go.sum') }}-${{ hashFiles('**/*.go') }}
+            ~\.dotnet\tools
+            ~\.wix
+          key: ${{ runner.os }}-wix-v7-${{ steps.meta.outputs.dotnet_version }}-v1
+      - name: Add .NET tools to PATH
+        shell: pwsh
+        run: |
+          $toolsDir = Join-Path $env:USERPROFILE ".dotnet\tools"
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          echo $toolsDir >> $env:GITHUB_PATH
+      - name: Install WiX v7 and extensions
+        if: steps.cache-wix.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 7.*
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install WiX v7" }
+          $wixExe = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+          & $wixExe eula accept wix7
+          if ($LASTEXITCODE -ne 0) { throw "Failed to accept WiX v7 EULA" }
+          & $wixExe extension add -g WixToolset.UI.wixext
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install WixToolset.UI.wixext" }
+          & $wixExe extension add -g WixToolset.Util.wixext
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install WixToolset.Util.wixext" }
+      - name: Set up Go
+        id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Add GOPATH/bin to PATH
+        shell: pwsh
+        run: |
+          $goBin = Join-Path (go env GOPATH).Trim() "bin"
+          New-Item -ItemType Directory -Force -Path $goBin | Out-Null
+          echo $goBin >> $env:GITHUB_PATH
+      - name: Cache go-licenses binary
+        id: cache-go-licenses
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\go\bin\go-licenses.exe
+          key: ${{ runner.os }}-go-licenses-${{ env.GO_LICENSES_VERSION }}-go-${{ steps.setup-go.outputs.go-version }}
+      - name: Install go-licenses
+        if: steps.cache-go-licenses.outputs.cache-hit != 'true'
+        run: go install github.com/google/go-licenses@${{ env.GO_LICENSES_VERSION }}
+      - name: Cache generated client licenses.json
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            client/ui/tab/settings/licenses.json
+            client/ui/tab/settings/licenses.json.sha256
+          key: ${{ runner.os }}-client-licenses-v1-${{ hashFiles('go.mod', 'go.sum', 'LICENSE', 'cmd/gen_licenses/**') }}
           restore-keys: |
-            ${{ runner.os }}-go-crossbuild-windows-amd64-${{ hashFiles('**/go.sum') }}-
-            ${{ runner.os }}-go-crossbuild-windows-amd64-
-            ${{ runner.os }}-go-${{ env.cache-name }}-${{ hashFiles('**/go.sum') }}
-            ${{ runner.os }}-go-${{ env.cache-name }}-
-            ${{ runner.os }}-go-
-            ${{ runner.os }}-
+            ${{ runner.os }}-client-licenses-v1-
       - name: Run GoReleaser snapshot
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           # either 'goreleaser' (default) or 'goreleaser-pro'
@@ -159,89 +183,8 @@ jobs:
           args: release --snapshot --clean --verbose
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Upload snapshot artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: snapshot-${{ github.sha }}
-          path: dist
-          if-no-files-found: error
-          retention-days: 14
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: snapshot-installer
-          archive: false
-          path: dist/*.msi
-          if-no-files-found: error
-          retention-days: 14
-      - name: Save Go module cache
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~\AppData\Local\go-build
-            ~\go\pkg\mod
-          key: ${{ runner.os }}-go-crossbuild-windows-amd64-${{ hashFiles('**/go.sum') }}-${{ hashFiles('**/*.go') }}
-
-  release:
-    needs: setup
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: windows-latest
-    steps:
-      - name: Configure Git
-        run: |
-          git config --global core.autocrlf false
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.MUS_LIBS_PAT }}
-          submodules: recursive
-          persist-credentials: false
-      - name: Download prepared source
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: prepared-source-${{ github.sha }}
-          path: .
-      - name: Normalize prepared source
-        run: |
-          $artifactRoot = "prepared-source-$env:GITHUB_SHA"
-          if (Test-Path $artifactRoot) {
-            Get-ChildItem -Force $artifactRoot | Move-Item -Destination . -Force
-            Remove-Item $artifactRoot -Recurse -Force
-          }
-      - name: Set up MinGW
-        uses: egor-tensin/setup-mingw@41b837e47d7f85214629d255b9c4bc3fcbe9fd63 # v3.0
-        with:
-          platform: x64
-      - name: Set up .NET
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: "11.0.101"
-      - name: Install WiX v7
-        run: |
-          dotnet tool install --global wix --version 7.*
-          echo "$env:USERPROFILE\\.dotnet\\tools" >> $env:GITHUB_PATH
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: "go.mod"
-          cache: false
-      - name: Cache Go modules and build cache
-        id: restore-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~\AppData\Local\go-build
-            ~\go\pkg\mod
-          key: ${{ runner.os }}-go-crossbuild-windows-amd64-${{ hashFiles('**/go.sum') }}-${{ hashFiles('**/*.go') }}
-          restore-keys: |
-            ${{ runner.os }}-go-crossbuild-windows-amd64-${{ hashFiles('**/go.sum') }}-
-            ${{ runner.os }}-go-crossbuild-windows-amd64-
-            ${{ runner.os }}-go-${{ env.cache-name }}-${{ hashFiles('**/go.sum') }}
-            ${{ runner.os }}-go-${{ env.cache-name }}-
-            ${{ runner.os }}-go-
-            ${{ runner.os }}-
       - name: Get previous stable release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         id: get_previous_stable
         run: |
           $currentTag = $env:GITHUB_REF_NAME
@@ -264,6 +207,7 @@ jobs:
             "previous_stable=" >> $env:GITHUB_OUTPUT
           }
       - name: Run GoReleaser
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           # either 'goreleaser' (default) or 'goreleaser-pro'
@@ -276,10 +220,37 @@ jobs:
           DISCORD_WEBHOOK_ID: ${{ secrets.DISCORD_WEBHOOK_ID }}
           DISCORD_WEBHOOK_TOKEN: ${{ secrets.DISCORD_WEBHOOK_TOKEN }}
           GORELEASER_PREVIOUS_TAG: ${{ steps.get_previous_stable.outputs.previous_stable }}
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - name: Verify client DLL imports
+        shell: bash
+        run: sh ./scripts/check_client_deps.sh "./dist/client_windows_amd64_v1/Mod of Us.exe"
+      - name: Upload snapshot artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snapshot-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/checksums.txt
+            dist/metadata.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload installer artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snapshot-installer
+          archive: false
+          path: dist/*.msi
+          if-no-files-found: error
+          retention-days: 14
+      - name: Attest checksums
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: ./dist/checksums.txt
       - name: Upload installer artifact
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer-${{ github.sha }}
@@ -287,13 +258,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Output Release Summary
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         env:
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_SERVER_URL: ${{ github.server_url }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          CACHE_HIT: ${{ steps.restore-cache.outputs.cache-hit }}
-          CACHE_PRIMARY_KEY: ${{ steps.restore-cache.outputs.cache-primary-key }}
-          CACHE_MATCHED_KEY: ${{ steps.restore-cache.outputs.cache-matched-key }}
+          CACHE_HIT: ${{ steps.setup-go.outputs.cache-hit }}
         run: |
           $summaryPath = $env:GITHUB_STEP_SUMMARY
           Add-Content -Path $summaryPath -Value '## Release Summary'
@@ -313,16 +283,7 @@ jobs:
           }
           Add-Content -Path $summaryPath -Value '### Cache State'
           if ($env:CACHE_HIT -eq 'true') {
-            Add-Content -Path $summaryPath -Value 'Go module cache was restored from cache.'
+            Add-Content -Path $summaryPath -Value 'Go cache was restored from cache.'
           } else {
-            Add-Content -Path $summaryPath -Value 'Go module cache was not restored from cache.'
+            Add-Content -Path $summaryPath -Value 'Go cache was not restored from cache.'
           }
-          Add-Content -Path $summaryPath -Value "Cache prime key: $env:CACHE_PRIMARY_KEY"
-          Add-Content -Path $summaryPath -Value "Cache matched key: $env:CACHE_MATCHED_KEY"
-      - name: Save Go module cache
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~\AppData\Local\go-build
-            ~\go\pkg\mod
-          key: ${{ runner.os }}-go-crossbuild-windows-amd64-${{ hashFiles('**/go.sum') }}-${{ hashFiles('**/*.go') }}

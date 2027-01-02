@@ -1,0 +1,15 @@
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary / non-normalized assets
+*.rtf binary
+*.png binary
+*.ico binary
+*.dll binary
+*.exe binary
+*.kef binary
+*.msi binary
+*.syso binary

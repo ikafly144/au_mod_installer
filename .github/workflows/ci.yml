@@ -9,10 +9,17 @@ on:
     branches:
       - master
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   # Optional: allow read access to pull requests. Use with `only-new-issues` option.
   # pull-requests: read
+
+env:
+  GO_LICENSES_VERSION: "v1.6.0"
 
 jobs:
   golangci:
@@ -45,21 +52,37 @@ jobs:
           Copy-Item -Path $dlls[0].FullName -Destination "discord_partner_sdk.dll" -Force
           $libPath = (Get-Item "mus-libs").FullName
           Add-Content -Path $env:GITHUB_PATH -Value $libPath
-      - name: Cache golangci-lint cache
-        id: cache-golangci-lint
-        env:
-          cache-name: cache-golangci-lint
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/golangci-lint
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ hashFiles('.golangci.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-build-${{ env.cache-name }}-
-            ${{ runner.os }}-build-
-            ${{ runner.os }}-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - name: Set up Go
+        id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "go.mod"
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Add GOPATH/bin to PATH
+        shell: pwsh
+        run: |
+          $goBin = Join-Path (go env GOPATH).Trim() "bin"
+          New-Item -ItemType Directory -Force -Path $goBin | Out-Null
+          echo $goBin >> $env:GITHUB_PATH
+      - name: Cache go-licenses binary
+        id: cache-go-licenses
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\go\bin\go-licenses.exe
+          key: ${{ runner.os }}-go-licenses-${{ env.GO_LICENSES_VERSION }}-go-${{ steps.setup-go.outputs.go-version }}
+      - name: Install go-licenses
+        if: steps.cache-go-licenses.outputs.cache-hit != 'true'
+        run: go install github.com/google/go-licenses@${{ env.GO_LICENSES_VERSION }}
+      - name: Cache generated client licenses.json
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            client/ui/tab/settings/licenses.json
+            client/ui/tab/settings/licenses.json.sha256
+          key: ${{ runner.os }}-client-licenses-v1-${{ hashFiles('go.mod', 'go.sum', 'LICENSE', 'cmd/gen_licenses/**') }}
+          restore-keys: |
+            ${{ runner.os }}-client-licenses-v1-
       - name: go generate
         run: go generate ./...
       - name: golangci-lint
@@ -68,6 +91,9 @@ jobs:
     name: test
     runs-on: windows-latest
     steps:
+      - name: Configure Git
+        run: |
+          git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -91,23 +117,37 @@ jobs:
           Copy-Item -Path $dlls[0].FullName -Destination "discord_partner_sdk.dll" -Force
           $libPath = (Get-Item "mus-libs").FullName
           Add-Content -Path $env:GITHUB_PATH -Value $libPath
-      - name: Cache Go modules
-        id: cache-go-mod
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        env:
-          cache-name: cache-go-mod
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ env.cache-name }}-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ env.cache-name }}-
-            ${{ runner.os }}-go-
-            ${{ runner.os }}-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - name: Set up Go
+        id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "go.mod"
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Add GOPATH/bin to PATH
+        shell: pwsh
+        run: |
+          $goBin = Join-Path (go env GOPATH).Trim() "bin"
+          New-Item -ItemType Directory -Force -Path $goBin | Out-Null
+          echo $goBin >> $env:GITHUB_PATH
+      - name: Cache go-licenses binary
+        id: cache-go-licenses
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\go\bin\go-licenses.exe
+          key: ${{ runner.os }}-go-licenses-${{ env.GO_LICENSES_VERSION }}-go-${{ steps.setup-go.outputs.go-version }}
+      - name: Install go-licenses
+        if: steps.cache-go-licenses.outputs.cache-hit != 'true'
+        run: go install github.com/google/go-licenses@${{ env.GO_LICENSES_VERSION }}
+      - name: Cache generated client licenses.json
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            client/ui/tab/settings/licenses.json
+            client/ui/tab/settings/licenses.json.sha256
+          key: ${{ runner.os }}-client-licenses-v1-${{ hashFiles('go.mod', 'go.sum', 'LICENSE', 'cmd/gen_licenses/**') }}
+          restore-keys: |
+            ${{ runner.os }}-client-licenses-v1-
       - name: Run tests
         run: |
           go generate ./...
