@@ -217,7 +217,7 @@ func (a *App) BindDiscordActivityHandlers(onJoinLink func(secret string), handle
 			senderID := cloned.SenderId()
 			senderName := a.discordUserDisplayName(senderID)
 
-			if a.Preferences().BoolWithFallback("public_party", true) {
+			if a.IsCurrentRoomPublic() {
 				a.DiscordService.SendActivityJoinRequestReply(cloned, func(err error) {
 					defer wrapped.Drop()
 					if err != nil {

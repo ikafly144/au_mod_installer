@@ -772,7 +772,7 @@ func (s *Service) ListRecentPlayers(ctx context.Context, accountID string) (*res
 	return &rest.RecentPlayersResponse{Players: out}, nil
 }
 
-func (s *Service) SendRoomInvite(ctx context.Context, fromAccountID, roomID, targetAccountID, joinURL, ip string) error {
+func (s *Service) SendRoomInvite(ctx context.Context, fromAccountID, roomID, targetAccountID string, buildJoinURL func(token string) string, ip string) error {
 	if err := s.allowRate(ctx, roomInviteRateNS, fromAccountID+":"+ip, roomInviteRateLimit, roomInviteWindow); err != nil {
 		return err
 	}
@@ -810,6 +810,14 @@ func (s *Service) SendRoomInvite(ctx context.Context, fromAccountID, roomID, tar
 	if !roomInfo.ShareAvailable {
 		return ErrRoomNotJoinable
 	}
+	token, err := s.rooms.IssueInviteJoinToken(ctx, roomInfo.RoomID, fromAccountID, targetAccountID, RoomInviteTTL)
+	if err != nil {
+		return err
+	}
+	joinURL := ""
+	if buildJoinURL != nil {
+		joinURL = buildJoinURL(token)
+	}
 	fromProfile, _ := s.ensureProfile(ctx, fromAccountID)
 	fromName := ""
 	fromAvatar := rest.DefaultAvatarPreset
@@ -837,7 +845,7 @@ func (s *Service) SendRoomInvite(ctx context.Context, fromAccountID, roomID, tar
 	return nil
 }
 
-func (s *Service) SendRoomJoinRequest(ctx context.Context, fromAccountID, roomID, joinURL, ip string) (*rest.RoomJoinRequestResponse, error) {
+func (s *Service) SendRoomJoinRequest(ctx context.Context, fromAccountID, roomID string, buildJoinURL func(token string) string, ip string) (*rest.RoomJoinRequestResponse, error) {
 	if err := s.allowRate(ctx, roomJoinReqRateNS, fromAccountID+":"+ip, roomJoinReqRateLimit, roomJoinReqWindow); err != nil {
 		return nil, err
 	}
@@ -875,6 +883,14 @@ func (s *Service) SendRoomJoinRequest(ctx context.Context, fromAccountID, roomID
 	now := s.now().UTC()
 	// Public rooms auto-approve immediately and notify requester via unified SSE (same UX as invite).
 	if roomInfo.Visibility == rest.RoomVisibilityPublic {
+		token, err := s.rooms.IssueInviteJoinToken(ctx, roomInfo.RoomID, roomInfo.HostAccountID, fromAccountID, RoomInviteTTL)
+		if err != nil {
+			return nil, err
+		}
+		joinURL := ""
+		if buildJoinURL != nil {
+			joinURL = buildJoinURL(token)
+		}
 		hostProfile, _ := s.store.GetProfile(ctx, roomInfo.HostAccountID)
 		hostName := ""
 		hostAvatar := rest.DefaultAvatarPreset
@@ -931,7 +947,7 @@ func (s *Service) SendRoomJoinRequest(ctx context.Context, fromAccountID, roomID
 	return &rest.RoomJoinRequestResponse{Status: "pending"}, nil
 }
 
-func (s *Service) ReplyRoomJoinRequest(ctx context.Context, hostAccountID, roomID, requesterAccountID string, approve bool, joinURL string) error {
+func (s *Service) ReplyRoomJoinRequest(ctx context.Context, hostAccountID, roomID, requesterAccountID string, approve bool, buildJoinURL func(token string) string) error {
 	if s.rooms == nil {
 		return ErrRoomNotFound
 	}
@@ -958,12 +974,23 @@ func (s *Service) ReplyRoomJoinRequest(ctx context.Context, hostAccountID, roomI
 	if !approve {
 		return nil
 	}
+	if !roomInfo.ShareAvailable {
+		return ErrRoomNotJoinable
+	}
 	blocked, err := s.store.IsBlockedEitherWay(ctx, hostAccountID, requesterAccountID)
 	if err != nil {
 		return err
 	}
 	if blocked {
 		return ErrBlocked
+	}
+	token, err := s.rooms.IssueInviteJoinToken(ctx, roomInfo.RoomID, hostAccountID, requesterAccountID, RoomInviteTTL)
+	if err != nil {
+		return err
+	}
+	joinURL := ""
+	if buildJoinURL != nil {
+		joinURL = buildJoinURL(token)
 	}
 	hostProfile, _ := s.store.GetProfile(ctx, hostAccountID)
 	hostName := ""

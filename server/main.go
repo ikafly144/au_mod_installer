@@ -483,3 +483,18 @@ func (a roomInviteAdapter) GetRoomInviteInfo(ctx context.Context, roomID string)
 		MemberIDs:      summary.MemberIDs,
 	}, nil
 }
+
+func (a roomInviteAdapter) IssueInviteJoinToken(ctx context.Context, roomID, issuedBy, targetAccountID string, ttl time.Duration) (string, error) {
+	token, err := a.rooms.IssueInviteJoinToken(ctx, roomID, issuedBy, targetAccountID, ttl)
+	if err != nil {
+		switch {
+		case errors.Is(err, rooms.ErrRoomNotFound), errors.Is(err, rooms.ErrRoomClosed):
+			return "", friends.ErrRoomNotFound
+		case errors.Is(err, rooms.ErrShareNotFound), errors.Is(err, rooms.ErrShareExpired):
+			return "", friends.ErrRoomNotJoinable
+		default:
+			return "", err
+		}
+	}
+	return token, nil
+}

@@ -27,18 +27,33 @@ const maxRoomJSONBytes int64 = 16 * 1024
 type RouteOptions struct {
 	BuildURL      func(ctx *gin.Context, routePath string) string
 	JoinHTML      func(message, deepLink string, success bool) string
-	BuildDeepLink func(ctx *gin.Context, roomID, errorType string) string
+	BuildDeepLink func(ctx *gin.Context, token, errorType string) string
 }
 
-func roomJoinRoute(roomID string) string {
-	return "/rooms/" + url.PathEscape(roomID) + "/join"
+func joinTokenRoute(token string) string {
+	return "/join/" + url.PathEscape(token)
+}
+
+func resolveShareRouteURL(ctx *gin.Context, opts RouteOptions, raw string) string {
+	if raw == "" || opts.BuildURL == nil {
+		return raw
+	}
+	if strings.HasPrefix(raw, "/") {
+		return opts.BuildURL(ctx, raw)
+	}
+	return raw
 }
 
 func attachShareURL(ctx *gin.Context, opts RouteOptions, view *rest.RoomView) {
-	if view == nil || view.Share == nil || !view.Share.Available || opts.BuildURL == nil {
+	if view == nil || view.Share == nil || opts.BuildURL == nil {
 		return
 	}
-	view.Share.URL = opts.BuildURL(ctx, roomJoinRoute(view.RoomID))
+	if view.Share.DiscordJoinURL != "" {
+		view.Share.DiscordJoinURL = resolveShareRouteURL(ctx, opts, view.Share.DiscordJoinURL)
+	}
+	if view.Share.JoinLink != nil && view.Share.JoinLink.URL != "" {
+		view.Share.JoinLink.URL = resolveShareRouteURL(ctx, opts, view.Share.JoinLink.URL)
+	}
 }
 
 func writeRoomError(ctx *gin.Context, action string, err error) {
@@ -49,9 +64,9 @@ func writeRoomError(ctx *gin.Context, action string, err error) {
 		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeForbidden, err.Error())
 	case errors.Is(err, rooms.ErrFeatureNotEnabled):
 		httputil.WriteError(ctx, http.StatusForbidden, rest.ErrorCodeFeatureNotEnabled, "feature not enabled")
-	case errors.Is(err, rooms.ErrRoomNotFound), errors.Is(err, rooms.ErrShareNotFound):
+	case errors.Is(err, rooms.ErrRoomNotFound), errors.Is(err, rooms.ErrShareNotFound), errors.Is(err, rooms.ErrJoinTokenNotFound):
 		httputil.WriteError(ctx, http.StatusNotFound, rest.ErrorCodeNotFound, err.Error())
-	case errors.Is(err, rooms.ErrRoomClosed), errors.Is(err, rooms.ErrShareExpired):
+	case errors.Is(err, rooms.ErrRoomClosed), errors.Is(err, rooms.ErrShareExpired), errors.Is(err, rooms.ErrJoinTokenExpired):
 		httputil.WriteError(ctx, http.StatusGone, "", err.Error())
 	case errors.Is(err, rooms.ErrRoomFull), errors.Is(err, rooms.ErrRateLimited):
 		httputil.WriteError(ctx, http.StatusTooManyRequests, rest.ErrorCodeRateLimited, err.Error())
@@ -120,7 +135,7 @@ func writeSSEPing(w io.Writer, rc *http.ResponseController, flusher http.Flusher
 
 // RegisterV3Routes mounts the v3 Server-Authoritative Room endpoints onto api.
 // All mutating/member routes require a user session JWT (PATs are rejected).
-// Only GET /rooms/:room_id/join is public for share-link HTML and .aupack downloads.
+// Only GET /join/:token is public for temporary join-link HTML and .aupack downloads.
 func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *rooms.Service, opts RouteOptions) {
 	requireJWT := authhttp.RequireJWTAuth(authSvc)
 
@@ -343,21 +358,39 @@ func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *rooms.Se
 			}
 		}
 
+		friendsOpen := true
+		if rawFO := strings.TrimSpace(ctx.PostForm("friends_open")); rawFO != "" {
+			parsed, parseErr := strconv.ParseBool(rawFO)
+			if parseErr != nil {
+				httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "invalid friends_open")
+				return
+			}
+			friendsOpen = parsed
+		}
+
 		roomID := ctx.Param("room_id")
-		share, err := svc.PutShare(ctx.Request.Context(), accountID, ctx.ClientIP(), roomID, aupack, ctx.PostForm("visibility"), roomInfo)
+		share, err := svc.PutShare(ctx.Request.Context(), accountID, ctx.ClientIP(), roomID, aupack, ctx.PostForm("visibility"), friendsOpen, roomInfo)
 		if err != nil {
 			writeRoomError(ctx, "put room share", err)
 			return
 		}
-		shareURL := ""
-		if opts.BuildURL != nil {
-			shareURL = opts.BuildURL(ctx, roomJoinRoute(roomID))
+		resp := rest.RoomShareResponse{
+			RoomID:          roomID,
+			FriendsOpen:     share.FriendsOpen,
+			ShareGeneration: share.Generation,
+			ExpiresAt:       share.ExpiresAt,
 		}
-		ctx.JSON(http.StatusOK, rest.RoomShareResponse{
-			RoomID:    roomID,
-			URL:       shareURL,
-			ExpiresAt: share.ExpiresAt,
-		})
+		if share.FriendsOpen && share.DiscordToken != "" {
+			resp.DiscordJoinURL = resolveShareRouteURL(ctx, opts, joinTokenRoute(share.DiscordToken))
+		}
+		if share.ActiveLink != nil && share.ActiveLink.Token != "" {
+			resp.JoinLink = &rest.RoomJoinLinkView{
+				URL:       resolveShareRouteURL(ctx, opts, joinTokenRoute(share.ActiveLink.Token)),
+				CreatedAt: share.ActiveLink.CreatedAt,
+				ExpiresAt: share.ActiveLink.ExpiresAt,
+			}
+		}
+		ctx.JSON(http.StatusOK, resp)
 	})
 
 	api.DELETE(rest.EndpointV3RoomShareDelete.Route, requireJWT, func(ctx *gin.Context) {
@@ -372,14 +405,45 @@ func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *rooms.Se
 		ctx.Status(http.StatusNoContent)
 	})
 
-	api.GET(rest.EndpointV3RoomJoinLink.Route, func(ctx *gin.Context) {
-		roomID := strings.TrimSpace(ctx.Param("room_id"))
-		if roomID == "" {
-			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "room_id is required")
+	api.POST(rest.EndpointV3RoomJoinLinkCreate.Route, requireJWT, func(ctx *gin.Context) {
+		accountID, _, ok := callerInfo(ctx)
+		if !ok {
+			return
+		}
+		roomID := ctx.Param("room_id")
+		link, err := svc.CreateJoinLink(ctx.Request.Context(), accountID, ctx.ClientIP(), roomID)
+		if err != nil {
+			writeRoomError(ctx, "create room join link", err)
+			return
+		}
+		ctx.JSON(http.StatusOK, rest.RoomJoinLinkResponse{
+			RoomID:    roomID,
+			URL:       resolveShareRouteURL(ctx, opts, joinTokenRoute(link.Token)),
+			CreatedAt: link.CreatedAt,
+			ExpiresAt: link.ExpiresAt,
+		})
+	})
+
+	api.DELETE(rest.EndpointV3RoomJoinLinkDelete.Route, requireJWT, func(ctx *gin.Context) {
+		accountID, _, ok := callerInfo(ctx)
+		if !ok {
+			return
+		}
+		if err := svc.RevokeJoinLink(ctx.Request.Context(), accountID, ctx.Param("room_id")); err != nil {
+			writeRoomError(ctx, "revoke room join link", err)
+			return
+		}
+		ctx.Status(http.StatusNoContent)
+	})
+
+	api.GET(rest.EndpointV3JoinByToken.Route, func(ctx *gin.Context) {
+		token := strings.TrimSpace(ctx.Param("token"))
+		if token == "" {
+			httputil.WriteError(ctx, http.StatusBadRequest, rest.ErrorCodeInvalidRequest, "join token is required")
 			return
 		}
 		if ctx.Query("download") != "" {
-			data, err := svc.GetJoinDownload(ctx.Request.Context(), roomID)
+			data, err := svc.GetJoinDownloadByToken(ctx.Request.Context(), ctx.ClientIP(), token)
 			if err != nil {
 				writeRoomError(ctx, "download room share", err)
 				return
@@ -388,33 +452,38 @@ func RegisterV3Routes(api *gin.RouterGroup, authSvc *auth.Service, svc *rooms.Se
 			return
 		}
 
-		_, err := svc.GetJoinMeta(ctx.Request.Context(), roomID)
+		_, _, err := svc.GetJoinMetaByToken(ctx.Request.Context(), ctx.ClientIP(), token)
 		if err != nil {
 			message := "この参加リンクは無効です。時間切れの可能性があります。"
 			errorType := rest.JoinGameErrorInvalidSession
+			status := http.StatusNotFound
 			switch {
-			case errors.Is(err, rooms.ErrShareExpired), errors.Is(err, rooms.ErrRoomClosed):
+			case errors.Is(err, rooms.ErrRateLimited):
+				httputil.WriteError(ctx, http.StatusTooManyRequests, rest.ErrorCodeRateLimited, err.Error())
+				return
+			case errors.Is(err, rooms.ErrJoinTokenExpired), errors.Is(err, rooms.ErrShareExpired), errors.Is(err, rooms.ErrRoomClosed):
 				message = "この参加リンクは有効期限切れです。"
 				errorType = rest.JoinGameErrorSessionExpired
-			case errors.Is(err, rooms.ErrRoomNotFound), errors.Is(err, rooms.ErrShareNotFound):
+				status = http.StatusGone
+			case errors.Is(err, rooms.ErrJoinTokenNotFound), errors.Is(err, rooms.ErrRoomNotFound), errors.Is(err, rooms.ErrShareNotFound):
 				message = "この参加リンクは見つかりません。"
 				errorType = rest.JoinGameErrorSessionNotFound
 			}
 			deepLink := ""
 			if opts.BuildDeepLink != nil {
-				deepLink = opts.BuildDeepLink(ctx, roomID, errorType)
+				deepLink = opts.BuildDeepLink(ctx, token, errorType)
 			}
 			html := ""
 			if opts.JoinHTML != nil {
 				html = opts.JoinHTML(message, deepLink, false)
 			}
 			ctx.Header("Content-Type", "text/html; charset=utf-8")
-			ctx.String(http.StatusNotFound, html)
+			ctx.String(status, html)
 			return
 		}
 		deepLink := ""
 		if opts.BuildDeepLink != nil {
-			deepLink = opts.BuildDeepLink(ctx, roomID, "")
+			deepLink = opts.BuildDeepLink(ctx, token, "")
 		}
 		html := ""
 		if opts.JoinHTML != nil {

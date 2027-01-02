@@ -25,6 +25,7 @@ import (
 	"github.com/ikafly144/au_mod_installer/v2/client/platform/clipboard"
 	"github.com/ikafly144/au_mod_installer/v2/client/platform/notify"
 	"github.com/ikafly144/au_mod_installer/v2/client/proximity"
+	clientrest "github.com/ikafly144/au_mod_installer/v2/client/rest"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
 	"github.com/ikafly144/au_mod_installer/v2/common/rest"
 	"github.com/ikafly144/au_mod_installer/v2/common/versioning"
@@ -74,33 +75,38 @@ func (l *Launcher) handleJoinLinkWithVoiceDecision(s string, presetDecision prox
 		return
 	}
 	serverBase := l.state.Rest.ServerBaseURL()
-	sessionID := uri.Query().Get("session_id")
-	if sessionID == "" {
-		path := strings.TrimPrefix(uri.Path, "/")
-		if idx := strings.Index(path, "rooms/"); idx >= 0 {
-			restPath := path[idx+len("rooms/"):]
-			if rid, _, _ := strings.Cut(restPath, "/"); rid != "" {
-				sessionID = rid
-				if uri.Scheme != "" && uri.Host != "" {
-					prefix := strings.TrimSuffix(path[:idx], "/")
-					if prefix != "" {
-						serverBase = uri.Scheme + "://" + uri.Host + "/" + prefix
-					} else {
-						serverBase = uri.Scheme + "://" + uri.Host
-					}
+	joinToken := ""
+	path := strings.TrimPrefix(uri.Path, "/")
+	if idx := strings.LastIndex(path, "/join/"); idx >= 0 {
+		restPath := path[idx+len("/join/"):]
+		if tok, _, _ := strings.Cut(restPath, "/"); tok != "" {
+			joinToken = tok
+			if uri.Scheme != "" && uri.Host != "" {
+				prefix := strings.TrimSuffix(path[:idx], "/")
+				if prefix != "" {
+					serverBase = uri.Scheme + "://" + uri.Host + "/" + prefix
+				} else {
+					serverBase = uri.Scheme + "://" + uri.Host
 				}
 			}
-		} else if after, ok := strings.CutPrefix(path, "v3/"); ok {
-			sessionID = after
-		} else if !strings.Contains(path, "/") && path != "" {
-			sessionID = path
 		}
+	} else if after, ok := strings.CutPrefix(path, "join/"); ok {
+		if tok, _, _ := strings.Cut(after, "/"); tok != "" {
+			joinToken = tok
+			if uri.Scheme != "" && uri.Host != "" {
+				serverBase = uri.Scheme + "://" + uri.Host
+			}
+		}
+	} else if after, ok := strings.CutPrefix(path, "v3/"); ok {
+		joinToken = after
+	} else if !strings.Contains(path, "/") && path != "" {
+		joinToken = path
 	}
-	if sessionID == "" && s != "" && !strings.Contains(s, "/") && !strings.Contains(s, ":") && !strings.Contains(s, "?") {
-		sessionID = s
+	if joinToken == "" && s != "" && !strings.Contains(s, "/") && !strings.Contains(s, ":") && !strings.Contains(s, "?") {
+		joinToken = s
 	}
 	gameLink := &core.JoinGameLink{
-		SessionID:  sessionID,
+		JoinToken:  joinToken,
 		ServerBase: serverBase,
 	}
 	l.handleGameLinkWithVoiceDecision(gameLink, presetDecision, allowDiscordFallback)
@@ -426,12 +432,12 @@ func (l *Launcher) handleJoinGameURIWithVoiceDecision(sharedURI string, presetDe
 }
 
 func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, presetDecision proximity.RoomDecision, allowDiscordFallback bool) {
-	if joinURI == nil || strings.TrimSpace(joinURI.SessionID) == "" {
+	if joinURI == nil || strings.TrimSpace(joinURI.JoinToken) == "" {
 		return
 	}
 
-	if !l.joinGuard.TryStartSession(joinURI.SessionID) {
-		slog.Warn("Join session skipped (in flight or recently processed)", "requested", joinURI.SessionID)
+	if !l.joinGuard.TryStartSession(joinURI.JoinToken) {
+		slog.Warn("Join session skipped (in flight or recently processed)", "requested", joinURI.JoinToken)
 		return
 	}
 	attemptGen := l.joinGuard.AttemptGen()
@@ -445,16 +451,23 @@ func (l *Launcher) handleGameLinkWithVoiceDecision(joinURI *core.JoinGameLink, p
 		}
 	})
 	go func() {
-		defer l.joinGuard.FinishSession(joinURI.SessionID)
+		defer l.joinGuard.FinishSession(joinURI.JoinToken)
 
-		shared, iconPNG, joinInfo, err := l.state.Core.HandleJoinGameDownload(joinURI.SessionID, joinURI.ServerBase)
+		shared, iconPNG, joinInfo, err := l.state.Core.HandleJoinGameDownload(joinURI.JoinToken, joinURI.ServerBase)
 		fyne.DoAndWait(func() {
 			if err != nil {
+				displayErr := err
+				switch {
+				case errors.Is(err, clientrest.ErrJoinLinkExpired):
+					displayErr = errors.New(l.joinGameErrorMessage(rest.JoinGameErrorSessionExpired))
+				case errors.Is(err, clientrest.ErrJoinLinkNotFound):
+					displayErr = errors.New(l.joinGameErrorMessage(rest.JoinGameErrorSessionNotFound))
+				}
 				notify.Alert(
 					lang.LocalizeKey("notification.game_launch_failed.title", "Launch Failed"),
-					lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": err.Error()}),
+					lang.LocalizeKey("notification.game_launch_failed.message", "Failed to launch game: {{.Error}}", map[string]any{"Error": displayErr.Error()}),
 				)
-				dialog.ShowError(err, l.state.Window)
+				dialog.ShowError(displayErr, l.state.Window)
 				return
 			}
 

@@ -206,12 +206,20 @@ func (f *FileClient) UpdateRoomVoice(context.Context, string, rest.RoomVoiceUpda
 	return nil, ErrRoomVoiceUnavailable
 }
 
-func (f *FileClient) PutRoomShare(context.Context, string, []byte, string, *rest.RoomInfo) (*rest.RoomShareResponse, error) {
+func (f *FileClient) PutRoomShare(context.Context, string, []byte, string, bool, *rest.RoomInfo) (*rest.RoomShareResponse, error) {
 	return nil, fmt.Errorf("local mode: share game not available")
 }
 
 func (f *FileClient) DeleteRoomShare(context.Context, string) error {
 	return fmt.Errorf("local mode: delete shared game not available")
+}
+
+func (f *FileClient) CreateRoomJoinLink(context.Context, string) (*rest.RoomJoinLinkResponse, error) {
+	return nil, fmt.Errorf("local mode: create room join link not available")
+}
+
+func (f *FileClient) RevokeRoomJoinLink(context.Context, string) error {
+	return fmt.Errorf("local mode: revoke room join link not available")
 }
 
 func (f *FileClient) GetRoomJoinDownload(context.Context, string) (*rest.RoomJoinDownloadResponse, error) {

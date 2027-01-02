@@ -20,6 +20,7 @@ const (
 	activeIndexKey          = "v3:rooms:active_index"
 	pendingDeleteLobbiesKey = "v3:lobbies:pending_delete"
 	pendingDeleteMetaPrefix = "v3:lobby_delete:"
+	joinTokenKeyPrefix      = "v3:join_token:"
 )
 
 type pendingDeleteLobbyMeta struct {
@@ -38,6 +39,7 @@ func roomShareKey(roomID string) string          { return roomKeyPrefix + roomID
 func roomEventChannel(roomID string) string      { return roomEventsPrefix + roomID }
 func vcCapacityRoomKey(roomID string) string     { return "v3:" + roomID }
 func pendingDeleteMetaKey(lobbyID string) string { return pendingDeleteMetaPrefix + lobbyID }
+func joinTokenKey(token string) string           { return joinTokenKeyPrefix + token }
 
 func (st *store) saveRoom(ctx context.Context, room *Room, ttl time.Duration, memberTimeout time.Duration) error {
 	raw, err := json.Marshal(room)
@@ -82,6 +84,18 @@ func (st *store) deleteRoom(ctx context.Context, room *Room) error {
 	keys := []string{roomRedisKey(room.ID), roomShareKey(room.ID)}
 	if room.RoomKey != "" {
 		keys = append(keys, roomIndexKey(room.RoomKey))
+	}
+	if room.Share != nil {
+		if room.Share.DiscordToken != "" {
+			if err := st.revokeJoinToken(ctx, room.Share.DiscordToken); err != nil {
+				slog.WarnContext(ctx, "Failed to revoke Discord join token on room delete", "room_id", room.ID, "error", err)
+			}
+		}
+		if room.Share.ActiveLink != nil && room.Share.ActiveLink.Token != "" {
+			if err := st.revokeJoinToken(ctx, room.Share.ActiveLink.Token); err != nil {
+				slog.WarnContext(ctx, "Failed to revoke active join link on room delete", "room_id", room.ID, "error", err)
+			}
+		}
 	}
 	if err := st.vk.Del(ctx, keys...); err != nil {
 		return err
@@ -185,4 +199,46 @@ func (st *store) removePendingDeleteLobby(ctx context.Context, lobbyID string) e
 		return err
 	}
 	return st.vk.Del(ctx, pendingDeleteMetaKey(lobbyID))
+}
+
+func (st *store) saveJoinToken(ctx context.Context, rec JoinTokenRecord, ttl time.Duration) error {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("marshal join token: %w", err)
+	}
+	storageTTL := max(ttl, time.Second) + DefaultJoinTokenRetention
+	return st.vk.Set(ctx, joinTokenKey(rec.Token), string(raw), storageTTL)
+}
+
+func (st *store) revokeJoinToken(ctx context.Context, token string) error {
+	if token == "" {
+		return nil
+	}
+	raw, err := json.Marshal(JoinTokenRecord{
+		Token:   token,
+		Revoked: true,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal revoked join token: %w", err)
+	}
+	return st.vk.Set(ctx, joinTokenKey(token), string(raw), DefaultJoinTokenRetention)
+}
+
+func (st *store) loadJoinToken(ctx context.Context, token string) (*JoinTokenRecord, bool, error) {
+	raw, hit, err := st.vk.Get(ctx, joinTokenKey(token))
+	if err != nil || !hit {
+		return nil, hit, err
+	}
+	var rec JoinTokenRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		return nil, false, fmt.Errorf("decode join token: %w", err)
+	}
+	return &rec, true, nil
+}
+
+func (st *store) deleteJoinToken(ctx context.Context, token string) error {
+	if token == "" {
+		return nil
+	}
+	return st.vk.Del(ctx, joinTokenKey(token))
 }

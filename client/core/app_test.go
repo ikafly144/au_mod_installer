@@ -3,9 +3,11 @@ package core
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/base64"
 	"encoding/json/v2"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,26 +27,26 @@ func TestApp_ParseJoinGameURI(t *testing.T) {
 	app := &App{}
 
 	t.Run("valid v3 join game URI without error_type", func(t *testing.T) {
-		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-room-123?server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
+		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-token-123?server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
 		require.NoError(t, err)
 		assert.Equal(t, JoinGameVersionV3, link.Version)
-		assert.Equal(t, "test-room-123", link.SessionID)
+		assert.Equal(t, "test-token-123", link.JoinToken)
 		assert.Equal(t, "http://localhost:8080/api/v3", link.ServerBase)
 		assert.Empty(t, link.ErrorType)
 	})
 
 	t.Run("valid v3 join game URI with error_type", func(t *testing.T) {
-		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-room-123?error_type=invalid_session&server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
+		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-token-123?error_type=invalid_session&server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
 		require.NoError(t, err)
-		assert.Equal(t, "test-room-123", link.SessionID)
+		assert.Equal(t, "test-token-123", link.JoinToken)
 		assert.Equal(t, "http://localhost:8080/api/v3", link.ServerBase)
 		assert.Equal(t, "invalid_session", link.ErrorType)
 	})
 
 	t.Run("ignores legacy or arbitrary error query parameter", func(t *testing.T) {
-		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-room-123?error=arbitrary_text&server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
+		link, err := app.ParseJoinGameURI("mod-of-us://join_game/v3/test-token-123?error=arbitrary_text&server=http%3A%2F%2Flocalhost%3A8080%2Fapi%2Fv3")
 		require.NoError(t, err)
-		assert.Equal(t, "test-room-123", link.SessionID)
+		assert.Equal(t, "test-token-123", link.JoinToken)
 		assert.Equal(t, "http://localhost:8080/api/v3", link.ServerBase)
 		assert.Empty(t, link.ErrorType)
 	})
@@ -228,19 +230,35 @@ func TestApp_ActiveJoinableShareForLobby(t *testing.T) {
 		LauncherVersion: "v2.0.0",
 	}, profileID)
 	validShare := SharedRoomLink{
-		RoomKey:   roomKey,
-		RoomID:    "room-123",
-		URL:       "https://example.com/api/v3/rooms/room-123/join",
-		ExpiresAt: now.Add(time.Hour),
+		RoomKey:        roomKey,
+		RoomID:         "room-123",
+		ShareMode:      RoomShareModePublic,
+		FriendsOpen:    true,
+		DiscordJoinURL: "https://example.com/api/v3/join/AbCdEfGhIjKlMnOpQrStUvWx",
+		ShareExpiresAt: now.Add(time.Hour),
 	}
 
 	app := &App{}
 	app.SetSharedRoom(validShare)
 	got, ok := app.activeJoinableShareForLobby(profileID, baseLobby, now)
 	assert.True(t, ok)
-	assert.Equal(t, validShare.URL, got.URL)
+	assert.Equal(t, validShare.DiscordJoinURL, got.DiscordJoinURL)
 
-	// Guest cannot advertise joinable share.
+	// Private room (FriendsOpen=false) is not joinable via Discord/friends even with an external temp link.
+	privateShare := validShare
+	privateShare.ShareMode = RoomShareModePrivate
+	privateShare.FriendsOpen = false
+	privateShare.ShareLinkURL = "https://example.com/api/v3/join/TempLink1234567890123456"
+	privateShare.ShareLinkExpiresAt = now.Add(15 * time.Minute)
+	app.SetSharedRoom(privateShare)
+	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
+	assert.False(t, ok)
+	expiredTemp, shouldDelete := app.ClearExpiredTempJoinLink(now.Add(16 * time.Minute))
+	assert.True(t, expiredTemp)
+	assert.True(t, shouldDelete)
+
+	// Restore validShare and check guest / started / empty / stale / expired / length guards.
+	app.SetSharedRoom(validShare)
 	guestLobby := *baseLobby
 	guestLobby.IsHost = &isHostFalse
 	_, ok = app.activeJoinableShareForLobby(profileID, &guestLobby, now)
@@ -268,20 +286,162 @@ func TestApp_ActiveJoinableShareForLobby(t *testing.T) {
 
 	// Expired, empty, or overly long URL (>128 bytes) is rejected.
 	expired := validShare
-	expired.ExpiresAt = now.Add(-time.Second)
+	expired.ShareExpiresAt = now.Add(-time.Second)
 	app.SetSharedRoom(expired)
 	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
 	assert.False(t, ok)
 
 	emptyURL := validShare
-	emptyURL.URL = ""
+	emptyURL.DiscordJoinURL = ""
 	app.SetSharedRoom(emptyURL)
 	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
 	assert.False(t, ok)
 
 	tooLong := validShare
-	tooLong.URL = "https://example.com/" + strings.Repeat("a", 120)
+	tooLong.DiscordJoinURL = "https://example.com/" + strings.Repeat("a", 120)
 	app.SetSharedRoom(tooLong)
 	_, ok = app.activeJoinableShareForLobby(profileID, baseLobby, now)
 	assert.False(t, ok)
+}
+
+type stubRoomShareRestClient struct {
+	rest.Client
+	mu          sync.Mutex
+	baseURL     string
+	hbReq       commonrest.RoomHeartbeatRequest
+	hbCh        chan struct{}
+	hbReleaseCh chan struct{}
+	hbResp      *commonrest.RoomSnapshotResponse
+	deleteCalls []string
+}
+
+func (s *stubRoomShareRestClient) ServerBaseURL() string {
+	return s.baseURL
+}
+
+func (s *stubRoomShareRestClient) DeleteRoomShare(_ context.Context, roomID string) error {
+	s.mu.Lock()
+	s.deleteCalls = append(s.deleteCalls, roomID)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *stubRoomShareRestClient) HeartbeatRoom(_ context.Context, _ string, req commonrest.RoomHeartbeatRequest) (*commonrest.RoomSnapshotResponse, error) {
+	s.mu.Lock()
+	s.hbReq = req
+	s.mu.Unlock()
+	if s.hbCh != nil {
+		close(s.hbCh)
+	}
+	if s.hbReleaseCh != nil {
+		<-s.hbReleaseCh
+	}
+	return s.hbResp, nil
+}
+
+func TestApp_RoomShareModePersistenceAndStaleHeartbeatGuard(t *testing.T) {
+	now := time.Now()
+	profileID := uuid.New()
+	isHost := true
+	lobby := &IPCLobbyInfo{
+		IsConnected:    true,
+		GameState:      "Joined",
+		LobbyCode:      "XYZ123",
+		ServerIP:       "10.0.0.2",
+		ServerPort:     22023,
+		MatchMakerIp:   "match.example.com",
+		MatchMakerPort: 443,
+		IsHost:         &isHost,
+		JoinedPlayers:  1,
+		MaxPlayers:     10,
+	}
+	roomInfo := commonrest.RoomInfo{
+		LobbyCode:       lobby.LobbyCode,
+		ServerIP:        lobby.ServerIP,
+		ServerPort:      uint16(lobby.ServerPort),
+		MatchMakerIp:    lobby.MatchMakerIp,
+		MatchMakerPort:  uint16(lobby.MatchMakerPort),
+		GameVersion:     "2026.9.29",
+		LauncherVersion: "v2.0.0",
+	}
+	roomKey := RoomKeyForCache(roomInfo, profileID)
+
+	stub := &stubRoomShareRestClient{
+		baseURL:     "https://example.com/api/v3",
+		hbCh:        make(chan struct{}),
+		hbReleaseCh: make(chan struct{}),
+		hbResp: &commonrest.RoomSnapshotResponse{
+			Room: commonrest.RoomView{
+				RoomID: "room-hb",
+				Share: &commonrest.RoomShareView{
+					Available:       true,
+					FriendsOpen:     true,
+					ShareGeneration: 2,
+					ExpiresAt:       now.Add(30 * time.Minute),
+					JoinLink: &commonrest.RoomJoinLinkView{
+						URL:       "/join/OldLinkToken123456789012",
+						ExpiresAt: now.Add(15 * time.Minute),
+					},
+				},
+			},
+		},
+	}
+
+	app := &App{
+		Rest:             stub,
+		runningProfileID: profileID,
+		lobbyInfo:        lobby,
+	}
+
+	// Default mode is public; switching to private persists across sync cache invalidation.
+	app.SetSharedRoom(SharedRoomLink{
+		RoomKey:         roomKey,
+		RoomID:          "room-hb",
+		ShareMode:       RoomShareModePublic,
+		ShareGeneration: 2,
+		FriendsOpen:     true,
+		ShareExpiresAt:  now.Add(30 * time.Minute),
+	})
+	hasRoom, shouldDelete := app.UpdateSharedRoomMode(roomKey, RoomShareModePrivate)
+	assert.True(t, hasRoom)
+	assert.True(t, shouldDelete)
+	app.InvalidateCachedRoomShareSync()
+	assert.Equal(t, RoomShareModePrivate, app.CurrentRoomShareMode())
+	assert.False(t, app.IsCurrentRoomPublic())
+	assert.Equal(t, commonrest.RoomVisibilityInviteOnly, app.currentRoomVisibility())
+	assert.Equal(t, []string{"room-hb"}, stub.deleteCalls)
+
+	// Clearing mode resets back to default (public).
+	app.ClearCurrentRoomShareMode()
+	assert.Equal(t, RoomShareModePublic, app.CurrentRoomShareMode())
+
+	// SetTempJoinLink returns false when RoomID does not match and true when it matches.
+	app.SetSharedRoom(SharedRoomLink{
+		RoomKey:         roomKey,
+		RoomID:          "room-hb",
+		ShareMode:       RoomShareModePublic,
+		ShareGeneration: 2,
+		FriendsOpen:     true,
+		ShareExpiresAt:  now.Add(30 * time.Minute),
+		ShareLinkURL:    "https://example.com/api/v3/join/OldLinkToken123456789012",
+	})
+	assert.False(t, app.SetTempJoinLink("other-room", "https://example.com/api/v3/join/New", now.Add(15*time.Minute)))
+
+	// Start heartbeat, then rotate the temp link before the heartbeat response arrives.
+	app.heartbeatRoomShareAsync(true)
+	<-stub.hbCh
+
+	stub.mu.Lock()
+	require.NotNil(t, stub.hbReq.ShareGeneration)
+	assert.Equal(t, uint64(2), *stub.hbReq.ShareGeneration)
+	stub.mu.Unlock()
+
+	newURL := "https://example.com/api/v3/join/NewLinkToken123456789012"
+	assert.True(t, app.SetTempJoinLink("room-hb", newURL, now.Add(15*time.Minute)))
+	close(stub.hbReleaseCh)
+
+	require.Eventually(t, func() bool {
+		return !app.GetSharedRoom().InFlight
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, newURL, app.GetSharedRoom().ShareLinkURL, "stale heartbeat response must not overwrite newer temp link")
 }

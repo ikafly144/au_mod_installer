@@ -303,16 +303,16 @@ func mountSchemaRoutes(r gin.IRouter, deps RouterDeps, versionInfoHandler gin.Ha
 						return absoluteURL(ctx, combinePath(pathPrefix, mountBasePath, routePath), trustProxyHeaders)
 					},
 					JoinHTML: joinGameHTML,
-					BuildDeepLink: func(ctx *gin.Context, roomID, errorType string) string {
+					BuildDeepLink: func(ctx *gin.Context, token, errorType string) string {
 						serverBase := absoluteURL(ctx, combinePath(pathPrefix, mountBasePath, ""), trustProxyHeaders)
-						return buildJoinGameDeepLink(rest.APIVersionV3, serverBase, roomID, errorType)
+						return buildJoinGameDeepLink(rest.APIVersionV3, serverBase, token, errorType)
 					},
 				})
 			}
 			if deps.Friends != nil {
 				friendshttp.RegisterV3Routes(api, deps.Auth, deps.Friends, friendshttp.RouteOptions{
-					BuildRoomJoinURL: func(ctx *gin.Context, roomID string) string {
-						return absoluteURL(ctx, combinePath(pathPrefix, mountBasePath, "/rooms/"+url.PathEscape(roomID)+"/join"), trustProxyHeaders)
+					BuildJoinTokenURL: func(ctx *gin.Context, token string) string {
+						return absoluteURL(ctx, combinePath(pathPrefix, mountBasePath, "/join/"+url.PathEscape(token)), trustProxyHeaders)
 					},
 				})
 			}

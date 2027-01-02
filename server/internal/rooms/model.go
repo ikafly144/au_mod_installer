@@ -15,6 +15,8 @@ const (
 	DefaultRoomTTL            = 10 * time.Minute
 	DefaultMemberTimeout      = 90 * time.Second
 	DefaultShareTTL           = 30 * time.Minute
+	DefaultShareLinkTTL       = 15 * time.Minute
+	DefaultJoinTokenRetention = 1 * time.Hour
 	DefaultReaperInterval     = 15 * time.Second
 	DefaultLobbyCreatingLease = 20 * time.Second
 	DefaultPendingDeleteTTL   = 24 * time.Hour
@@ -24,6 +26,10 @@ const (
 	MaxShareAupackBytes       = 10 << 20 // 10 MiB
 	RoomSSEKeepaliveInterval  = 25 * time.Second
 	RoomSSEWriteTimeout       = 10 * time.Second
+
+	JoinTokenKindShare   = "share"
+	JoinTokenKindDiscord = "discord"
+	JoinTokenKindInvite  = "invite"
 )
 
 var (
@@ -41,6 +47,8 @@ var (
 	ErrDiscordUpstream      = errors.New("discord upstream error")
 	ErrShareNotFound        = errors.New("shared game not found")
 	ErrShareExpired         = errors.New("shared game expired")
+	ErrJoinTokenNotFound    = errors.New("join link not found")
+	ErrJoinTokenExpired     = errors.New("join link expired")
 )
 
 // VoicePolicy enforces feature flags and global active VC room capacity.
@@ -129,8 +137,30 @@ func (r *Room) migrateLegacyFields() {
 	}
 }
 
-type RoomShare struct {
+type RoomShareLink struct {
+	Token     string    `json:"token"`
+	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type RoomShare struct {
+	Generation   uint64         `json:"generation"`
+	ExpiresAt    time.Time      `json:"expires_at"`
+	FriendsOpen  bool           `json:"friends_open"`
+	DiscordToken string         `json:"discord_token,omitempty"`
+	ActiveLink   *RoomShareLink `json:"active_link,omitempty"`
+}
+
+type JoinTokenRecord struct {
+	Token           string    `json:"token"`
+	RoomID          string    `json:"room_id,omitempty"`
+	Kind            string    `json:"kind,omitempty"`
+	ShareGeneration uint64    `json:"share_generation,omitempty"`
+	IssuedBy        string    `json:"issued_by,omitempty"`
+	TargetAccountID string    `json:"target_account_id,omitempty"`
+	CreatedAt       time.Time `json:"created_at,omitzero"`
+	ExpiresAt       time.Time `json:"expires_at,omitzero"`
+	Revoked         bool      `json:"revoked,omitempty"`
 }
 
 type Room struct {
@@ -143,6 +173,7 @@ type Room struct {
 	EffectiveHostClientID int                   `json:"effective_host_client_id"`
 	Room                  rest.RoomInfo         `json:"room"`
 	Voice                 RoomVoice             `json:"voice"`
+	ShareGeneration       uint64                `json:"share_generation,omitempty"`
 	Share                 *RoomShare            `json:"share,omitempty"`
 	Members               map[string]RoomMember `json:"members"`
 	CreatedAt             time.Time             `json:"created_at"`
@@ -184,7 +215,15 @@ func cloneStringMap(src map[string]string) map[string]string {
 	return dst
 }
 
-func (r *Room) toView(now time.Time, includePrivate bool) rest.RoomView {
+func (r *Room) toView(now time.Time, includePrivate bool, includeHostSecrets bool) rest.RoomView {
+	roomInfo := r.Room
+	if !includePrivate {
+		roomInfo.LobbyCode = ""
+		roomInfo.ServerIP = ""
+		roomInfo.ServerPort = 0
+		roomInfo.MatchMakerIp = ""
+		roomInfo.MatchMakerPort = 0
+	}
 	view := rest.RoomView{
 		RoomID:                r.ID,
 		State:                 r.State,
@@ -192,7 +231,7 @@ func (r *Room) toView(now time.Time, includePrivate bool) rest.RoomView {
 		Visibility:            r.Visibility,
 		HostAccountID:         r.HostAccountID,
 		EffectiveHostClientID: r.EffectiveHostClientID,
-		Room:                  r.Room,
+		Room:                  roomInfo,
 		Voice: rest.RoomVoiceView{
 			Enabled:  r.Voice.Enabled,
 			Entitled: r.Voice.Entitled,
@@ -204,10 +243,25 @@ func (r *Room) toView(now time.Time, includePrivate bool) rest.RoomView {
 		ExpiresAt: r.ExpiresAt,
 	}
 	if r.Share != nil && now.Before(r.Share.ExpiresAt) {
-		view.Share = &rest.RoomShareView{
-			Available: true,
-			ExpiresAt: r.Share.ExpiresAt,
+		sv := &rest.RoomShareView{
+			Available:       true,
+			FriendsOpen:     r.Share.FriendsOpen,
+			ShareGeneration: r.Share.Generation,
+			ExpiresAt:       r.Share.ExpiresAt,
 		}
+		if includeHostSecrets {
+			if r.Share.FriendsOpen && r.Share.DiscordToken != "" {
+				sv.DiscordJoinURL = "/join/" + r.Share.DiscordToken
+			}
+			if r.Share.ActiveLink != nil && r.Share.ActiveLink.Token != "" && now.Before(r.Share.ActiveLink.ExpiresAt) {
+				sv.JoinLink = &rest.RoomJoinLinkView{
+					URL:       "/join/" + r.Share.ActiveLink.Token,
+					CreatedAt: r.Share.ActiveLink.CreatedAt,
+					ExpiresAt: r.Share.ActiveLink.ExpiresAt,
+				}
+			}
+		}
+		view.Share = sv
 	}
 	if includePrivate {
 		view.RoomKey = r.RoomKey
@@ -263,7 +317,7 @@ func (r *Room) snapshotFor(accountID string, now time.Time, includePrivate bool)
 		isHost = r.HostAccountID == accountID
 	}
 	return &rest.RoomSnapshotResponse{
-		Room:             r.toView(now, includePrivate),
+		Room:             r.toView(now, includePrivate, includePrivate && isHost),
 		SelfRole:         role,
 		IsAuthorizedHost: isHost,
 	}
@@ -273,6 +327,9 @@ func (r *Room) nextCheckScore(memberTimeout time.Duration) int64 {
 	earliest := r.ExpiresAt
 	if r.Voice.Lobby.Status == rest.VoiceLobbyStatusCreating && !r.Voice.Lobby.CreatingLeaseUntil.IsZero() && r.Voice.Lobby.CreatingLeaseUntil.Before(earliest) {
 		earliest = r.Voice.Lobby.CreatingLeaseUntil
+	}
+	if r.Share != nil && r.Share.ActiveLink != nil && !r.Share.ActiveLink.ExpiresAt.IsZero() && r.Share.ActiveLink.ExpiresAt.Before(earliest) {
+		earliest = r.Share.ActiveLink.ExpiresAt
 	}
 	for _, m := range r.Members {
 		due := m.LastSeenAt.Add(memberTimeout)
