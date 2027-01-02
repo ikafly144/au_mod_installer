@@ -14,12 +14,13 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/uicommon"
+	"github.com/ikafly144/au_mod_installer/v2/client/ui/uitheme"
 )
 
 type dropOverlay struct {
 	window   fyne.Window
 	root     fyne.CanvasObject
-	cardBg   *canvas.Rectangle
+	cardBg   *uitheme.ThemedRect
 	icon     *widget.Icon
 	title    *widget.Label
 	subtitle *widget.Label
@@ -32,10 +33,11 @@ func newDropOverlay(w fyne.Window) *dropOverlay {
 	cardMinSize := canvas.NewRectangle(color.Transparent)
 	cardMinSize.SetMinSize(fyne.NewSize(400, 160))
 
-	cardBg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-	cardBg.StrokeColor = theme.Color(theme.ColorNamePrimary)
+	cardBg := uitheme.NewThemedRect(theme.ColorNameBackground)
+	cardBg.StrokeName = theme.ColorNamePrimary
 	cardBg.StrokeWidth = 2
-	cardBg.CornerRadius = theme.InputRadiusSize() * 2
+	cardBg.CornerRadiusSizeName = theme.SizeNameInputRadius
+	cardBg.CornerRadiusScale = 2
 
 	icon := widget.NewIcon(theme.DocumentSaveIcon())
 	iconHolder := container.NewGridWrap(fyne.NewSize(40, 40), icon)
@@ -79,8 +81,7 @@ func (o *dropOverlay) Update(preview uicommon.DropPreview) {
 		return
 	}
 
-	o.cardBg.FillColor = theme.Color(theme.ColorNameBackground)
-	o.cardBg.StrokeColor = theme.Color(theme.ColorNamePrimary)
+	o.cardBg.Refresh()
 
 	switch preview.Kind {
 	case uicommon.DropPreviewProfileArchive:

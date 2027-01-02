@@ -101,7 +101,7 @@ type voiceBarSnapshot struct {
 type participantCard struct {
 	root               *fyne.Container
 	key                participantCardKey
-	cardBg             *canvas.Rectangle
+	cardBg             *uitheme.ThemedRect
 	iconImg            *canvas.Image
 	unconnectedOverlay *fyne.Container
 	localMuteBadge     *fyne.Container
@@ -442,8 +442,7 @@ func (vp *voicePanel) build() {
 	)
 	vp.controlsBox.Hide()
 
-	bg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	bg.CornerRadius = theme.InputRadiusSize()
+	bg := uitheme.NewThemedInputRadiusRect(theme.ColorNameInputBackground)
 
 	vp.root = container.NewStack(
 		bg,
@@ -937,8 +936,7 @@ func (vp *voicePanel) newParticipantCard(key participantCardKey) *participantCar
 		key: key,
 	}
 
-	iconAreaBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-	iconAreaBg.CornerRadius = uitheme.IconCornerRadius
+	iconAreaBg := uitheme.NewThemedSurfaceRect(theme.ColorNameInputBackground, uitheme.IconCornerRadius)
 	iconAreaBg.Resize(fyne.NewSquareSize(voiceGridIconAreaSize))
 	iconAreaBg.Move(fyne.NewPos(0, 0))
 
@@ -1041,10 +1039,7 @@ func (vp *voicePanel) newParticipantCard(key participantCardKey) *participantCar
 		vp.showParticipantControlDialog(card.lastPart.UserID)
 	})
 
-	card.cardBg = canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-	card.cardBg.CornerRadius = theme.InputRadiusSize()
-	card.cardBg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
-	card.cardBg.StrokeWidth = 1
+	card.cardBg = uitheme.NewThemedCardBg()
 
 	card.root = container.NewStack(card.cardBg, container.NewPadded(tappable))
 	return card
@@ -1058,10 +1053,12 @@ func (vp *voicePanel) updateParticipantCard(card *participantCard, p proximity.P
 	showSpeaking := !isUnconnected && p.IsSpeaking
 	if !card.hasSpeaking || card.lastSpeaking != showSpeaking {
 		if showSpeaking {
+			card.cardBg.StrokeName = ""
 			card.cardBg.StrokeColor = voiceSpeakingStrokeColor
 			card.cardBg.StrokeWidth = 2.5
 		} else {
-			card.cardBg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
+			card.cardBg.StrokeName = theme.ColorNameInputBorder
+			card.cardBg.StrokeColor = nil
 			card.cardBg.StrokeWidth = 1
 		}
 		card.cardBg.Refresh()

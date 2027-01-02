@@ -45,3 +45,21 @@ func TestClosableDialog_HeaderAndClose(t *testing.T) {
 		t.Fatalf("closedCount = %d after second Dismiss, want 1", closedCount)
 	}
 }
+
+func TestClosableDialog_ResizeRecentersWhenShown(t *testing.T) {
+	app := test.NewApp()
+	t.Cleanup(app.Quit)
+
+	w := app.NewWindow("test")
+	w.Resize(fyne.NewSize(800, 600))
+
+	d := NewClosableDialog("Settings", widget.NewLabel("body"), w)
+	d.Resize(fyne.NewSize(400, 200))
+	d.Show()
+
+	d.Resize(fyne.NewSize(600, 400))
+	pos := d.popup.Position()
+	if pos.X < 99 || pos.X > 101 || pos.Y < 99 || pos.Y > 101 {
+		t.Fatalf("popup.Position() = (%v, %v), want (100, 100)", pos.X, pos.Y)
+	}
+}

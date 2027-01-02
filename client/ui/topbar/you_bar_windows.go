@@ -59,6 +59,15 @@ type YouBar struct {
 
 // NewYouBar creates the right-aligned user profile and settings control bar.
 func NewYouBar(state *uicommon.State, avatars *uicommon.DiscordAvatarCache, onOpenSettings func()) *YouBar {
+	return NewYouBarWithWidth(state, avatars, onOpenSettings, uicommon.FriendsSidebarWidth)
+}
+
+// NewYouBarWithWidth creates the right-aligned user profile and settings control bar
+// constrained to width DIPs (defaulting to uicommon.FriendsSidebarWidth when <= 0).
+func NewYouBarWithWidth(state *uicommon.State, avatars *uicommon.DiscordAvatarCache, onOpenSettings func(), width float32) *YouBar {
+	if width <= 0 {
+		width = uicommon.FriendsSidebarWidth
+	}
 	y := &YouBar{
 		state:          state,
 		avatars:        avatars,
@@ -86,7 +95,7 @@ func NewYouBar(state *uicommon.State, avatars *uicommon.DiscordAvatarCache, onOp
 	settingsBtn.Importance = widget.LowImportance
 
 	barContent := container.NewBorder(nil, nil, nil, settingsBtn, y.profileTap)
-	y.root = uicommon.NewFixedWidthContainer(uicommon.FriendsSidebarWidth, barContent)
+	y.root = uicommon.NewFixedWidthContainer(width, barContent)
 
 	y.registerCallbacks()
 	y.Refresh()

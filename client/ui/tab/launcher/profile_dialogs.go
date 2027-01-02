@@ -271,8 +271,7 @@ func (l *Launcher) openProfileEditor(prof profile.Profile) {
 					l.refreshModThumbnailCanvas(currentThumb, modID, 64)
 				}
 			})
-			thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-			thumbBg.CornerRadius = uitheme.IconCornerRadius
+			thumbBg := uitheme.NewThemedSurfaceRect(theme.ColorNameInputBackground, uitheme.IconCornerRadius)
 			thumbArea := container.NewCenter(container.NewStack(thumbBg, container.NewCenter(thumb)))
 
 			label := widget.NewLabel(v.ModID + " (" + v.VersionID + ")")
@@ -517,8 +516,7 @@ func (l *Launcher) showProfileIconSelectionDialog(prof profile.Profile, onSelect
 		for _, modID := range modIDs {
 			thumb := l.newModThumbnailCanvas(modID, 88, uitheme.IconCornerRadius)
 			l.ensureModThumbnailLoaded(modID, modGrid.Refresh)
-			thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-			thumbBg.CornerRadius = uitheme.IconCornerRadius
+			thumbBg := uitheme.NewThemedSurfaceRect(theme.ColorNameInputBackground, uitheme.IconCornerRadius)
 
 			name := widget.NewLabel(modID)
 			name.Alignment = fyne.TextAlignCenter
@@ -541,10 +539,7 @@ func (l *Launcher) showProfileIconSelectionDialog(prof profile.Profile, onSelect
 				d.Dismiss()
 			})
 
-			itemBg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-			itemBg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
-			itemBg.StrokeWidth = 1
-			itemBg.CornerRadius = theme.InputRadiusSize()
+			itemBg := uitheme.NewThemedCardBg()
 			modGrid.Add(container.NewStack(itemBg, container.NewPadded(item)))
 		}
 		scroll := container.NewVScroll(modGrid)
@@ -581,8 +576,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 		l.ensureModThumbnailLoaded(modID, func() {
 			l.refreshModThumbnailCanvas(thumb, modID, 80)
 		})
-		thumbBg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
-		thumbBg.CornerRadius = uitheme.IconCornerRadius
+		thumbBg := uitheme.NewThemedSurfaceRect(theme.ColorNameInputBackground, uitheme.IconCornerRadius)
 		thumbArea := container.NewCenter(container.NewStack(thumbBg, container.NewCenter(thumb)))
 
 		titleLabel := widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -599,10 +593,7 @@ func (l *Launcher) showAddModDialog(onAdd func([]modmgr.ModVersion)) {
 		)
 
 		card := uicommon.NewTappableContainer(itemContent, onTap)
-		bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-		bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)
-		bg.StrokeWidth = 1
-		bg.CornerRadius = theme.InputRadiusSize()
+		bg := uitheme.NewThemedCardBg()
 		return container.NewStack(bg, container.NewPadded(card))
 	}
 

@@ -5,6 +5,7 @@ package ui
 import (
 	"context"
 	"log/slog"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -14,8 +15,7 @@ import (
 
 	"uuid"
 
-	"github.com/zzl/go-win32api/v2/win32"
-
+	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/win32ext"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/sidebar"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/launcher"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/repo"
@@ -28,10 +28,40 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/driver"
 	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/widget"
 )
+
+type resizeAwareStackLayout struct {
+	lastSize fyne.Size
+	onLayout func(fyne.Size)
+}
+
+func (l *resizeAwareStackLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	var minSize fyne.Size
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		minSize = minSize.Max(obj.MinSize())
+	}
+	return minSize
+}
+
+func (l *resizeAwareStackLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	pos := fyne.NewPos(0, 0)
+	for _, obj := range objects {
+		if obj == nil {
+			continue
+		}
+		obj.Move(pos)
+		obj.Resize(size)
+	}
+	if l.onLayout != nil && size != l.lastSize {
+		l.lastSize = size
+		l.onLayout(size)
+	}
+}
 
 type Config struct {
 	stateOptions []uicommon.Option
@@ -72,17 +102,21 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	state.SharedArchive = sharedArchive
 
 	var (
-		initOnce             sync.Once
-		textDropCleanup      func()
-		launcherTabInst      *launcher.Launcher
-		dropOverlayInst      *dropOverlay
-		friendsSidebar       *sidebar.FriendsSidebar
-		topBar               *topbar.TopBar
-		settingsInst         *settings.Settings
-		settingsContent      fyne.CanvasObject
-		settingsModalOpen    bool
-		activeSettingsModal  *uicommon.ClosableDialog
-		settingsListenerOnce sync.Once
+		initOnce                sync.Once
+		windowInitialized       bool
+		lastNormalWindowSize    fyne.Size
+		textDropCleanup         func()
+		launcherTabInst         *launcher.Launcher
+		dropOverlayInst         *dropOverlay
+		friendsSidebar          *sidebar.FriendsSidebar
+		topBar                  *topbar.TopBar
+		settingsInst            *settings.Settings
+		settingsContent         fyne.CanvasObject
+		settingsModalOpen       bool
+		activeSettingsModal     *uicommon.ClosableDialog
+		settingsListenerOnce    sync.Once
+		pendingDisplayScale     float32
+		lastSettingsModalTarget fyne.Size
 	)
 
 	// Set fallback handlers for IPC before stateInits (which starts the IPC listener)
@@ -188,6 +222,22 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			mainContentStack.Refresh()
 		}
 
+		syncSettingsModalSize := func() {
+			if activeSettingsModal == nil || w.Canvas() == nil {
+				return
+			}
+			avail := w.Canvas().Size()
+			if _, hasWin32Ext := w.(win32ext.Win32Window); hasWin32Ext && !w.FullScreen() && topBar != nil {
+				avail.Height = max(avail.Height-topBar.TitleBarHeight(), float32(1))
+			}
+			target := uicommon.SettingsModalSize(avail)
+			if target == lastSettingsModalTarget {
+				return
+			}
+			lastSettingsModalTarget = target
+			activeSettingsModal.Resize(target)
+		}
+
 		openSettingsModal := func() {
 			if settingsModalOpen {
 				return
@@ -195,19 +245,39 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			if settingsInst == nil {
 				settingsInst = settings.NewSettings(state)
 				settingsInst.SetOnDisplayScaleApplied(func(scale float32) {
-					uicommon.ApplyScaledMainWindowSize(w, scale)
-					fyne.Do(func() {
-						if activeSettingsModal != nil {
-							activeSettingsModal.Resize(uicommon.SettingsModalSize(uicommon.ScaledMainWindowSize(scale)))
-						}
-					})
+					cur := fyne.CurrentApp().Settings().Scale()
+					if cur <= 0 {
+						cur = 1
+					}
+					if math.Abs(float64(cur-scale)) < 0.001 {
+						pendingDisplayScale = 0
+						uicommon.ApplyScaledMainWindowSize(w, scale)
+						fyne.Do(func() {
+							lastSettingsModalTarget = fyne.Size{}
+							syncSettingsModalSize()
+						})
+						return
+					}
+					pendingDisplayScale = scale
 				})
 				settingsListenerOnce.Do(func() {
-					fyne.CurrentApp().Settings().AddListener(func(fyne.Settings) {
+					fyne.CurrentApp().Settings().AddListener(func(s fyne.Settings) {
+						appliedScale := s.Scale()
+						if appliedScale <= 0 {
+							appliedScale = 1
+						}
 						fyne.Do(func() {
-							if activeSettingsModal != nil && w.Canvas() != nil {
-								activeSettingsModal.Resize(uicommon.SettingsModalSize(w.Canvas().Size()))
+							if pendingDisplayScale > 0 && math.Abs(float64(appliedScale-pendingDisplayScale)) < 0.001 {
+								pendingDisplayScale = 0
+								uicommon.ApplyScaledMainWindowSize(w, appliedScale)
+								fyne.Do(func() {
+									lastSettingsModalTarget = fyne.Size{}
+									syncSettingsModalSize()
+								})
+								return
 							}
+							lastSettingsModalTarget = fyne.Size{}
+							syncSettingsModalSize()
 						})
 					})
 				})
@@ -230,15 +300,19 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			d.SetOnClosed(func() {
 				settingsModalOpen = false
 				activeSettingsModal = nil
+				lastSettingsModalTarget = fyne.Size{}
 				state.StopVoiceTests()
 			})
-			if w.Canvas() != nil {
-				d.Resize(uicommon.SettingsModalSize(w.Canvas().Size()))
-			}
+			lastSettingsModalTarget = fyne.Size{}
+			syncSettingsModalSize()
 			d.Show()
 		}
 
-		topBar = topbar.NewTopBar(state, avatarCache, onSelectTab, openSettingsModal)
+		extWin, hasWin32Ext := w.(win32ext.Win32Window)
+		topBar = topbar.NewTopBarWithOptions(state, avatarCache, onSelectTab, openSettingsModal, topbar.Options{
+			CustomTitleBar:      hasWin32Ext,
+			CaptionButtonsWidth: 3 * 46,
+		})
 
 		w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 			if state.OnDroppedURIs != nil {
@@ -248,8 +322,32 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 
 		minSizeSpacer := canvas.NewRectangle(color.Transparent)
 		minSizeSpacer.SetMinSize(fyne.NewSize(uicommon.MinWindowWidth, uicommon.MinWindowHeight))
-		layoutRoot := container.NewBorder(topBar.Object(), nil, nil, friendsSidebar.Object(), mainContentStack)
-		w.SetContent(container.NewStack(minSizeSpacer, layoutRoot))
+		var layoutRoot fyne.CanvasObject
+		if hasWin32Ext {
+			w.SetPadded(false)
+			body := container.NewPadded(container.NewBorder(nil, nil, nil, friendsSidebar.Object(), mainContentStack))
+			layoutRoot = container.NewBorder(topBar.Object(), nil, nil, nil, body)
+			extWin.SetCustomTitleBar(win32ext.TitleBarConfig{
+				Enabled:               true,
+				HeightDIP:             46,
+				CaptionButtonWidthDIP: 46,
+				HeightProvider:        topBar.TitleBarHeight,
+			})
+		} else {
+			layoutRoot = container.NewBorder(topBar.Object(), nil, nil, friendsSidebar.Object(), mainContentStack)
+		}
+		w.SetContent(container.New(&resizeAwareStackLayout{
+			onLayout: func(size fyne.Size) {
+				if windowInitialized && size.Width > 0 && size.Height > 0 && uicommon.IsMainWindowNormal(w) {
+					if c := w.Canvas(); c != nil {
+						if cs := c.Size(); cs.Width > 0 && cs.Height > 0 {
+							lastNormalWindowSize = cs
+						}
+					}
+				}
+				syncSettingsModalSize()
+			},
+		}, minSizeSpacer, layoutRoot))
 		w.SetFixedSize(false)
 
 		dropOverlayInst = newDropOverlay(w)
@@ -272,7 +370,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 	}
 
 	state.ShowWindow = func() {
+		justInitialized := false
 		initOnce.Do(func() {
+			justInitialized = true
 			buildFullUI()
 			w.Show()
 			state.SetWindowVisible(true)
@@ -284,61 +384,58 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			} else {
 				textDropCleanup = cleanup
 			}
-			if uicommon.RestoreMainWindowSize(w) {
-				w.CenterOnScreen()
-			}
+			restoredNormal, _ := uicommon.RestoreMainWindowState(w)
+			lastNormalWindowSize = restoredNormal
+			windowInitialized = true
 		})
 
-		w.Show()
-		state.SetWindowVisible(true)
+		if !justInitialized {
+			w.Show()
+			state.SetWindowVisible(true)
+		}
 		w.RequestFocus()
 		if state.Core != nil && state.Core.DiscordService != nil {
 			state.Core.DiscordService.SetIdleActivityEnabled(true)
 		}
-		if nw, ok := w.(driver.NativeWindow); ok {
-			nw.RunNative(func(context any) {
-				if winCtx, ok := context.(driver.WindowsWindowContext); ok {
-					hwnd := win32.HWND(winCtx.HWND)
-					win32.ShowWindow(hwnd, win32.SW_RESTORE)
-					_, _ = win32.SetWindowPos(hwnd, win32.HWND_TOPMOST, 0, 0, 0, 0, win32.SWP_NOMOVE|win32.SWP_NOSIZE|win32.SWP_SHOWWINDOW)
-					_, _ = win32.SetWindowPos(hwnd, win32.HWND_NOTOPMOST, 0, 0, 0, 0, win32.SWP_NOMOVE|win32.SWP_NOSIZE|win32.SWP_SHOWWINDOW)
-					win32.SetForegroundWindow(hwnd)
-					_, _ = win32.BringWindowToTop(hwnd)
-				}
-			})
-		}
+		uicommon.BringMainWindowToFront(w)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	if state.Core != nil && state.Core.Voice != nil {
 		state.Core.Voice.InitSubsystem(ctx, state.ProximitySimEnabled)
 	}
+	var closeOnce sync.Once
 	onClosed := func() {
-		state.SetWindowVisible(false)
-		if state.Core != nil && state.Core.Voice != nil {
-			state.Core.Voice.ShutdownSubsystem()
-		}
-		if state.Core != nil && state.Core.Invites != nil {
-			state.Core.Invites.Close()
-		}
-		if friendsSidebar != nil {
-			friendsSidebar.Close()
-		}
-		if topBar != nil {
-			topBar.Close()
-		}
-		state.InvokeCloseIPC()
-		if state.Core != nil && state.Core.DiscordService != nil {
-			state.Core.DiscordService.SetIdleActivityEnabled(false)
-		}
-		uicommon.SaveMainWindowSize(w)
-		if dropOverlayInst != nil {
-			dropOverlayInst.Hide()
-		}
-		if textDropCleanup != nil {
-			textDropCleanup()
-		}
-		cancel()
+		closeOnce.Do(func() {
+			wasVisible := state.IsWindowVisible()
+			state.SetWindowVisible(false)
+			if windowInitialized && wasVisible {
+				uicommon.SaveMainWindowState(w, lastNormalWindowSize)
+			}
+			if state.Core != nil && state.Core.Voice != nil {
+				state.Core.Voice.ShutdownSubsystem()
+			}
+			if state.Core != nil && state.Core.Invites != nil {
+				state.Core.Invites.Close()
+			}
+			if friendsSidebar != nil {
+				friendsSidebar.Close()
+			}
+			if topBar != nil {
+				topBar.Close()
+			}
+			state.InvokeCloseIPC()
+			if state.Core != nil && state.Core.DiscordService != nil {
+				state.Core.DiscordService.SetIdleActivityEnabled(false)
+			}
+			if dropOverlayInst != nil {
+				dropOverlayInst.Hide()
+			}
+			if textDropCleanup != nil {
+				textDropCleanup()
+			}
+			cancel()
+		})
 	}
 
 	setupSystemTray(w, state, onClosed)
@@ -357,7 +454,9 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			if dropOverlayInst != nil {
 				dropOverlayInst.Hide()
 			}
-			uicommon.SaveMainWindowSize(w)
+			if windowInitialized {
+				uicommon.SaveMainWindowState(w, lastNormalWindowSize)
+			}
 			w.Hide()
 			state.SetWindowVisible(false)
 			if state.Core != nil && state.Core.DiscordService != nil {

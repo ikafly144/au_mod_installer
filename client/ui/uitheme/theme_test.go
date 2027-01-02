@@ -243,3 +243,58 @@ func TestIconCornerRadius(t *testing.T) {
 	assert.Equal(t, float32(4), InnerIconCornerRadius(2))
 	assert.Equal(t, float32(0), InnerIconCornerRadius(10))
 }
+
+func TestThemedRectAndCircleThemeSwitch(t *testing.T) {
+	a := test.NewTempApp(t)
+	a.Settings().SetTheme(NewAppTheme(lightTestTheme()))
+
+	card := NewThemedCardBg()
+	cardRenderer := test.WidgetRenderer(card).(*themedRectRenderer)
+	card.Resize(fyne.NewSize(100, 50))
+	assert.Equal(t, theme.Color(theme.ColorNameBackground), cardRenderer.rect.FillColor)
+	assert.Equal(t, theme.Color(theme.ColorNameInputBorder), cardRenderer.rect.StrokeColor)
+	assert.Equal(t, theme.InputRadiusSize(), cardRenderer.rect.CornerRadius)
+	assert.Equal(t, fyne.NewSize(100, 50), cardRenderer.rect.Size())
+
+	surface := NewThemedSurfaceRect(theme.ColorNameInputBackground, IconCornerRadius)
+	surface.SetMinSize(fyne.NewSquareSize(40))
+	surfaceRenderer := test.WidgetRenderer(surface).(*themedRectRenderer)
+	assert.Equal(t, fyne.NewSquareSize(40), surface.MinSize())
+	assert.Equal(t, theme.Color(theme.ColorNameInputBackground), surfaceRenderer.rect.FillColor)
+	assert.Equal(t, IconCornerRadius, surfaceRenderer.rect.CornerRadius)
+
+	statusColor := color.NRGBA{R: 0x22, G: 0xAA, B: 0x44, A: 0xFF}
+	dot := NewStatusDot(statusColor, theme.ColorNameBackground, 2)
+	dotRenderer := test.WidgetRenderer(dot).(*themedCircleRenderer)
+	assert.Equal(t, statusColor, dotRenderer.circle.FillColor)
+	assert.Equal(t, theme.Color(theme.ColorNameBackground), dotRenderer.circle.StrokeColor)
+	assert.Equal(t, float32(2), dotRenderer.circle.StrokeWidth)
+
+	lightBg := theme.Color(theme.ColorNameBackground)
+	lightBorder := theme.Color(theme.ColorNameInputBorder)
+	lightInputBg := theme.Color(theme.ColorNameInputBackground)
+
+	// Switch to dark theme and verify colors update on Refresh.
+	a.Settings().SetTheme(NewAppTheme(darkTestTheme()))
+	card.Refresh()
+	surface.Refresh()
+	dot.Refresh()
+
+	assert.NotEqual(t, lightBg, cardRenderer.rect.FillColor)
+	assert.Equal(t, theme.Color(theme.ColorNameBackground), cardRenderer.rect.FillColor)
+	assert.NotEqual(t, lightBorder, cardRenderer.rect.StrokeColor)
+	assert.Equal(t, theme.Color(theme.ColorNameInputBorder), cardRenderer.rect.StrokeColor)
+	assert.NotEqual(t, lightInputBg, surfaceRenderer.rect.FillColor)
+	assert.Equal(t, theme.Color(theme.ColorNameInputBackground), surfaceRenderer.rect.FillColor)
+	assert.Equal(t, statusColor, dotRenderer.circle.FillColor)
+	assert.Equal(t, theme.Color(theme.ColorNameBackground), dotRenderer.circle.StrokeColor)
+
+	// Explicit color override takes precedence over theme name, and clearing restores theme lookup.
+	customStroke := color.NRGBA{R: 0x2B, G: 0x8A, B: 0x4A, A: 0xFF}
+	card.StrokeColor = customStroke
+	card.Refresh()
+	assert.Equal(t, customStroke, cardRenderer.rect.StrokeColor)
+	card.StrokeColor = nil
+	card.Refresh()
+	assert.Equal(t, theme.Color(theme.ColorNameInputBorder), cardRenderer.rect.StrokeColor)
+}
