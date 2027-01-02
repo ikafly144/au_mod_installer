@@ -3,8 +3,11 @@
 package fyned2d
 
 import (
+	"os"
+	"os/signal"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -22,11 +25,6 @@ const (
 	hwndMessage     = ^uintptr(2) // (HWND)-3
 )
 
-type queuedTask struct {
-	fn   func()
-	done chan struct{}
-}
-
 type d2dDriver struct {
 	hInstance uintptr
 	dev       *native.Device
@@ -38,15 +36,16 @@ type d2dDriver struct {
 	animation           driverkit.AnimationRunner
 	currentKeyModifiers fyne.KeyModifier
 
-	taskMu sync.Mutex
-	tasks  []queuedTask
+	tasks *TaskQueue
 
 	quitOnce sync.Once
-	running  bool
+	quitting atomic.Bool
 
-	systrayMenu   *fyne.Menu
-	systrayIcon   fyne.Resource
-	systrayWindow fyne.Window
+	systrayStarted  bool
+	systrayStopOnce sync.Once
+	systrayMenu     *fyne.Menu
+	systrayIcon     fyne.Resource
+	systrayWindow   fyne.Window
 }
 
 var (
@@ -72,6 +71,11 @@ func NewDriver() fyne.Driver {
 		hInstance:     hInstance,
 		windowsByHWND: make(map[uintptr]*d2dWindow),
 	}
+	d.tasks = NewTaskQueue(func() {
+		if d.msgHwnd != 0 {
+			_, _, _ = procPostMessageW.Call(d.msgHwnd, wmAppRun, 0, 0)
+		}
+	})
 	activeDriver = d
 
 	dev, err := native.NewDevice()
@@ -155,24 +159,13 @@ func d2dWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 }
 
 func (d *d2dDriver) drainTasks() {
-	d.taskMu.Lock()
-	if len(d.tasks) == 0 {
-		d.taskMu.Unlock()
-		return
-	}
-	batch := d.tasks
-	d.tasks = nil
-	d.taskMu.Unlock()
-
-	for _, t := range batch {
-		t.fn()
-		if t.done != nil {
-			close(t.done)
-		}
+	if d.tasks != nil {
+		d.tasks.Drain()
 	}
 }
 
 func (d *d2dDriver) tickAndPaint() {
+	d.drainTasks()
 	d.animation.TickAnimations()
 	anyRefreshed := false
 	for _, fw := range d.windows {
@@ -199,7 +192,9 @@ func (d *d2dDriver) CreateSplashWindow() fyne.Window {
 }
 
 func (d *d2dDriver) AllWindows() []fyne.Window {
-	return d.windows
+	out := make([]fyne.Window, len(d.windows))
+	copy(out, d.windows)
+	return out
 }
 
 func (d *d2dDriver) removeWindow(target *d2dWindow) {
@@ -261,7 +256,7 @@ func (d *d2dDriver) DoubleTapDelay() time.Duration {
 
 func (d *d2dDriver) SetDisableScreenBlanking(bool) {}
 
-func (d *d2dDriver) DoFromGoroutine(fn func(), wait bool) {
+func (d *d2dDriver) runOnMainSync(fn func()) {
 	if fn == nil {
 		return
 	}
@@ -269,36 +264,37 @@ func (d *d2dDriver) DoFromGoroutine(fn func(), wait bool) {
 		fn()
 		return
 	}
-	var done chan struct{}
-	if wait {
-		done = make(chan struct{})
-	}
-	d.taskMu.Lock()
-	d.tasks = append(d.tasks, queuedTask{fn: fn, done: done})
-	d.taskMu.Unlock()
-
-	if d.msgHwnd != 0 {
-		_, _, _ = procPostMessageW.Call(d.msgHwnd, wmAppRun, 0, 0)
-	}
-	if done != nil {
-		<-done
-	}
+	d.DoFromGoroutine(fn, true)
 }
 
-func (d *d2dDriver) SetSystemTrayMenu(m *fyne.Menu) {
-	d.systrayMenu = m
+func (d *d2dDriver) DoFromGoroutine(fn func(), wait bool) {
+	if d.tasks == nil {
+		if fn != nil {
+			fn()
+		}
+		return
+	}
+	d.tasks.Do(fn, wait, driverkit.IsMainGoroutine())
 }
 
-func (d *d2dDriver) SetSystemTrayIcon(icon fyne.Resource) {
-	d.systrayIcon = icon
-}
+func (d *d2dDriver) catchTerm(stop <-chan struct{}) {
+	terminateSignal := make(chan os.Signal, 1)
+	signal.Notify(terminateSignal, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(terminateSignal)
 
-func (d *d2dDriver) SetSystemTrayWindow(w fyne.Window) {
-	d.systrayWindow = w
+	select {
+	case <-terminateSignal:
+		d.Quit()
+	case <-stop:
+	}
 }
 
 func (d *d2dDriver) Run() {
-	d.running = true
+	if d.tasks.IsRunning() {
+		return
+	}
+	d.tasks.SetRunning(true)
+
 	if a := fyne.CurrentApp(); a != nil {
 		a.Settings().AddListener(func(s fyne.Settings) {
 			driverkit.ResetThemeCaches()
@@ -313,24 +309,35 @@ func (d *d2dDriver) Run() {
 		driverkit.TriggerEnteredForeground(a)
 	}
 
-	if d.msgHwnd != 0 {
-		_, _, _ = procSetTimer.Call(d.msgHwnd, timerRenderID, timerRenderMs, 0)
-	}
+	stopSig := make(chan struct{})
+	go d.catchTerm(stopSig)
 
-	var m winMsg
-	for {
-		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(r) <= 0 {
-			break
+	if !d.quitting.Load() {
+		if d.msgHwnd != 0 {
+			_, _, _ = procSetTimer.Call(d.msgHwnd, timerRenderID, timerRenderMs, 0)
 		}
-		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+
+		var m winMsg
+		for {
+			r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+			if int32(r) <= 0 {
+				break
+			}
+			_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+			_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		}
 	}
 
-	d.running = false
+	d.tasks.SetRunning(false)
+	close(stopSig)
 	if d.msgHwnd != 0 {
 		_, _, _ = procKillTimer.Call(d.msgHwnd, timerRenderID)
 	}
+	d.stopSystray()
+	for _, fw := range d.AllWindows() {
+		fw.Close()
+	}
+	d.tasks.DrainAndStop()
 	if a := fyne.CurrentApp(); a != nil {
 		driverkit.TriggerExitedForeground(a)
 		driverkit.TriggerStopped(a)
@@ -348,8 +355,10 @@ func (d *d2dDriver) Run() {
 }
 
 func (d *d2dDriver) Quit() {
+	d.quitting.Store(true)
 	d.quitOnce.Do(func() {
 		post := func() {
+			d.stopSystray()
 			_, _, _ = procPostQuitMessage.Call(0)
 		}
 		if driverkit.IsMainGoroutine() {
