@@ -72,6 +72,7 @@ struct F2DSurface {
 
 struct F2DBitmap {
     ID2D1Bitmap1 *bitmap;
+    ID2D1BitmapBrush *brush;
     uint32_t width;
     uint32_t height;
 };
@@ -841,6 +842,7 @@ void f2d_bitmap_destroy(F2DBitmap *bmp) {
     if (bmp == nullptr) {
         return;
     }
+    safe_release(&bmp->brush);
     safe_release(&bmp->bitmap);
     free(bmp);
 }
@@ -890,6 +892,96 @@ int32_t f2d_draw_bitmap(
         ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
         : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
     static_cast<ID2D1RenderTarget *>(surf->d2dContext)->DrawBitmap(bmp->bitmap, &dst, opacity, mode, srcPtr);
+    return F2D_OK;
+}
+
+int32_t f2d_draw_bitmap_rounded(
+    F2DSurface *surf,
+    F2DBitmap *bmp,
+    float dst_x,
+    float dst_y,
+    float dst_w,
+    float dst_h,
+    float corner_radius,
+    float opacity,
+    int32_t interp_mode,
+    int32_t has_src,
+    float src_x,
+    float src_y,
+    float src_w,
+    float src_h) {
+
+    if (surf == nullptr || surf->d2dContext == nullptr || bmp == nullptr || bmp->bitmap == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    if (dst_w <= 0.0f || dst_h <= 0.0f || opacity <= 0.0f) {
+        return F2D_OK;
+    }
+    if (corner_radius <= 0.0f) {
+        return f2d_draw_bitmap(surf, bmp, dst_x, dst_y, dst_w, dst_h, opacity, interp_mode, has_src, src_x, src_y, src_w, src_h);
+    }
+    if (opacity > 1.0f) {
+        opacity = 1.0f;
+    }
+
+    if (has_src == 0) {
+        src_x = 0.0f;
+        src_y = 0.0f;
+        src_w = static_cast<float>(bmp->width);
+        src_h = static_cast<float>(bmp->height);
+    }
+    if (src_w <= 0.0f || src_h <= 0.0f) {
+        return F2D_OK;
+    }
+
+    float max_r = (dst_w < dst_h ? dst_w : dst_h) * 0.5f;
+    if (corner_radius > max_r) {
+        corner_radius = max_r;
+    }
+
+    D2D1_BITMAP_INTERPOLATION_MODE mode = (interp_mode == F2D_INTERP_NEAREST)
+        ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+
+    float scaleX = dst_w / src_w;
+    float scaleY = dst_h / src_h;
+    D2D1_MATRIX_3X2_F transform;
+    transform._11 = scaleX;
+    transform._12 = 0.0f;
+    transform._21 = 0.0f;
+    transform._22 = scaleY;
+    transform._31 = dst_x - src_x * scaleX;
+    transform._32 = dst_y - src_y * scaleY;
+
+    if (bmp->brush == nullptr) {
+        D2D1_BITMAP_BRUSH_PROPERTIES bbProps;
+        bbProps.extendModeX = D2D1_EXTEND_MODE_CLAMP;
+        bbProps.extendModeY = D2D1_EXTEND_MODE_CLAMP;
+        bbProps.interpolationMode = mode;
+
+        D2D1_BRUSH_PROPERTIES brushProps;
+        brushProps.opacity = opacity;
+        brushProps.transform = transform;
+
+        HRESULT hr = static_cast<ID2D1RenderTarget *>(surf->d2dContext)->CreateBitmapBrush(
+            bmp->bitmap, &bbProps, &brushProps, &bmp->brush);
+        if (FAILED(hr)) {
+            return map_hr(hr);
+        }
+    } else {
+        bmp->brush->SetInterpolationMode(mode);
+        bmp->brush->SetOpacity(opacity);
+        bmp->brush->SetTransform(&transform);
+    }
+
+    D2D1_ROUNDED_RECT rr;
+    rr.rect.left = dst_x;
+    rr.rect.top = dst_y;
+    rr.rect.right = dst_x + dst_w;
+    rr.rect.bottom = dst_y + dst_h;
+    rr.radiusX = corner_radius;
+    rr.radiusY = corner_radius;
+    surf->d2dContext->FillRoundedRectangle(&rr, bmp->brush);
     return F2D_OK;
 }
 

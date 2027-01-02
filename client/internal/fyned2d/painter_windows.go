@@ -436,6 +436,8 @@ func (p *d2dPainter) drawImage(img *canvas.Image, pos fyne.Position, size fyne.S
 	}
 
 	dstX, dstY, dstW, dstH := pos.X, pos.Y, size.Width, size.Height
+	var hasSrc bool
+	var srcX, srcY, srcW, srcH float32
 	switch img.FillMode {
 	case canvas.ImageFillContain:
 		imgAspect := natW / natH
@@ -461,7 +463,6 @@ func (p *d2dPainter) drawImage(img *canvas.Image, pos fyne.Position, size fyne.S
 	case canvas.ImageFillCover:
 		imgAspect := natW / natH
 		boxAspect := size.Width / size.Height
-		var srcX, srcY, srcW, srcH float32
 		if imgAspect > boxAspect {
 			srcH = natH
 			srcW = natH * boxAspect
@@ -471,11 +472,31 @@ func (p *d2dPainter) drawImage(img *canvas.Image, pos fyne.Position, size fyne.S
 			srcH = natW / boxAspect
 			srcY = (natH - srcH) / 2
 		}
-		_ = p.surf.DrawBitmapRegion(cb.bmp, dstX, dstY, dstW, dstH, srcX, srcY, srcW, srcH, opacity, interp)
+		hasSrc = true
+	}
+
+	radius := img.CornerRadius
+	if radius > 0 {
+		maxR := driverkit.GetMaximumRadius(fyne.NewSize(dstW, dstH))
+		if radius > maxR {
+			radius = maxR
+		}
+	}
+
+	if hasSrc {
+		if radius > 0 {
+			_ = p.surf.DrawBitmapRegionRounded(cb.bmp, dstX, dstY, dstW, dstH, radius, srcX, srcY, srcW, srcH, opacity, interp)
+		} else {
+			_ = p.surf.DrawBitmapRegion(cb.bmp, dstX, dstY, dstW, dstH, srcX, srcY, srcW, srcH, opacity, interp)
+		}
 		return
 	}
 
-	_ = p.surf.DrawBitmap(cb.bmp, dstX, dstY, dstW, dstH, opacity, interp)
+	if radius > 0 {
+		_ = p.surf.DrawBitmapRounded(cb.bmp, dstX, dstY, dstW, dstH, radius, opacity, interp)
+	} else {
+		_ = p.surf.DrawBitmap(cb.bmp, dstX, dstY, dstW, dstH, opacity, interp)
+	}
 }
 
 func (p *d2dPainter) drawRaster(r *canvas.Raster, pos fyne.Position, size fyne.Size) {

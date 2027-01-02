@@ -400,6 +400,42 @@ func (s *Surface) DrawBitmapRegion(bmp *Bitmap, dstX, dstY, dstW, dstH, srcX, sr
 	return checkResult("f2d_draw_bitmap", rc)
 }
 
+// DrawBitmapRounded draws the full bitmap clipped to a rounded rectangle in DIPs.
+func (s *Surface) DrawBitmapRounded(bmp *Bitmap, dstX, dstY, dstW, dstH, cornerRadius, opacity float32, interp InterpolationMode) error {
+	if s == nil || s.ptr == nil {
+		return errors.New("fyned2d: surface is closed")
+	}
+	if bmp == nil || bmp.ptr == nil {
+		return errors.New("fyned2d: bitmap is closed")
+	}
+	rc := C.f2d_draw_bitmap_rounded(
+		s.ptr,
+		bmp.ptr,
+		C.float(dstX), C.float(dstY), C.float(dstW), C.float(dstH),
+		C.float(cornerRadius), C.float(opacity), C.int32_t(interp),
+		0, 0, 0, 0, 0,
+	)
+	return checkResult("f2d_draw_bitmap_rounded", rc)
+}
+
+// DrawBitmapRegionRounded draws a sub-rectangle of bmp (in bitmap pixels) clipped to a rounded rectangle in DIPs.
+func (s *Surface) DrawBitmapRegionRounded(bmp *Bitmap, dstX, dstY, dstW, dstH, cornerRadius, srcX, srcY, srcW, srcH, opacity float32, interp InterpolationMode) error {
+	if s == nil || s.ptr == nil {
+		return errors.New("fyned2d: surface is closed")
+	}
+	if bmp == nil || bmp.ptr == nil {
+		return errors.New("fyned2d: bitmap is closed")
+	}
+	rc := C.f2d_draw_bitmap_rounded(
+		s.ptr,
+		bmp.ptr,
+		C.float(dstX), C.float(dstY), C.float(dstW), C.float(dstH),
+		C.float(cornerRadius), C.float(opacity), C.int32_t(interp),
+		1, C.float(srcX), C.float(srcY), C.float(srcW), C.float(srcH),
+	)
+	return checkResult("f2d_draw_bitmap_rounded", rc)
+}
+
 // DrawText renders UTF-16 text via DirectWrite with color emoji enabled (leading alignment).
 // When noWrap is true, text stays on a single line with ellipsis trimming.
 func (s *Surface) DrawText(text, fontFamily string, fontSize float32, bold, italic, noWrap bool, x, y, maxWidth, maxHeight float32, color Color) error {
