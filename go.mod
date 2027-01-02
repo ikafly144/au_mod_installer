@@ -128,4 +128,4 @@ ignore (
 	static/
 )
 
-replace fyne.io/fyne/v2 => github.com/ikafly144/fyne/v2 v2.8.6-0.20270102135725-3e0f3c320a8f
+replace fyne.io/fyne/v2 => github.com/ikafly144/fyne/v2 v2.8.6-0.20270102184127-248adcb08427
