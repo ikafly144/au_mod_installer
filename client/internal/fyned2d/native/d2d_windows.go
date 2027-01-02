@@ -28,6 +28,38 @@ type Surface struct {
 	ptr *C.F2DSurface
 }
 
+// Bitmap owns a GPU-side Direct2D bitmap created on a Surface.
+type Bitmap struct {
+	ptr    *C.F2DBitmap
+	width  uint32
+	height uint32
+}
+
+// Width returns the bitmap width in pixels.
+func (b *Bitmap) Width() uint32 {
+	if b == nil {
+		return 0
+	}
+	return b.width
+}
+
+// Height returns the bitmap height in pixels.
+func (b *Bitmap) Height() uint32 {
+	if b == nil {
+		return 0
+	}
+	return b.height
+}
+
+// Close releases the underlying Direct2D bitmap resource.
+func (b *Bitmap) Close() {
+	if b == nil || b.ptr == nil {
+		return
+	}
+	C.f2d_bitmap_destroy(b.ptr)
+	b.ptr = nil
+}
+
 func checkResult(op string, code C.int32_t) error {
 	if code == C.F2D_OK {
 		return nil
@@ -210,6 +242,22 @@ func (s *Surface) SetTextAntialiasMode(mode TextAntialiasMode) {
 	C.f2d_surface_set_text_aa(s.ptr, C.int32_t(mode))
 }
 
+// PushClip pushes an axis-aligned clip rectangle in DIPs onto the Direct2D context stack.
+func (s *Surface) PushClip(x, y, w, h float32) {
+	if s == nil || s.ptr == nil {
+		return
+	}
+	C.f2d_push_clip(s.ptr, C.float(x), C.float(y), C.float(w), C.float(h))
+}
+
+// PopClip pops the most recently pushed axis-aligned clip rectangle.
+func (s *Surface) PopClip() {
+	if s == nil || s.ptr == nil {
+		return
+	}
+	C.f2d_pop_clip(s.ptr)
+}
+
 // DrawRoundedRect draws a filled and/or stroked rounded rectangle in DIPs.
 func (s *Surface) DrawRoundedRect(x, y, w, h, rx, ry float32, fill, stroke Color, strokeWidth float32) error {
 	if s == nil || s.ptr == nil {
@@ -250,9 +298,117 @@ func (s *Surface) DrawLine(x1, y1, x2, y2 float32, color Color, strokeWidth floa
 	return checkResult("f2d_draw_line", rc)
 }
 
-// DrawText renders UTF-16 text via DirectWrite with color emoji enabled.
+// DrawLinearGradient fills the given rectangle with a two-stop linear gradient in DIPs.
+func (s *Surface) DrawLinearGradient(x, y, w, h, startX, startY, endX, endY float32, startColor, endColor Color) error {
+	if s == nil || s.ptr == nil {
+		return errors.New("fyned2d: surface is closed")
+	}
+	rc := C.f2d_draw_linear_gradient(
+		s.ptr,
+		C.float(x), C.float(y), C.float(w), C.float(h),
+		C.float(startX), C.float(startY), C.float(endX), C.float(endY),
+		toCColor(startColor), toCColor(endColor),
+	)
+	return checkResult("f2d_draw_linear_gradient", rc)
+}
+
+// DrawRadialGradient fills the given rectangle with a two-stop radial gradient in DIPs.
+func (s *Surface) DrawRadialGradient(x, y, w, h, centerX, centerY, offsetX, offsetY, radiusX, radiusY float32, startColor, endColor Color) error {
+	if s == nil || s.ptr == nil {
+		return errors.New("fyned2d: surface is closed")
+	}
+	rc := C.f2d_draw_radial_gradient(
+		s.ptr,
+		C.float(x), C.float(y), C.float(w), C.float(h),
+		C.float(centerX), C.float(centerY), C.float(offsetX), C.float(offsetY),
+		C.float(radiusX), C.float(radiusY),
+		toCColor(startColor), toCColor(endColor),
+	)
+	return checkResult("f2d_draw_radial_gradient", rc)
+}
+
+// NewBitmapBGRA uploads tightly packed premultiplied BGRA8 pixels to a Direct2D bitmap.
+func (s *Surface) NewBitmapBGRA(premulBGRA []byte, width, height uint32) (*Bitmap, error) {
+	if s == nil || s.ptr == nil {
+		return nil, errors.New("fyned2d: surface is closed")
+	}
+	if width == 0 || height == 0 {
+		return nil, fmt.Errorf("fyned2d: invalid bitmap dimensions %dx%d", width, height)
+	}
+	stride := uint64(width) * 4
+	required := stride * uint64(height)
+	if uint64(len(premulBGRA)) < required {
+		return nil, fmt.Errorf("fyned2d: bitmap buffer too small: got %d bytes, need %d", len(premulBGRA), required)
+	}
+	var ptr *C.F2DBitmap
+	rc := C.f2d_bitmap_create(
+		s.ptr,
+		C.uint32_t(width),
+		C.uint32_t(height),
+		(*C.uint8_t)(unsafe.Pointer(&premulBGRA[0])),
+		C.uint32_t(stride),
+		&ptr,
+	)
+	if err := checkResult("f2d_bitmap_create", rc); err != nil {
+		return nil, err
+	}
+	return &Bitmap{ptr: ptr, width: width, height: height}, nil
+}
+
+// NewBitmap converts img to premultiplied BGRA8 and uploads it to a Direct2D bitmap.
+func (s *Surface) NewBitmap(img image.Image) (*Bitmap, error) {
+	bgra, w, h, err := ImageToPremulBGRA(img)
+	if err != nil {
+		return nil, err
+	}
+	return s.NewBitmapBGRA(bgra, uint32(w), uint32(h))
+}
+
+// DrawBitmap draws the full bitmap into the destination rectangle in DIPs.
+func (s *Surface) DrawBitmap(bmp *Bitmap, dstX, dstY, dstW, dstH, opacity float32, interp InterpolationMode) error {
+	if s == nil || s.ptr == nil {
+		return errors.New("fyned2d: surface is closed")
+	}
+	if bmp == nil || bmp.ptr == nil {
+		return errors.New("fyned2d: bitmap is closed")
+	}
+	rc := C.f2d_draw_bitmap(
+		s.ptr,
+		bmp.ptr,
+		C.float(dstX), C.float(dstY), C.float(dstW), C.float(dstH),
+		C.float(opacity), C.int32_t(interp),
+		0, 0, 0, 0, 0,
+	)
+	return checkResult("f2d_draw_bitmap", rc)
+}
+
+// DrawBitmapRegion draws a sub-rectangle of bmp (in bitmap pixels) into the destination rectangle in DIPs.
+func (s *Surface) DrawBitmapRegion(bmp *Bitmap, dstX, dstY, dstW, dstH, srcX, srcY, srcW, srcH, opacity float32, interp InterpolationMode) error {
+	if s == nil || s.ptr == nil {
+		return errors.New("fyned2d: surface is closed")
+	}
+	if bmp == nil || bmp.ptr == nil {
+		return errors.New("fyned2d: bitmap is closed")
+	}
+	rc := C.f2d_draw_bitmap(
+		s.ptr,
+		bmp.ptr,
+		C.float(dstX), C.float(dstY), C.float(dstW), C.float(dstH),
+		C.float(opacity), C.int32_t(interp),
+		1, C.float(srcX), C.float(srcY), C.float(srcW), C.float(srcH),
+	)
+	return checkResult("f2d_draw_bitmap", rc)
+}
+
+// DrawText renders UTF-16 text via DirectWrite with color emoji enabled (leading alignment).
 // When noWrap is true, text stays on a single line with ellipsis trimming.
 func (s *Surface) DrawText(text, fontFamily string, fontSize float32, bold, italic, noWrap bool, x, y, maxWidth, maxHeight float32, color Color) error {
+	return s.DrawTextAligned(text, fontFamily, fontSize, bold, italic, noWrap, TextAlignLeading, x, y, maxWidth, maxHeight, color)
+}
+
+// DrawTextAligned renders UTF-16 text via DirectWrite with color emoji enabled and horizontal alignment.
+// When noWrap is true, text stays on a single line with ellipsis trimming.
+func (s *Surface) DrawTextAligned(text, fontFamily string, fontSize float32, bold, italic, noWrap bool, align TextAlignment, x, y, maxWidth, maxHeight float32, color Color) error {
 	if s == nil || s.ptr == nil {
 		return errors.New("fyned2d: surface is closed")
 	}
@@ -288,7 +444,7 @@ func (s *Surface) DrawText(text, fontFamily string, fontSize float32, bold, ital
 		noWrapInt = 1
 	}
 
-	rc := C.f2d_draw_text(
+	rc := C.f2d_draw_text_aligned(
 		s.ptr,
 		textPtr,
 		textLen,
@@ -297,13 +453,14 @@ func (s *Surface) DrawText(text, fontFamily string, fontSize float32, bold, ital
 		boldInt,
 		italicInt,
 		noWrapInt,
+		C.int32_t(align),
 		C.float(x),
 		C.float(y),
 		C.float(maxWidth),
 		C.float(maxHeight),
 		toCColor(color),
 	)
-	return checkResult("f2d_draw_text", rc)
+	return checkResult("f2d_draw_text_aligned", rc)
 }
 
 // Capture reads back the current swap chain backbuffer into a straight-alpha image.NRGBA.

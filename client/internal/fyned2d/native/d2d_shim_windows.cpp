@@ -70,6 +70,12 @@ struct F2DSurface {
     IDCompositionVisual *dcompVisual;
 };
 
+struct F2DBitmap {
+    ID2D1Bitmap1 *bitmap;
+    uint32_t width;
+    uint32_t height;
+};
+
 template <typename T>
 static inline void safe_release(T **ptr) {
     if (ptr != nullptr && *ptr != nullptr) {
@@ -574,6 +580,25 @@ void f2d_surface_set_text_aa(F2DSurface *surf, int32_t mode) {
     surf->d2dContext->SetTextAntialiasMode(d2dMode);
 }
 
+void f2d_push_clip(F2DSurface *surf, float x, float y, float w, float h) {
+    if (surf == nullptr || surf->d2dContext == nullptr) {
+        return;
+    }
+    D2D1_RECT_F r;
+    r.left = x;
+    r.top = y;
+    r.right = x + w;
+    r.bottom = y + h;
+    surf->d2dContext->PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+}
+
+void f2d_pop_clip(F2DSurface *surf) {
+    if (surf == nullptr || surf->d2dContext == nullptr) {
+        return;
+    }
+    surf->d2dContext->PopAxisAlignedClip();
+}
+
 int32_t f2d_draw_rounded_rect(F2DSurface *surf, float x, float y, float w, float h, float rx, float ry, F2DColor fill, F2DColor stroke, float stroke_width) {
     if (surf == nullptr || surf->d2dContext == nullptr || surf->brush == nullptr) {
         return static_cast<int32_t>(E_INVALIDARG);
@@ -641,6 +666,230 @@ int32_t f2d_draw_line(F2DSurface *surf, float x1, float y1, float x2, float y2, 
     D2D1_COLOR_F c = to_d2d_color(color);
     surf->brush->SetColor(&c);
     surf->d2dContext->DrawLine(p0, p1, surf->brush, stroke_width, nullptr);
+    return F2D_OK;
+}
+
+int32_t f2d_draw_linear_gradient(
+    F2DSurface *surf,
+    float x,
+    float y,
+    float w,
+    float h,
+    float start_x,
+    float start_y,
+    float end_x,
+    float end_y,
+    F2DColor start_color,
+    F2DColor end_color) {
+
+    if (surf == nullptr || surf->d2dContext == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    if (w <= 0.0f || h <= 0.0f) {
+        return F2D_OK;
+    }
+
+    D2D1_GRADIENT_STOP stops[2];
+    stops[0].position = 0.0f;
+    stops[0].color = to_d2d_color(start_color);
+    stops[1].position = 1.0f;
+    stops[1].color = to_d2d_color(end_color);
+
+    ID2D1GradientStopCollection *stopCol = nullptr;
+    HRESULT hr = surf->d2dContext->CreateGradientStopCollection(
+        stops,
+        2,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+        &stopCol);
+    if (FAILED(hr)) {
+        return map_hr(hr);
+    }
+
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props;
+    props.startPoint.x = start_x;
+    props.startPoint.y = start_y;
+    props.endPoint.x = end_x;
+    props.endPoint.y = end_y;
+
+    ID2D1LinearGradientBrush *brush = nullptr;
+    hr = surf->d2dContext->CreateLinearGradientBrush(&props, nullptr, stopCol, &brush);
+    if (SUCCEEDED(hr) && brush != nullptr) {
+        D2D1_RECT_F rect;
+        rect.left = x;
+        rect.top = y;
+        rect.right = x + w;
+        rect.bottom = y + h;
+        surf->d2dContext->FillRectangle(&rect, brush);
+    }
+
+    safe_release(&brush);
+    safe_release(&stopCol);
+    return map_hr(hr);
+}
+
+int32_t f2d_draw_radial_gradient(
+    F2DSurface *surf,
+    float x,
+    float y,
+    float w,
+    float h,
+    float center_x,
+    float center_y,
+    float offset_x,
+    float offset_y,
+    float radius_x,
+    float radius_y,
+    F2DColor start_color,
+    F2DColor end_color) {
+
+    if (surf == nullptr || surf->d2dContext == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    if (w <= 0.0f || h <= 0.0f || radius_x <= 0.0f || radius_y <= 0.0f) {
+        return F2D_OK;
+    }
+
+    D2D1_GRADIENT_STOP stops[2];
+    stops[0].position = 0.0f;
+    stops[0].color = to_d2d_color(start_color);
+    stops[1].position = 1.0f;
+    stops[1].color = to_d2d_color(end_color);
+
+    ID2D1GradientStopCollection *stopCol = nullptr;
+    HRESULT hr = surf->d2dContext->CreateGradientStopCollection(
+        stops,
+        2,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+        &stopCol);
+    if (FAILED(hr)) {
+        return map_hr(hr);
+    }
+
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES props;
+    props.center.x = center_x;
+    props.center.y = center_y;
+    props.gradientOriginOffset.x = offset_x;
+    props.gradientOriginOffset.y = offset_y;
+    props.radiusX = radius_x;
+    props.radiusY = radius_y;
+
+    ID2D1RadialGradientBrush *brush = nullptr;
+    hr = surf->d2dContext->CreateRadialGradientBrush(&props, nullptr, stopCol, &brush);
+    if (SUCCEEDED(hr) && brush != nullptr) {
+        D2D1_RECT_F rect;
+        rect.left = x;
+        rect.top = y;
+        rect.right = x + w;
+        rect.bottom = y + h;
+        surf->d2dContext->FillRectangle(&rect, brush);
+    }
+
+    safe_release(&brush);
+    safe_release(&stopCol);
+    return map_hr(hr);
+}
+
+int32_t f2d_bitmap_create(
+    F2DSurface *surf,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *premul_bgra,
+    uint32_t stride,
+    F2DBitmap **out_bmp) {
+
+    if (surf == nullptr || surf->d2dContext == nullptr || out_bmp == nullptr ||
+        premul_bgra == nullptr || width == 0 || height == 0 ||
+        static_cast<uint64_t>(stride) < static_cast<uint64_t>(width) * 4u) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    *out_bmp = nullptr;
+
+    D2D1_BITMAP_PROPERTIES1 props;
+    memset(&props, 0, sizeof(props));
+    props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    props.dpiX = 96.0f;
+    props.dpiY = 96.0f;
+    props.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
+    props.colorContext = nullptr;
+
+    D2D1_SIZE_U sz;
+    sz.width = width;
+    sz.height = height;
+
+    ID2D1Bitmap1 *d2dBmp = nullptr;
+    HRESULT hr = surf->d2dContext->CreateBitmap(sz, premul_bgra, stride, &props, &d2dBmp);
+    if (FAILED(hr)) {
+        return map_hr(hr);
+    }
+
+    F2DBitmap *bmp = static_cast<F2DBitmap *>(calloc(1, sizeof(F2DBitmap)));
+    if (bmp == nullptr) {
+        safe_release(&d2dBmp);
+        return static_cast<int32_t>(E_OUTOFMEMORY);
+    }
+    bmp->bitmap = d2dBmp;
+    bmp->width = width;
+    bmp->height = height;
+    *out_bmp = bmp;
+    return F2D_OK;
+}
+
+void f2d_bitmap_destroy(F2DBitmap *bmp) {
+    if (bmp == nullptr) {
+        return;
+    }
+    safe_release(&bmp->bitmap);
+    free(bmp);
+}
+
+int32_t f2d_draw_bitmap(
+    F2DSurface *surf,
+    F2DBitmap *bmp,
+    float dst_x,
+    float dst_y,
+    float dst_w,
+    float dst_h,
+    float opacity,
+    int32_t interp_mode,
+    int32_t has_src,
+    float src_x,
+    float src_y,
+    float src_w,
+    float src_h) {
+
+    if (surf == nullptr || surf->d2dContext == nullptr || bmp == nullptr || bmp->bitmap == nullptr) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+    if (dst_w <= 0.0f || dst_h <= 0.0f || opacity <= 0.0f) {
+        return F2D_OK;
+    }
+    if (opacity > 1.0f) {
+        opacity = 1.0f;
+    }
+
+    D2D1_RECT_F dst;
+    dst.left = dst_x;
+    dst.top = dst_y;
+    dst.right = dst_x + dst_w;
+    dst.bottom = dst_y + dst_h;
+
+    D2D1_RECT_F src;
+    const D2D1_RECT_F *srcPtr = nullptr;
+    if (has_src != 0) {
+        src.left = src_x;
+        src.top = src_y;
+        src.right = src_x + src_w;
+        src.bottom = src_y + src_h;
+        srcPtr = &src;
+    }
+
+    D2D1_BITMAP_INTERPOLATION_MODE mode = (interp_mode == F2D_INTERP_NEAREST)
+        ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+    static_cast<ID2D1RenderTarget *>(surf->d2dContext)->DrawBitmap(bmp->bitmap, &dst, opacity, mode, srcPtr);
     return F2D_OK;
 }
 
@@ -718,7 +967,7 @@ int32_t f2d_measure_text(
     return map_hr(hr);
 }
 
-int32_t f2d_draw_text(
+int32_t f2d_draw_text_aligned(
     F2DSurface *surf,
     const uint16_t *text,
     uint32_t text_len,
@@ -727,6 +976,7 @@ int32_t f2d_draw_text(
     int32_t bold,
     int32_t italic,
     int32_t no_wrap,
+    int32_t align,
     float x,
     float y,
     float max_width,
@@ -755,6 +1005,14 @@ int32_t f2d_draw_text(
         return map_hr(hr);
     }
 
+    DWRITE_TEXT_ALIGNMENT dwriteAlign = DWRITE_TEXT_ALIGNMENT_LEADING;
+    if (align == F2D_TEXT_ALIGN_CENTER) {
+        dwriteAlign = DWRITE_TEXT_ALIGNMENT_CENTER;
+    } else if (align == F2D_TEXT_ALIGN_TRAILING) {
+        dwriteAlign = DWRITE_TEXT_ALIGNMENT_TRAILING;
+    }
+    layout->SetTextAlignment(dwriteAlign);
+
     if (no_wrap != 0) {
         layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         DWRITE_TRIMMING trim;
@@ -778,6 +1036,38 @@ int32_t f2d_draw_text(
     safe_release(&layout);
     safe_release(&format);
     return F2D_OK;
+}
+
+int32_t f2d_draw_text(
+    F2DSurface *surf,
+    const uint16_t *text,
+    uint32_t text_len,
+    const uint16_t *font_family,
+    float font_size,
+    int32_t bold,
+    int32_t italic,
+    int32_t no_wrap,
+    float x,
+    float y,
+    float max_width,
+    float max_height,
+    F2DColor color) {
+
+    return f2d_draw_text_aligned(
+        surf,
+        text,
+        text_len,
+        font_family,
+        font_size,
+        bold,
+        italic,
+        no_wrap,
+        F2D_TEXT_ALIGN_LEADING,
+        x,
+        y,
+        max_width,
+        max_height,
+        color);
 }
 
 int32_t f2d_surface_capture_bgra(
