@@ -7,6 +7,10 @@
 
 #include "d2d_internal.h"
 
+#ifndef DWMWA_NCRENDERING_POLICY
+#define DWMWA_NCRENDERING_POLICY 2
+#endif
+
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
@@ -15,16 +19,44 @@
 #define DWMWA_WINDOW_CORNER_PREF 33
 #endif
 
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
+#endif
+
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+
+#ifndef DWMNCRP_ENABLED
+#define DWMNCRP_ENABLED 2
 #endif
 
 #ifndef DWMWCP_ROUND
 #define DWMWCP_ROUND 2
 #endif
 
+#ifndef DWMSBT_NONE
+#define DWMSBT_NONE 1
+#endif
+
 #ifndef DWMSBT_MAINWINDOW
 #define DWMSBT_MAINWINDOW 2
+#endif
+
+#ifndef DWMSBT_TRANSIENTWINDOW
+#define DWMSBT_TRANSIENTWINDOW 3
+#endif
+
+#ifndef DWMSBT_TABBEDWINDOW
+#define DWMSBT_TABBEDWINDOW 4
 #endif
 
 /* D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT */
@@ -1506,6 +1538,148 @@ int32_t f2d_apply_mica_backdrop(uintptr_t hwnd, int32_t dark_mode, int32_t exten
     }
 
     if (applied) {
+        return F2D_OK;
+    }
+    return map_hr(lastErr);
+}
+
+int32_t f2d_apply_window_backdrop(uintptr_t hwnd, int32_t backdrop_type, int32_t dark_mode, int32_t extend_mode) {
+    if (hwnd == 0) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+
+    HWND h = reinterpret_cast<HWND>(hwnd);
+    HRESULT lastErr = S_OK;
+    int applied = 0;
+
+    DWORD ncPolicy = DWMNCRP_ENABLED;
+    HRESULT hr = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &ncPolicy, sizeof(ncPolicy));
+    if (SUCCEEDED(hr)) {
+        applied = 1;
+    } else {
+        lastErr = hr;
+    }
+
+    BOOL dark = dark_mode ? TRUE : FALSE;
+    hr = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    if (SUCCEEDED(hr)) {
+        applied = 1;
+    } else {
+        lastErr = hr;
+    }
+
+    DWORD corner = DWMWCP_ROUND;
+    hr = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREF, &corner, sizeof(corner));
+    if (SUCCEEDED(hr)) {
+        applied = 1;
+    } else {
+        lastErr = hr;
+    }
+
+    DWORD backdrop = DWMSBT_NONE;
+    switch (backdrop_type) {
+    case 1:
+        backdrop = DWMSBT_MAINWINDOW;
+        break;
+    case 2:
+        backdrop = DWMSBT_TRANSIENTWINDOW;
+        break;
+    case 3:
+        backdrop = DWMSBT_TABBEDWINDOW;
+        break;
+    default:
+        backdrop = DWMSBT_NONE;
+        break;
+    }
+    hr = DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+    if (SUCCEEDED(hr)) {
+        applied = 1;
+    } else {
+        lastErr = hr;
+    }
+
+    if (extend_mode == 1) {
+        MARGINS margins;
+        margins.cxLeftWidth = 0;
+        margins.cxRightWidth = 0;
+        margins.cyTopHeight = 1;
+        margins.cyBottomHeight = 0;
+        hr = DwmExtendFrameIntoClientArea(h, &margins);
+        if (SUCCEEDED(hr)) {
+            applied = 1;
+        } else {
+            lastErr = hr;
+        }
+    } else if (extend_mode == 2) {
+        MARGINS margins;
+        margins.cxLeftWidth = -1;
+        margins.cxRightWidth = -1;
+        margins.cyTopHeight = -1;
+        margins.cyBottomHeight = -1;
+        hr = DwmExtendFrameIntoClientArea(h, &margins);
+        if (SUCCEEDED(hr)) {
+            applied = 1;
+        } else {
+            lastErr = hr;
+        }
+    }
+
+    if (applied) {
+        return F2D_OK;
+    }
+    return map_hr(lastErr);
+}
+
+int32_t f2d_apply_window_colors(
+    uintptr_t hwnd,
+    int32_t has_caption,
+    uint32_t caption_rgb,
+    int32_t has_text,
+    uint32_t text_rgb,
+    int32_t has_border,
+    uint32_t border_rgb) {
+
+    if (hwnd == 0) {
+        return static_cast<int32_t>(E_INVALIDARG);
+    }
+
+    HWND h = reinterpret_cast<HWND>(hwnd);
+    HRESULT lastErr = S_OK;
+    int applied = 0;
+    int requested = 0;
+
+    if (has_caption != 0) {
+        requested = 1;
+        COLORREF c = static_cast<COLORREF>(caption_rgb);
+        HRESULT hr = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &c, sizeof(c));
+        if (SUCCEEDED(hr)) {
+            applied = 1;
+        } else {
+            lastErr = hr;
+        }
+    }
+    if (has_text != 0) {
+        requested = 1;
+        COLORREF c = static_cast<COLORREF>(text_rgb);
+        HRESULT hr = DwmSetWindowAttribute(h, DWMWA_TEXT_COLOR, &c, sizeof(c));
+        if (SUCCEEDED(hr)) {
+            applied = 1;
+        } else {
+            lastErr = hr;
+        }
+    }
+    if (has_border != 0) {
+        requested = 1;
+        COLORREF c = static_cast<COLORREF>(border_rgb);
+        HRESULT hr = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &c, sizeof(c));
+        if (SUCCEEDED(hr)) {
+            applied = 1;
+        } else {
+            lastErr = hr;
+        }
+    }
+
+    if (requested == 0 || applied != 0) {
         return F2D_OK;
     }
     return map_hr(lastErr);

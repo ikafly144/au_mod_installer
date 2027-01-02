@@ -12,6 +12,8 @@ import (
 	"fyne.io/fyne/v2/driver"
 	"fyne.io/fyne/v2/theme"
 	"golang.org/x/sys/windows"
+
+	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/win32ext"
 )
 
 const (
@@ -46,6 +48,28 @@ var (
 func (s *State) EnableNativeCustomWindowFrame() (func(), error) {
 	if s.Window == nil {
 		return nil, fmt.Errorf("window is nil")
+	}
+
+	if ext, ok := s.Window.(win32ext.Win32Window); ok {
+		applyExt := func() {
+			darkMode := false
+			if app := fyne.CurrentApp(); app != nil && app.Settings().ThemeVariant() == theme.VariantDark {
+				darkMode = true
+			}
+			_ = ext.SetBackdrop(win32ext.BackdropMica, darkMode)
+			_ = ext.SetWindowColors(
+				theme.Color(theme.ColorNameBackground),
+				theme.Color(theme.ColorNameForeground),
+				color.Transparent,
+			)
+		}
+		applyExt()
+		if app := fyne.CurrentApp(); app != nil {
+			app.Settings().AddListener(func(fyne.Settings) {
+				applyExt()
+			})
+		}
+		return nil, nil
 	}
 
 	hwnd, err := nativeHWNDFromFyneWindow(s.Window)

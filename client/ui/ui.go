@@ -17,6 +17,7 @@ import (
 
 	"github.com/zzl/go-win32api/v2/win32"
 
+	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/win32ext"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/sidebar"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/launcher"
 	"github.com/ikafly144/au_mod_installer/v2/client/ui/tab/repo"
@@ -304,7 +305,11 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 			d.Show()
 		}
 
-		topBar = topbar.NewTopBar(state, avatarCache, onSelectTab, openSettingsModal)
+		extWin, hasWin32Ext := w.(win32ext.Win32Window)
+		topBar = topbar.NewTopBarWithOptions(state, avatarCache, onSelectTab, openSettingsModal, topbar.Options{
+			CustomTitleBar:      hasWin32Ext,
+			CaptionButtonsWidth: 3 * 46,
+		})
 
 		w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 			if state.OnDroppedURIs != nil {
@@ -314,7 +319,20 @@ func Main(w fyne.Window, version string, sharedURI string, sharedArchive string,
 
 		minSizeSpacer := canvas.NewRectangle(color.Transparent)
 		minSizeSpacer.SetMinSize(fyne.NewSize(uicommon.MinWindowWidth, uicommon.MinWindowHeight))
-		layoutRoot := container.NewBorder(topBar.Object(), nil, nil, friendsSidebar.Object(), mainContentStack)
+		var layoutRoot fyne.CanvasObject
+		if hasWin32Ext {
+			w.SetPadded(false)
+			body := container.NewPadded(container.NewBorder(nil, nil, nil, friendsSidebar.Object(), mainContentStack))
+			layoutRoot = container.NewBorder(topBar.Object(), nil, nil, nil, body)
+			extWin.SetCustomTitleBar(win32ext.TitleBarConfig{
+				Enabled:               true,
+				HeightDIP:             46,
+				CaptionButtonWidthDIP: 46,
+				HeightProvider:        topBar.TitleBarHeight,
+			})
+		} else {
+			layoutRoot = container.NewBorder(topBar.Object(), nil, nil, friendsSidebar.Object(), mainContentStack)
+		}
 		w.SetContent(container.New(&resizeAwareStackLayout{
 			onLayout: func(fyne.Size) {
 				syncSettingsModalSize()

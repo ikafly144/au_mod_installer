@@ -16,6 +16,8 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/storage"
 	"github.com/zzl/go-win32api/v2/win32"
+
+	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/win32ext"
 )
 
 type oleDropQueue struct {
@@ -130,9 +132,82 @@ var globalOleTextDropTargetVtbl = oleTextDropTargetVtbl{
 	Drop:           syscall.NewCallback(oleDropTargetDrop),
 }
 
+type fyned2dOLEDropHandler struct {
+	state *State
+}
+
+func (h *fyned2dOLEDropHandler) resolve(payload win32ext.OLEDropPayload) (preview DropPreview, files []string, text string, useFiles bool) {
+	if len(payload.Files) > 0 {
+		if p := ClassifyDroppedFiles(payload.Files); p.IsSupported() {
+			return p, payload.Files, "", true
+		}
+	}
+	if trimmed := strings.TrimSpace(payload.Text); trimmed != "" {
+		if p := ClassifyDroppedText(trimmed); p.IsSupported() {
+			return p, nil, trimmed, false
+		}
+	}
+	return DropPreview{Kind: DropPreviewNone}, nil, "", false
+}
+
+func (h *fyned2dOLEDropHandler) OnDragEnter(payload win32ext.OLEDropPayload, allowed uint32) uint32 {
+	preview, _, _, _ := h.resolve(payload)
+	chosen := chooseDropEffect(allowed, preview.IsSupported())
+	notify := DropPreview{Kind: DropPreviewNone}
+	if chosen != win32ext.DropEffectNone {
+		notify = preview
+	}
+	fyne.Do(func() {
+		h.state.NotifyDragStateChanged(notify)
+	})
+	return chosen
+}
+
+func (h *fyned2dOLEDropHandler) OnDragLeave() {
+	fyne.Do(func() {
+		h.state.NotifyDragStateChanged(DropPreview{Kind: DropPreviewNone})
+	})
+}
+
+func (h *fyned2dOLEDropHandler) OnDrop(payload win32ext.OLEDropPayload, allowed uint32) uint32 {
+	preview, files, text, useFiles := h.resolve(payload)
+	chosen := chooseDropEffect(allowed, preview.IsSupported())
+	var filesCopy []string
+	if useFiles && len(files) > 0 {
+		filesCopy = append([]string(nil), files...)
+	}
+	fyne.Do(func() {
+		h.state.NotifyDragStateChanged(DropPreview{Kind: DropPreviewNone})
+		if chosen == win32ext.DropEffectNone {
+			return
+		}
+		if useFiles {
+			h.state.handleOLEDroppedFiles(filesCopy)
+			return
+		}
+		h.state.handleOLEDroppedText(text)
+	})
+	return chosen
+}
+
+func (s *State) enableFyned2dOLETextDrop(oleWin win32ext.OLEDragDropWindow) (func(), error) {
+	if err := oleWin.SetOLEDragDropHandler(&fyned2dOLEDropHandler{state: s}); err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		_ = oleWin.SetOLEDragDropHandler(nil)
+		s.NotifyDragStateChanged(DropPreview{Kind: DropPreviewNone})
+	}
+	return cleanup, nil
+}
+
 func (s *State) EnableNativeTextDrop() (func(), error) {
 	if s.Window == nil {
 		return nil, fmt.Errorf("window is nil")
+	}
+
+	if oleWin, ok := s.Window.(win32ext.OLEDragDropWindow); ok {
+		return s.enableFyned2dOLETextDrop(oleWin)
 	}
 
 	hwnd, err := nativeHWNDFromFyneWindow(s.Window)

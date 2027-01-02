@@ -4,6 +4,7 @@ package fyned2d
 
 import (
 	"errors"
+	"image/color"
 	"math"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"fyne.io/fyne/v2/storage"
 
 	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/native"
+	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/win32ext"
 )
 
 const dragMoveThresholdDIP = float32(2)
@@ -70,13 +72,217 @@ type d2dWindow struct {
 	imeLastSelStart int
 	imeLastSelEnd   int
 	imeTSFFocused   bool
+
+	backdrop            win32ext.BackdropType
+	darkMode            bool
+	transparentBackdrop bool
+	customTitleBar      win32ext.TitleBarConfig
+	hoveredCaption      TitleBarHit
+	pressedCaption      TitleBarHit
+	trackingNC          bool
+
+	oleDrop        *native.OLEDropTarget
+	oleDropHandler win32ext.OLEDropHandler
 }
 
 var (
-	_ fyne.Window         = (*d2dWindow)(nil)
-	_ driver.NativeWindow = (*d2dWindow)(nil)
-	_ native.TSFHandler   = (*d2dWindow)(nil)
+	_ fyne.Window                = (*d2dWindow)(nil)
+	_ driver.NativeWindow        = (*d2dWindow)(nil)
+	_ native.TSFHandler          = (*d2dWindow)(nil)
+	_ win32ext.Win32Window       = (*d2dWindow)(nil)
+	_ win32ext.OLEDragDropWindow = (*d2dWindow)(nil)
 )
+
+type windowOLEDropBridge struct {
+	handler win32ext.OLEDropHandler
+}
+
+func (b *windowOLEDropBridge) OnDropEnter(files []string, text string, allowed uint32) uint32 {
+	if b.handler == nil {
+		return win32ext.DropEffectNone
+	}
+	return b.handler.OnDragEnter(win32ext.OLEDropPayload{Files: files, Text: text}, allowed)
+}
+
+func (b *windowOLEDropBridge) OnDropLeave() {
+	if b.handler != nil {
+		b.handler.OnDragLeave()
+	}
+}
+
+func (b *windowOLEDropBridge) OnDropPerform(files []string, text string, allowed uint32) uint32 {
+	if b.handler == nil {
+		return win32ext.DropEffectNone
+	}
+	return b.handler.OnDrop(win32ext.OLEDropPayload{Files: files, Text: text}, allowed)
+}
+
+func (w *d2dWindow) titleBarMetrics() (barH, btnW float32) {
+	barH = w.customTitleBar.HeightDIP
+	if w.customTitleBar.HeightProvider != nil {
+		if h := w.customTitleBar.HeightProvider(); h > 0 {
+			barH = h
+		}
+	}
+	if barH <= 0 {
+		barH = 46
+	}
+	btnW = w.customTitleBar.CaptionButtonWidthDIP
+	if btnW <= 0 {
+		btnW = 46
+	}
+	return barH, btnW
+}
+
+func (w *d2dWindow) adjustWindowSize(style, exStyle uintptr, clientW, clientH int32) (int32, int32) {
+	ww, wh := adjustWindowSizeForClient(style, exStyle, clientW, clientH, uint32(w.dpi))
+	if w.customTitleBar.Enabled && !w.fullScreen {
+		inset := topFrameInsetForDPI(style, exStyle, uint32(w.dpi))
+		wh -= inset
+		if wh < clientH {
+			wh = clientH
+		}
+	}
+	return ww, wh
+}
+
+func (w *d2dWindow) SetBackdrop(kind win32ext.BackdropType, darkMode bool) error {
+	w.backdrop = kind
+	w.darkMode = darkMode
+	var err error
+	w.runOnMain(func() {
+		if w.hwnd == 0 {
+			return
+		}
+		extendMode := int32(1)
+		if w.transparentBackdrop {
+			extendMode = 2
+		}
+		err = native.ApplyWindowBackdrop(w.hwnd, int32(kind), darkMode, extendMode)
+		if w.canvas != nil {
+			w.canvas.SetDirty()
+		}
+	})
+	return err
+}
+
+func (w *d2dWindow) SetWindowColors(caption, text, border color.Color) error {
+	var err error
+	w.runOnMain(func() {
+		if w.hwnd == 0 {
+			return
+		}
+		err = native.ApplyWindowColors(w.hwnd, caption, text, border)
+	})
+	return err
+}
+
+func (w *d2dWindow) SetCustomTitleBar(cfg win32ext.TitleBarConfig) {
+	w.runOnMain(func() {
+		w.customTitleBar = cfg
+		w.transparentBackdrop = cfg.Enabled && cfg.TransparentBackdrop
+		w.hoveredCaption = TitleBarHitClient
+		w.pressedCaption = TitleBarHitClient
+		if w.hwnd == 0 {
+			return
+		}
+		if w.backdrop != win32ext.BackdropNone {
+			extendMode := int32(1)
+			if w.transparentBackdrop {
+				extendMode = 2
+			}
+			_ = native.ApplyWindowBackdrop(w.hwnd, int32(w.backdrop), w.darkMode, extendMode)
+		}
+		_, _, _ = procSetWindowPos.Call(w.hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
+		if w.canvas != nil {
+			w.canvas.SetDirty()
+		}
+	})
+}
+
+func (w *d2dWindow) SkipResizeNudge() bool {
+	return true
+}
+
+func (w *d2dWindow) SetOLEDragDropHandler(h win32ext.OLEDropHandler) error {
+	var err error
+	w.runOnMain(func() {
+		if w.oleDrop != nil {
+			w.oleDrop.Close()
+			w.oleDrop = nil
+		}
+		w.oleDropHandler = h
+		if w.hwnd == 0 {
+			return
+		}
+		if h == nil {
+			_, _, _ = procDragAcceptFiles.Call(w.hwnd, 1)
+			return
+		}
+		var target *native.OLEDropTarget
+		target, err = native.NewOLEDropTarget(w.hwnd, &windowOLEDropBridge{handler: h})
+		if err != nil {
+			_, _, _ = procDragAcceptFiles.Call(w.hwnd, 1)
+			return
+		}
+		w.oleDrop = target
+	})
+	return err
+}
+
+func titleBarHitToWin32(hit TitleBarHit) uintptr {
+	switch hit {
+	case TitleBarHitCaption:
+		return htCaption
+	case TitleBarHitMinButton:
+		return htMinButton
+	case TitleBarHitMaxButton:
+		return htMaxButton
+	case TitleBarHitClose:
+		return htClose
+	case TitleBarHitTop:
+		return htTop
+	case TitleBarHitTopLeft:
+		return htTopLeft
+	case TitleBarHitTopRight:
+		return htTopRight
+	default:
+		return htClient
+	}
+}
+
+func win32HTToTitleBarHit(ht uintptr) TitleBarHit {
+	switch ht {
+	case htMinButton:
+		return TitleBarHitMinButton
+	case htMaxButton:
+		return TitleBarHitMaxButton
+	case htClose:
+		return TitleBarHitClose
+	case htCaption:
+		return TitleBarHitCaption
+	case htTop:
+		return TitleBarHitTop
+	case htTopLeft:
+		return TitleBarHitTopLeft
+	case htTopRight:
+		return TitleBarHitTopRight
+	default:
+		return TitleBarHitClient
+	}
+}
+
+func isCaptionHit(hit TitleBarHit) bool {
+	return hit == TitleBarHitMinButton || hit == TitleBarHitMaxButton || hit == TitleBarHitClose
+}
+
+func isInteractiveTitleBarObj(o fyne.CanvasObject) bool {
+	switch o.(type) {
+	case fyne.Tappable, fyne.SecondaryTappable, fyne.DoubleTappable, fyne.Focusable, desktop.Mouseable, fyne.Draggable:
+		return true
+	}
+	return false
+}
 
 func newD2DWindow(drv *d2dDriver, title string) *d2dWindow {
 	w := &d2dWindow{
@@ -179,7 +385,7 @@ func (w *d2dWindow) reloadScale(resizeWindow bool) {
 		cw, ch := ComputeRescaledClientSize(prevLogical, w.canvas.MinSize(), newScale)
 		style, _, _ := procGetWindowLongPtrW.Call(w.hwnd, gwlStyle)
 		exStyle := uintptr(wsExAppWindow | wsExNoRedirectionBitmap)
-		ww, wh := adjustWindowSizeForClient(style, exStyle, cw, ch, uint32(w.dpi))
+		ww, wh := w.adjustWindowSize(style, exStyle, cw, ch)
 		oldPhysW, oldPhysH := w.physW, w.physH
 		_, _, _ = procSetWindowPos.Call(w.hwnd, 0, 0, 0, uintptr(ww), uintptr(wh), swpNoMove|swpNoZOrder|swpNoActivate)
 		if w.physW == oldPhysW && w.physH == oldPhysH {
@@ -314,7 +520,7 @@ func (w *d2dWindow) Resize(size fyne.Size) {
 		cw, ch := ComputeRescaledClientSize(size, w.canvas.MinSize(), scale)
 		style, _, _ := procGetWindowLongPtrW.Call(w.hwnd, gwlStyle)
 		exStyle := uintptr(wsExAppWindow | wsExNoRedirectionBitmap)
-		ww, wh := adjustWindowSizeForClient(style, exStyle, cw, ch, uint32(w.dpi))
+		ww, wh := w.adjustWindowSize(style, exStyle, cw, ch)
 		oldPhysW, oldPhysH := w.physW, w.physH
 		_, _, _ = procSetWindowPos.Call(w.hwnd, 0, 0, 0, uintptr(ww), uintptr(wh), swpNoMove|swpNoZOrder|swpNoActivate)
 		if w.physW == oldPhysW && w.physH == oldPhysH {
@@ -457,6 +663,12 @@ func (w *d2dWindow) Close() {
 		w.visible = false
 		hwnd := w.hwnd
 		w.hwnd = 0
+
+		if w.oleDrop != nil {
+			w.oleDrop.Close()
+			w.oleDrop = nil
+		}
+		w.oleDropHandler = nil
 
 		if w.tsfDoc != nil {
 			w.tsfDoc.TerminateComposition()
@@ -1168,7 +1380,7 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 			}
 			style, _, _ := procGetWindowLongPtrW.Call(w.hwnd, gwlStyle)
 			exStyle := uintptr(wsExAppWindow | wsExNoRedirectionBitmap)
-			ww, wh := adjustWindowSizeForClient(style, exStyle, minCW, minCH, uint32(w.dpi))
+			ww, wh := w.adjustWindowSize(style, exStyle, minCW, minCH)
 			mmi.ptMinTrackSize.x = ww
 			mmi.ptMinTrackSize.y = wh
 			_, _, _ = procRtlMoveMemory.Call(lParam, uintptr(unsafe.Pointer(&mmi)), unsafe.Sizeof(mmi))
@@ -1248,10 +1460,145 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 		}
 		_, _, _ = procEndPaint.Call(w.hwnd, uintptr(unsafe.Pointer(&ps)))
 		return 0
+	case wmNCCalcSize:
+		if w.customTitleBar.Enabled && !w.fullScreen && wParam != 0 && lParam != 0 {
+			var params ncCalcSizeParams
+			_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&params)), lParam, unsafe.Sizeof(params))
+			origTop := params.rgrc[0].top
+			_, _, _ = procDefWindowProcW.Call(w.hwnd, uintptr(message), wParam, lParam)
+			_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&params)), lParam, unsafe.Sizeof(params))
+			if isWindowZoomed(w.hwnd) {
+				if mi, ok := getMonitorInfoForWindow(w.hwnd); ok {
+					params.rgrc[0].top = mi.rcWork.top
+				} else {
+					params.rgrc[0].top = origTop
+				}
+			} else {
+				params.rgrc[0].top = origTop
+			}
+			_, _, _ = procRtlMoveMemory.Call(lParam, uintptr(unsafe.Pointer(&params)), unsafe.Sizeof(params))
+			return 0
+		}
+	case wmNCHitTest:
+		if w.customTitleBar.Enabled && !w.fullScreen {
+			defHT, _, _ := procDefWindowProcW.Call(w.hwnd, uintptr(message), wParam, lParam)
+			if defHT != htClient {
+				return defHT
+			}
+			pt := winPoint{x: lowWordInt16(lParam), y: highWordInt16(lParam)}
+			_, _, _ = procScreenToClient.Call(w.hwnd, uintptr(unsafe.Pointer(&pt)))
+			var cr winRect
+			_, _, _ = procGetClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&cr)))
+			winW := cr.right - cr.left
+			barH, btnW := w.titleBarMetrics()
+			scale := w.canvas.Scale()
+			dipPos := fyne.NewPos(float32(pt.x)/scale, float32(pt.y)/scale)
+			isInteractive := false
+			if dipPos.Y >= 0 && dipPos.Y < barH {
+				if w.canvas.Overlays().Top() != nil {
+					isInteractive = true
+				} else if w.customTitleBar.IsInteractive != nil && w.customTitleBar.IsInteractive(dipPos) {
+					isInteractive = true
+				} else if obj, _ := w.findAt(dipPos, isInteractiveTitleBarObj); obj != nil {
+					isInteractive = true
+				}
+			}
+			hit := HitTestTitleBar(pt.x, pt.y, winW, w.dpi, scale, isWindowZoomed(w.hwnd), barH, btnW, isInteractive)
+			return titleBarHitToWin32(hit)
+		}
+	case wmNCRButtonDown:
+		if w.customTitleBar.Enabled && wParam == htCaption {
+			// Prevent DefWindowProcW from capturing the mouse and swallowing WM_NCRBUTTONUP.
+			return 0
+		}
+	case wmNCRButtonUp:
+		if w.customTitleBar.Enabled && wParam == htCaption {
+			postSystemMenuAtCursor(w.hwnd)
+			return 0
+		}
+	case wmNCMouseMove:
+		if w.customTitleBar.Enabled && !w.fullScreen {
+			hit := win32HTToTitleBarHit(wParam)
+			nextHover := TitleBarHitClient
+			if isCaptionHit(hit) {
+				nextHover = hit
+			}
+			if !w.trackingNC {
+				tme := trackMouseEvent{
+					cbSize:    uint32(unsafe.Sizeof(trackMouseEvent{})),
+					dwFlags:   tmeLeave | tmeNonClient,
+					hwndTrack: w.hwnd,
+				}
+				_, _, _ = procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+				w.trackingNC = true
+			}
+			if nextHover != w.hoveredCaption {
+				w.hoveredCaption = nextHover
+				if w.visible {
+					w.renderFrame(0)
+				}
+			}
+			if isCaptionHit(hit) {
+				return 0
+			}
+		}
+	case wmNCMouseLeave:
+		if w.customTitleBar.Enabled {
+			w.trackingNC = false
+			if w.hoveredCaption != TitleBarHitClient || w.pressedCaption != TitleBarHitClient {
+				w.hoveredCaption = TitleBarHitClient
+				w.pressedCaption = TitleBarHitClient
+				if w.visible {
+					w.renderFrame(0)
+				}
+			}
+			return 0
+		}
+	case wmNCLButtonDown:
+		if w.customTitleBar.Enabled && !w.fullScreen {
+			hit := win32HTToTitleBarHit(wParam)
+			if isCaptionHit(hit) {
+				w.pressedCaption = hit
+				if w.visible {
+					w.renderFrame(0)
+				}
+				return 0
+			}
+		}
+	case wmNCLButtonUp:
+		if w.customTitleBar.Enabled && w.pressedCaption != TitleBarHitClient {
+			btn := w.pressedCaption
+			w.pressedCaption = TitleBarHitClient
+			if w.visible {
+				w.renderFrame(0)
+			}
+			if win32HTToTitleBarHit(wParam) == btn {
+				switch btn {
+				case TitleBarHitMinButton:
+					_, _, _ = procPostMessageW.Call(w.hwnd, wmSysCommand, scMinimize, 0)
+				case TitleBarHitMaxButton:
+					if isWindowZoomed(w.hwnd) {
+						_, _, _ = procPostMessageW.Call(w.hwnd, wmSysCommand, scRestore, 0)
+					} else {
+						_, _, _ = procPostMessageW.Call(w.hwnd, wmSysCommand, scMaximize, 0)
+					}
+				case TitleBarHitClose:
+					_, _, _ = procPostMessageW.Call(w.hwnd, wmSysCommand, scClose, 0)
+				}
+			}
+			return 0
+		}
+	case wmActivate:
+		if w.customTitleBar.Enabled && w.canvas != nil {
+			w.canvas.SetDirty()
+		}
 	case wmSetFocus:
 		w.hasWinFocus = true
 		w.canvas.FocusGained()
 		w.syncIMEFocus()
+		if w.customTitleBar.Enabled {
+			w.canvas.SetDirty()
+		}
 		return 0
 	case wmKillFocus:
 		if w.tsfDoc != nil && w.tsfDoc.IsComposing() {
@@ -1260,12 +1607,19 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 		w.hasWinFocus = false
 		w.canvas.FocusLost()
 		w.syncIMEFocus()
+		if w.customTitleBar.Enabled {
+			w.canvas.SetDirty()
+		}
 		return 0
 	case wmIMESetContext:
 		lParam &^= iscShowUICompositionWindow
 		ret, _, _ := procDefWindowProcW.Call(w.hwnd, uintptr(message), wParam, lParam)
 		return ret
 	case wmMouseMove:
+		if w.hoveredCaption != TitleBarHitClient {
+			w.hoveredCaption = TitleBarHitClient
+			w.canvas.SetDirty()
+		}
 		w.handleMouseMove(w.clientPxToDIP(lowWordInt16(lParam), highWordInt16(lParam)))
 		return 0
 	case wmMouseLeave:
@@ -1275,6 +1629,10 @@ func (w *d2dWindow) handleMessage(message uint32, wParam, lParam uintptr) uintpt
 		w.handleMouseDown(w.clientPxToDIP(lowWordInt16(lParam), highWordInt16(lParam)), desktop.MouseButtonPrimary)
 		return 0
 	case wmLButtonUp:
+		if w.pressedCaption != TitleBarHitClient {
+			w.pressedCaption = TitleBarHitClient
+			w.canvas.SetDirty()
+		}
 		w.handleMouseUp(w.clientPxToDIP(lowWordInt16(lParam), highWordInt16(lParam)), desktop.MouseButtonPrimary)
 		return 0
 	case wmLButtonDblClk:

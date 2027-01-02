@@ -4,7 +4,7 @@ package native
 
 /*
 #cgo CXXFLAGS: -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -O2
-#cgo LDFLAGS: -ld3d11 -ld2d1 -ldwrite -ldxgi -ldcomp -ldwmapi -ld3dcompiler -lole32 -luuid
+#cgo LDFLAGS: -ld3d11 -ld2d1 -ldwrite -ldxgi -ldcomp -ldwmapi -ld3dcompiler -lshell32 -lole32 -luuid
 #include "d2d_shim.h"
 */
 import "C"
@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"syscall"
 	"unsafe"
 )
@@ -689,4 +690,61 @@ func ApplyMicaBackdrop(hwnd uintptr, darkMode, extendClientFrame bool) error {
 		extendInt = 1
 	}
 	return checkResult("f2d_apply_mica_backdrop", C.f2d_apply_mica_backdrop(C.uintptr_t(hwnd), darkInt, extendInt))
+}
+
+// ApplyWindowBackdrop configures Windows 11 DWM backdrop material, dark mode, rounded corners,
+// and frame extension mode (0=none, 1=top 1px, 2=full client area).
+func ApplyWindowBackdrop(hwnd uintptr, backdropType int32, darkMode bool, extendMode int32) error {
+	var darkInt C.int32_t
+	if darkMode {
+		darkInt = 1
+	}
+	return checkResult(
+		"f2d_apply_window_backdrop",
+		C.f2d_apply_window_backdrop(C.uintptr_t(hwnd), C.int32_t(backdropType), darkInt, C.int32_t(extendMode)),
+	)
+}
+
+func colorToDWMColorRef(c color.Color, transparentAsNone bool) (uint32, bool) {
+	if c == nil {
+		return 0, false
+	}
+	r16, g16, b16, a16 := c.RGBA()
+	if a16 == 0 {
+		if transparentAsNone {
+			return 0xFFFFFFFE, true // DWMWA_COLOR_NONE
+		}
+		return 0, false
+	}
+	r8 := uint32(r16 >> 8)
+	g8 := uint32(g16 >> 8)
+	b8 := uint32(b16 >> 8)
+	return b8<<16 | g8<<8 | r8, true
+}
+
+// ApplyWindowColors applies optional DWM caption, text, and border colors.
+// A transparent border color maps to DWMWA_COLOR_NONE.
+func ApplyWindowColors(hwnd uintptr, caption, text, border color.Color) error {
+	capRGB, hasCap := colorToDWMColorRef(caption, false)
+	txtRGB, hasTxt := colorToDWMColorRef(text, false)
+	brdRGB, hasBrd := colorToDWMColorRef(border, true)
+	var hasCapInt, hasTxtInt, hasBrdInt C.int32_t
+	if hasCap {
+		hasCapInt = 1
+	}
+	if hasTxt {
+		hasTxtInt = 1
+	}
+	if hasBrd {
+		hasBrdInt = 1
+	}
+	return checkResult(
+		"f2d_apply_window_colors",
+		C.f2d_apply_window_colors(
+			C.uintptr_t(hwnd),
+			hasCapInt, C.uint32_t(capRGB),
+			hasTxtInt, C.uint32_t(txtRGB),
+			hasBrdInt, C.uint32_t(brdRGB),
+		),
+	)
 }

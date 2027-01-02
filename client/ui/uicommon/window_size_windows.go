@@ -7,9 +7,14 @@ import (
 
 	"fyne.io/fyne/v2"
 	"github.com/zzl/go-win32api/v2/win32"
+
+	"github.com/ikafly144/au_mod_installer/v2/client/internal/fyned2d/win32ext"
 )
 
 func nudgeWindowPosition(w fyne.Window) {
+	if ext, ok := w.(win32ext.Win32Window); ok && ext.SkipResizeNudge() {
+		return
+	}
 	hwndValue, err := nativeHWNDFromFyneWindow(w)
 	if err != nil || hwndValue == 0 {
 		if err != nil {

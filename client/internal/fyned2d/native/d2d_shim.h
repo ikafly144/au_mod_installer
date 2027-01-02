@@ -91,6 +91,8 @@ int32_t f2d_draw_text_aligned(F2DSurface *surf, const uint16_t *text, uint32_t t
 
 int32_t f2d_surface_capture_bgra(F2DSurface *surf, uint8_t *dst_buf, uint32_t dst_len, uint32_t *out_width, uint32_t *out_height);
 int32_t f2d_apply_mica_backdrop(uintptr_t hwnd, int32_t dark_mode, int32_t extend_client_frame);
+int32_t f2d_apply_window_backdrop(uintptr_t hwnd, int32_t backdrop_type, int32_t dark_mode, int32_t extend_mode);
+int32_t f2d_apply_window_colors(uintptr_t hwnd, int32_t has_caption, uint32_t caption_rgb, int32_t has_text, uint32_t text_rgb, int32_t has_border, uint32_t border_rgb);
 
 #ifdef __cplusplus
 }

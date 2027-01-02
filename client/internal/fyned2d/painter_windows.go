@@ -86,7 +86,13 @@ func (p *d2dPainter) Clear() {
 		return
 	}
 	p.clipActive = false
-	bg := native.ColorFromGo(theme.Color(theme.ColorNameBackground))
+	var bg native.Color
+	if p.canvas != nil && p.canvas.win != nil && p.canvas.win.transparentBackdrop {
+		bg = native.Color{R: 0, G: 0, B: 0, A: 0}
+	} else {
+		bg = native.ColorFromGo(theme.Color(theme.ColorNameBackground))
+		bg.A = 1
+	}
 	_ = p.surf.BeginDraw(bg)
 }
 
@@ -595,7 +601,11 @@ func (p *d2dPainter) drawText(t *canvas.Text, pos fyne.Position, size fyne.Size)
 		textSize = theme.TextSize()
 	}
 
-	p.surf.SetTextAntialiasMode(native.TextAAClearType)
+	aaMode := native.TextAAClearType
+	if p.canvas != nil && p.canvas.win != nil && p.canvas.win.transparentBackdrop {
+		aaMode = native.TextAAGrayscale
+	}
+	p.surf.SetTextAntialiasMode(aaMode)
 	if p.canvas != nil && p.canvas.win != nil && p.canvas.win.drv != nil {
 		p.canvas.win.drv.drawCachedText(p.surf, t.Text, textSize, t.TextStyle, t.FontSource, pos, size, t.Alignment, col)
 	}
@@ -763,4 +773,61 @@ func (p *d2dPainter) drawCachedRaster(obj fyne.CanvasObject, pos fyne.Position, 
 	}
 	pad := defaultVectorPad
 	_ = p.surf.DrawBitmap(cb.bmp, pos.X-pad, pos.Y-pad, size.Width+pad*2, size.Height+pad*2, 1.0, native.InterpLinear)
+}
+
+// DrawCustomCaptionButtons renders Win11-style minimize, maximize/restore, and close
+// buttons aligned with HitTestTitleBar when the integrated custom title bar is enabled.
+func (p *d2dPainter) DrawCustomCaptionButtons() {
+	if p.surf == nil || p.canvas == nil || p.canvas.win == nil {
+		return
+	}
+	w := p.canvas.win
+	if !w.customTitleBar.Enabled || w.fullScreen {
+		return
+	}
+	canvasSize := p.canvas.Size()
+	if canvasSize.Width <= 0 || canvasSize.Height <= 0 {
+		return
+	}
+	barH, btnW := w.titleBarMetrics()
+	closeX := canvasSize.Width - btnW
+	maxX := closeX - btnW
+	minX := maxX - btnW
+
+	pal := ComputeCaptionPalette(
+		theme.Color(theme.ColorNameBackground),
+		w.hasWinFocus,
+		w.hoveredCaption,
+		w.pressedCaption,
+	)
+
+	if pal.MinFill.A > 0 {
+		_ = p.surf.DrawRoundedRect(minX, 0, btnW, barH, 0, 0, pal.MinFill, native.Color{}, 0)
+	}
+	if pal.MaxFill.A > 0 {
+		_ = p.surf.DrawRoundedRect(maxX, 0, btnW, barH, 0, 0, pal.MaxFill, native.Color{}, 0)
+	}
+	if pal.CloseFill.A > 0 {
+		_ = p.surf.DrawRoundedRect(closeX, 0, btnW, barH, 0, 0, pal.CloseFill, native.Color{}, 0)
+	}
+
+	cy := barH * 0.5
+	minCX := minX + btnW*0.5
+	maxCX := maxX + btnW*0.5
+	closeCX := closeX + btnW*0.5
+
+	// Minimize glyph (10px horizontal line).
+	_ = p.surf.DrawLine(minCX-5, cy, minCX+5, cy, pal.Glyph, 1.0)
+
+	// Maximize / Restore glyph.
+	if w.hwnd != 0 && isWindowZoomed(w.hwnd) {
+		_ = p.surf.DrawRoundedRect(maxCX-3, cy-5, 8, 8, 1, 1, native.Color{}, pal.Glyph, 1.0)
+		_ = p.surf.DrawRoundedRect(maxCX-5, cy-3, 8, 8, 1, 1, pal.RestoreMask, pal.Glyph, 1.0)
+	} else {
+		_ = p.surf.DrawRoundedRect(maxCX-5, cy-5, 10, 10, 1, 1, native.Color{}, pal.Glyph, 1.0)
+	}
+
+	// Close glyph (10x10 cross).
+	_ = p.surf.DrawLine(closeCX-5, cy-5, closeCX+5, cy+5, pal.CloseGlyph, 1.0)
+	_ = p.surf.DrawLine(closeCX+5, cy-5, closeCX-5, cy+5, pal.CloseGlyph, 1.0)
 }

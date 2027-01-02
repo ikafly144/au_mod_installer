@@ -222,4 +222,8 @@ func (c *d2dCanvas) paint(size fyne.Size) {
 		}
 	}
 	c.WalkTrees(paintNode, afterPaint)
+	c.Painter().StopClipping()
+	if dp, ok := c.Painter().(*d2dPainter); ok {
+		dp.DrawCustomCaptionButtons()
+	}
 }

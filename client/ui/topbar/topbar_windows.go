@@ -40,8 +40,26 @@ type TopBar struct {
 	active TabID
 }
 
+// Options configures optional integrated custom title bar layout for TopBar.
+type Options struct {
+	CustomTitleBar      bool
+	CaptionButtonsWidth float32
+}
+
+const (
+	defaultCaptionButtonsWidth = float32(3 * 46)
+	customTitleYouBarWidth     = float32(220)
+	customTitleMinHeight       = float32(44)
+	customTitleIconSize        = float32(18)
+)
+
 // NewTopBar creates the custom top bar.
 func NewTopBar(state *uicommon.State, avatars *uicommon.DiscordAvatarCache, onSelect func(TabID), onOpenSettings func()) *TopBar {
+	return NewTopBarWithOptions(state, avatars, onSelect, onOpenSettings, Options{})
+}
+
+// NewTopBarWithOptions creates the custom top bar with optional integrated Win11 title bar layout.
+func NewTopBarWithOptions(state *uicommon.State, avatars *uicommon.DiscordAvatarCache, onSelect func(TabID), onOpenSettings func(), opts Options) *TopBar {
 	tb := &TopBar{
 		active: TabLauncher,
 	}
@@ -79,17 +97,50 @@ func NewTopBar(state *uicommon.State, avatars *uicommon.DiscordAvatarCache, onSe
 		tabObjects = append(tabObjects, view)
 	}
 
-	tb.youBar = NewYouBar(state, avatars, onOpenSettings)
-
 	leftTabs := container.NewPadded(container.NewHBox(tabObjects...))
-	rightYouBar := container.NewBorder(nil, nil, widget.NewSeparator(), nil, tb.youBar.Object())
-	row := container.NewBorder(nil, nil, nil, rightYouBar, leftTabs)
+	var leftSide fyne.CanvasObject = leftTabs
+	var rightSide fyne.CanvasObject
 
-	bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
-	tb.root = container.NewBorder(nil, widget.NewSeparator(), nil, nil, container.NewStack(bg, row))
+	if opts.CustomTitleBar {
+		btnW := opts.CaptionButtonsWidth
+		if btnW <= 0 {
+			btnW = defaultCaptionButtonsWidth
+		}
+		if a := fyne.CurrentApp(); a != nil && a.Icon() != nil {
+			appIcon := canvas.NewImageFromResource(a.Icon())
+			appIcon.FillMode = canvas.ImageFillContain
+			appIcon.SetMinSize(fyne.NewSquareSize(customTitleIconSize))
+			iconPad := container.NewBorder(nil, nil, spacerRect(10, 0), nil, container.NewCenter(appIcon))
+			leftSide = container.NewBorder(nil, nil, iconPad, nil, leftTabs)
+		}
+		tb.youBar = NewYouBarWithWidth(state, avatars, onOpenSettings, customTitleYouBarWidth)
+		captionSpacer := spacerRect(btnW, 0)
+		rightSide = container.NewBorder(nil, nil, widget.NewSeparator(), captionSpacer, tb.youBar.Object())
+	} else {
+		tb.youBar = NewYouBar(state, avatars, onOpenSettings)
+		rightSide = container.NewBorder(nil, nil, widget.NewSeparator(), nil, tb.youBar.Object())
+	}
+
+	row := container.NewBorder(nil, nil, nil, rightSide, leftSide)
+	tb.root = container.NewBorder(nil, widget.NewSeparator(), nil, nil, row)
 	tb.updateTabStyles()
 
 	return tb
+}
+
+func spacerRect(w, h float32) *canvas.Rectangle {
+	r := canvas.NewRectangle(color.Transparent)
+	r.SetMinSize(fyne.NewSize(w, h))
+	return r
+}
+
+// TitleBarHeight returns the draggable/caption height of the top bar in DIPs,
+// excluding the 1px bottom separator.
+func (tb *TopBar) TitleBarHeight() float32 {
+	if tb == nil || tb.root == nil {
+		return customTitleMinHeight
+	}
+	return max(tb.root.Size().Height-1, customTitleMinHeight)
 }
 
 // Object returns the top bar canvas object.
